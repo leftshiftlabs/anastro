@@ -3,6 +3,7 @@
 //! authorization, and webhook signatures. The base URLs are settings, so
 //! tests run against a recorded fake (§16.3).
 
+pub mod issues;
 pub mod pulls;
 
 use std::time::Duration;
@@ -272,13 +273,15 @@ pub fn manifest(
             "issue_comment",
             "check_suite",
             "check_run",
-            "status"
+            "status",
+            "issues",
+            "push"
         ]);
         m["setup_url"] = json!(format!("{base}/v1/integrations/github/setup"));
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });
     }
-    // `anastroctl github account link` and `anastroctl ui` listen on a
+    // `anastroctl apps github account link` and `anastroctl ui` listen on a
     // loopback port: GitHub takes any port for a loopback callback. The
     // desktop and phone apps come back through their deep link.
     let mut callbacks = vec![

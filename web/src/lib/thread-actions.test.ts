@@ -25,8 +25,8 @@ afterEach(() => {
   clearSelection();
 });
 
-test("the menu is T3 Code's: find, pin, settle, snooze, rename, regenerate, unread, auto-settle, copy, archive, delete", () => {
-  const items = threadActionItems({ thread: t(), now: NOW, days: 7, canFind: true });
+test("the menu is T3 Code's: find, pin, settle, snooze, rename, regenerate, unread, auto-settle, copy, add to board, archive, delete", () => {
+  const items = threadActionItems({ thread: t(), now: NOW, days: 7, canFind: true, boards: true });
   expect(items.map((i) => i.label)).toEqual([
     "Find in thread",
     "Pin thread",
@@ -37,9 +37,13 @@ test("the menu is T3 Code's: find, pin, settle, snooze, rename, regenerate, unre
     "Mark unread",
     "Auto-settle",
     "Copy",
+    "Add to board…",
     "Archive thread",
     "Delete thread",
   ]);
+  expect(threadActionItems({ thread: t({ spawned_by: "parent" }), now: NOW, days: 7, canFind: false, boards: true }).some((i) => i.id === "add-to-board")).toBe(false);
+  // Only where boards are on.
+  expect(threadActionItems({ thread: t(), now: NOW, days: 7, canFind: false }).some((i) => i.id === "add-to-board")).toBe(false);
   expect(items.find((i) => i.id === "snooze")?.children?.at(-1)?.label).toBe("Custom…");
   expect(items.find((i) => i.id === "copy")?.children?.map((c) => c.label)).toEqual(["Link", "Thread", "Thread ID"]);
   // What it is, it undoes.

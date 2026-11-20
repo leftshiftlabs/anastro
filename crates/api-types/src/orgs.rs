@@ -101,6 +101,17 @@ pub struct Project {
     pub one_off_for: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Boards are on (docs/boards.md §2); off by default.
+    #[serde(default)]
+    pub boards: bool,
+}
+
+/// What `PATCH /v1/projects/{project}/settings` changes; what's left out stays.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ProjectSettings {
+    /// Turn boards on or off (docs/boards.md §2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<bool>,
 }
 
 /// A project's shared notes (§15.3), as Markdown: what the project's agents

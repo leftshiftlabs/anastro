@@ -775,6 +775,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/board-notices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your board notices of the last 30 days, newest first. */
+        get: operations["list_board_notices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/board-notices/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Which board notices you hear. */
+        get: operations["get_board_notice_settings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["set_board_notice_settings"];
+        trace?: never;
+    };
     "/v1/cluster/audit": {
         parameters: {
             query?: never;
@@ -1609,7 +1643,7 @@ export interface paths {
          * GitHub's setup redirect after an install, carrying the state the install
          *     started with: that state says which org it's for, and the installing
          *     user's GitHub account must reach the installation the redirect names.
-         *     Without a linked account the state keeps, for `anastroctl github
+         *     Without a linked account the state keeps, for `anastroctl apps github
          *     installation add` once they've linked one.
          */
         get: operations["github_setup"];
@@ -2485,6 +2519,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What changed in the org's projects, as server-sent events whose names
+         *     are the hint's kind (`board`, `threads`, `thread-state`,
+         *     `pull-requests`, `triggers`) and whose data is `{project, ids}`: what to
+         *     refetch. Only projects the caller can view; `thread-state` only for the
+         *     caller. An event `ready` opens the stream, and `lagged` says hints were
+         *     lost, so the client should refetch everything.
+         */
+        get: operations["org_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/git": {
         parameters: {
             query?: never;
@@ -2633,6 +2691,82 @@ export interface paths {
         put?: never;
         /** Leave the org and its projects. */
         post: operations["leave_org"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's connected Linear workspaces. */
+        get: operations["list_linear_workspaces"];
+        put?: never;
+        /**
+         * Connect a Linear workspace through its Linear app (client credentials):
+         *     the app registers its webhook when it has `admin` and the tunnel is on.
+         *     Connecting it again takes new credentials. Recorded.
+         */
+        post: operations["connect_linear"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Disconnect a workspace: its webhook goes, and projects' teams of it.
+         *     Cards and sources stay, and stop syncing. Recorded.
+         */
+        delete: operations["disconnect_linear"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}/teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A workspace's teams, as Linear has them now, for projects to add. */
+        get: operations["list_linear_workspace_teams"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** A webhook added in Linear by hand (the app lacked `admin`): its signing secret. */
+        put: operations["set_linear_webhook_secret"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2866,6 +3000,260 @@ export interface paths {
         patch: operations["rename_project"];
         trace?: never;
     };
+    "/v1/projects/{project}/boards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The project's boards, by name, each with its columns. */
+        get: operations["list_boards"];
+        put?: never;
+        /** Make a board, with a template's columns or the ones given. */
+        post: operations["create_board"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board: its columns, and its cards with their threads. */
+        get: operations["get_board"];
+        put?: never;
+        post?: never;
+        /** Delete a board and its cards; their threads stay. */
+        delete: operations["delete_board"];
+        options?: never;
+        head?: never;
+        patch: operations["rename_board"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add a card: a draft, or one of the project's threads. It runs its
+         *     column's step.
+         */
+        post: operations["add_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a card; its thread stays. */
+        delete: operations["delete_board_card"];
+        options?: never;
+        head?: never;
+        /** Edit a card, or move it: a new `column` runs that column's step. */
+        patch: operations["update_board_card"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a card wait for another of the project's: it's blocked (can't
+         *     start, its column's step waits, it can't leave its column) until that's
+         *     in its own board's last column.
+         */
+        post: operations["add_board_card_dependency"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Stop a card waiting for another. */
+        delete: operations["remove_board_card_dependency"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close or reopen a card's GitHub issue, as the app. */
+        post: operations["set_board_card_issue_state"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a card at its column's gate, or ask for changes (with a
+         *     comment, sent to its thread, whose column step then runs again).
+         */
+        post: operations["review_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a draft: its thread, with its column's step if it has one. */
+        post: operations["start_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/columns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add a column, at the end unless `position` says otherwise. */
+        post: operations["add_board_column"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/columns/{column}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an empty column. */
+        delete: operations["delete_board_column"];
+        options?: never;
+        head?: never;
+        /** Rename, move, or set or remove the step of a column. */
+        patch: operations["update_board_column"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board's sources. */
+        get: operations["list_board_sources"];
+        put?: never;
+        /** Add a source: its issues become the board's cards, acting as you. */
+        post: operations["create_board_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/sources/{source}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a source; its cards stay. */
+        delete: operations["delete_board_source"];
+        options?: never;
+        head?: never;
+        /** Change a source; a new filter reads every issue again. */
+        patch: operations["update_board_source"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/sources/{source}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sync a source now. */
+        post: operations["sync_board_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/inference": {
         parameters: {
             query?: never;
@@ -2890,6 +3278,74 @@ export interface paths {
          *     tokens also need the cluster's `inference.policy.allow_machine_tokens`.
          */
         patch: operations["update_project_inference"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open issues of the project's repositories, to add one as a card. */
+        get: operations["search_project_issues"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The Linear teams the project uses: its sources and Add from an issue offer only these. */
+        get: operations["list_project_linear_teams"];
+        put?: never;
+        /** Add one of a connected workspace's teams to the project. */
+        post: operations["add_project_linear_team"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams/{team}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["remove_project_linear_team"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams/{team}/states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project team's workflow states, in order: for a card's Issue state and a column's Linear states. */
+        get: operations["list_linear_team_states"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/projects/{project}/machine-defaults": {
@@ -3211,6 +3667,122 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/projects/{project}/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change the project's settings: turn boards on or off (docs/boards.md §2).
+         *     Turned off, its boards stay as they are, hidden, and their steps wait.
+         */
+        patch: operations["update_project_settings"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The project's triggers, by name. */
+        get: operations["list_triggers"];
+        put?: never;
+        /**
+         * Make a trigger; it acts as you. A webhook trigger's secret is in the
+         *     answer, this once.
+         */
+        post: operations["create_trigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_trigger"];
+        put?: never;
+        post?: never;
+        /** Remove a trigger; what it made stays. */
+        delete: operations["delete_trigger"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a trigger. Its creator stays unless `take_over` makes it you,
+         *     which is recorded. One that becomes a webhook gets a secret, shown this once.
+         */
+        patch: operations["update_trigger"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fire a trigger by hand, with a test body for a webhook's filters and
+         *     templates. What it did.
+         */
+        post: operations["run_trigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A trigger's runs of the last 30 days, newest first. */
+        get: operations["list_trigger_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Give a webhook trigger a new secret, shown this once; the old one stops working. */
+        post: operations["rotate_trigger_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/redirects/claim": {
         parameters: {
             query?: never;
@@ -3437,6 +4009,228 @@ export interface paths {
         put?: never;
         /** Archive a thread: its work stops and its tokens are revoked (§14.2). */
         post: operations["archive_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The project's boards and their columns, with steps, and the cards this
+         *     thread is.
+         */
+        get: operations["agent_boards"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/boards/{board}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board's cards, each with its thread's status and step. */
+        get: operations["agent_board"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * File a card: a draft, or with `start` a thread. A column with a step
+         *     starts what enters it, so a card goes there only with `start`.
+         */
+        post: operations["agent_add_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Edit a card's title or description. */
+        patch: operations["agent_edit_card"];
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/depend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Make a card wait for another of the project's, or stop it waiting. */
+        post: operations["agent_depend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/message": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a message to a card's thread: queued after its run, or
+         *     interrupting it.
+         */
+        post: operations["agent_message_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move any of the project's cards to a column of its board, running that
+         *     column's step.
+         */
+        post: operations["agent_move_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A card and what its thread said last: its latest answer and the last
+         *     messages.
+         */
+        get: operations["agent_read_card"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a draft: its thread, with its column's step if it has one. */
+        post: operations["agent_start_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a card's thread, as its Stop button does. Its card doesn't move on. */
+        post: operations["agent_stop_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/step-done": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Say this thread's step is done (or blocked): it acts on the cards whose
+         *     step this thread is working on. A turn ending without it counts as done.
+         */
+        post: operations["agent_step_done"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The cards a thread is, on its project's boards: none while boards are off. */
+        get: operations["thread_board_cards"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4293,6 +5087,50 @@ export interface components {
          * @enum {string}
          */
         ActionClass: "read" | "self" | "delegate" | "outward" | "destructive";
+        AddCard: {
+            /**
+             * Format: uuid
+             * @description The first column without one.
+             */
+            column?: string | null;
+            /** @description Cards of the project's it waits for. */
+            depends_on?: string[];
+            /** @description Markdown, at most 64 KiB. */
+            description?: string | null;
+            issue?: components["schemas"]["IssueRef"] | null;
+            /**
+             * Format: uuid
+             * @description A thread of the project to put on the board; a draft without one.
+             */
+            thread?: string | null;
+            /** @description One line, at most 200 characters; the thread's title by default. */
+            title?: string | null;
+        };
+        AddColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
+            /** @description At most 40 characters, unique on the board. */
+            name: string;
+            /**
+             * Format: int32
+             * @description 0-based; the end without one.
+             */
+            position?: number | null;
+            step?: components["schemas"]["Step"] | null;
+        };
+        /** @description `POST …/cards/{card}/dependencies`. */
+        AddDependency: {
+            /**
+             * Format: uuid
+             * @description The card it waits for, on any of the project's boards.
+             */
+            on: string;
+        };
+        AddLinearTeam: {
+            /** @description Its ID or key. */
+            team: string;
+            /** Format: uuid */
+            workspace: string;
+        };
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
@@ -4319,6 +5157,65 @@ export interface components {
             /** @description `owner/name`. */
             repo: string;
             write?: boolean;
+        };
+        /**
+         * @description What a step does once its turn ends.
+         * @enum {string}
+         */
+        Advance: "manual" | "when_done";
+        /** @description `board_add`: a card on one of the project's boards. */
+        AgentAddCard: {
+            /** @description The board's ID or name. */
+            board: string;
+            /** @description A column's ID or name; the first column by default. */
+            column?: string | null;
+            /** @description Cards it waits for, by ID or the end of it. */
+            depends_on?: string[];
+            description?: string | null;
+            /** @description Start it at once, rather than leave a draft. */
+            start?: boolean;
+            title: string;
+        };
+        /** @description The project's boards, for a thread's agent (`board_list`). */
+        AgentBoards: {
+            boards: components["schemas"]["Board"][];
+            /** @description The cards this thread is. */
+            cards: components["schemas"]["ThreadCard"][];
+        };
+        /** @description `board_depend`. */
+        AgentDepend: {
+            /** @description The card it waits for: its ID, or the end of it. */
+            on: string;
+            /** @description Remove the dependency instead. */
+            remove?: boolean;
+        };
+        /** @description `board_update`. */
+        AgentEditCard: {
+            description?: string | null;
+            title?: string | null;
+        };
+        /** @description `board_message`. */
+        AgentMessage: {
+            /** @description Interrupt its run rather than queue after it. */
+            interrupt?: boolean;
+            message: string;
+        };
+        /** @description `board_move`. */
+        AgentMoveCard: {
+            /** @description A column's ID or name on the card's board. */
+            column: string;
+            /**
+             * Format: int32
+             * @description 0 first; the end by default.
+             */
+            position?: number | null;
+        };
+        /** @description A gate's agent reviewer: a sub-agent of the card's thread. */
+        AgentReview: {
+            effort?: components["schemas"]["Effort"] | null;
+            model?: string | null;
+            /** @description What it reviews for, at most 16 KiB. */
+            prompt: string;
         };
         /** @description Answers to a pending question, or its dismissal. */
         AnswerQuestion: {
@@ -4709,6 +5606,102 @@ export interface components {
         };
         /** @enum {string} */
         BindingApproval: "none" | "first-use" | "every-use";
+        Board: {
+            /** @description In order. */
+            columns: components["schemas"]["BoardColumn"][];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            project: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        BoardColumn: {
+            /**
+             * Format: int64
+             * @description How many cards it has.
+             */
+            cards: number;
+            events?: components["schemas"]["WorkflowEvents"] | null;
+            gate?: components["schemas"]["ColumnGate"] | null;
+            /** Format: uuid */
+            id: string;
+            /** @description The Linear state a Linear card's issue moves to as it enters, by team ID. */
+            linear_states?: {
+                [key: string]: string;
+            };
+            name: string;
+            /**
+             * Format: uuid
+             * @description Where they go when they close unmerged.
+             */
+            on_closed?: string | null;
+            /**
+             * Format: uuid
+             * @description Where its cards go when their thread's pull requests merge.
+             */
+            on_merged?: string | null;
+            /**
+             * Format: int32
+             * @description 0 first.
+             */
+            position: number;
+            step?: components["schemas"]["Step"] | null;
+        };
+        BoardDetail: {
+            board: components["schemas"]["Board"];
+            /** @description Each column's in order. */
+            cards: components["schemas"]["Card"][];
+        };
+        /** @description Something about a board for you (docs/board-automation.md §7). */
+        BoardNotice: {
+            body: string;
+            /** Format: uuid */
+            card?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description `review`, `changes`, `step_failed`, `blocked`, `trigger_failed`,
+             *     `trigger_skipped`, `trigger_disabled` or `source_failed`.
+             */
+            kind: string;
+            /** @description A path in the app. */
+            link: string;
+            /** Format: uuid */
+            project: string;
+            title: string;
+        };
+        /** @description Which board notices you hear; what's left out of a change stays. */
+        BoardNoticeSettings: {
+            /** @description Changes requested on cards you moved in. */
+            changes?: boolean | null;
+            /** @description Reviews waiting on you at gates that name you. */
+            review?: boolean | null;
+            /** @description Reviews waiting at gates any editor may pass (off by default). */
+            review_any?: boolean | null;
+            /** @description Your sources failing to sync. */
+            source?: boolean | null;
+            /** @description Steps of cards you moved in failing, or their agents saying they're blocked. */
+            step?: boolean | null;
+            /** @description Your triggers failing, skipped five times, or turned off. */
+            trigger?: boolean | null;
+        };
+        /**
+         * @description The columns a new board starts with.
+         * @enum {string}
+         */
+        BoardTemplate: "simple" | "pipeline";
+        /** @description A condition on a webhook's body: the value at `path` (dotted: `a.b.0`). */
+        BodyFilter: {
+            op: components["schemas"]["FilterOp"];
+            path: string;
+            value?: unknown;
+        };
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -4723,6 +5716,125 @@ export interface components {
             arguments?: unknown;
             server: string;
             tool: string;
+        };
+        Card: {
+            /** @description Why its agent said it can't finish its step. */
+            blocked?: string | null;
+            /** Format: uuid */
+            column: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description The cards it waits for; it's blocked while one isn't done. */
+            depends_on?: components["schemas"]["CardDependency"][];
+            /** @description Markdown. */
+            description: string;
+            /** Format: uuid */
+            id: string;
+            issue?: components["schemas"]["CardIssue"] | null;
+            /**
+             * Format: int32
+             * @description 0 first, in its column.
+             */
+            position: number;
+            pull_requests?: components["schemas"]["CardPullRequest"][];
+            /** @description A source's card waiting for a slot under its `max_in_flight`. */
+            queued?: boolean;
+            review?: components["schemas"]["CardReview"] | null;
+            step?: components["schemas"]["StepState"] | null;
+            /** @description What its agent said when it finished the last step. */
+            step_summary?: string | null;
+            thread?: components["schemas"]["Thread"] | null;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A card after a change that may have run its column's step. */
+        CardChanged: {
+            card: components["schemas"]["Card"];
+            /** @description Why the column's step couldn't be sent; the card moved all the same. */
+            step_error?: string | null;
+        };
+        /** @enum {string} */
+        CardChecks: "passing" | "failing" | "pending";
+        /** @description A card another waits for. */
+        CardDependency: {
+            /** Format: uuid */
+            board: string;
+            /** Format: uuid */
+            card: string;
+            /** @description In its board's last column. */
+            done: boolean;
+            title: string;
+        };
+        /** @description A card's issue, as last read. */
+        CardIssue: {
+            /** @description Closed upstream while the card was at work. */
+            closed: boolean;
+            /** @description `acme/api#12`, `ENG-42`. */
+            key: string;
+            /** @description `github` or `linear`. */
+            kind: string;
+            /**
+             * Format: uuid
+             * @description From a source, rather than added by hand.
+             */
+            source?: string | null;
+            /** @description `open` or `closed` on GitHub; the state's name on Linear. */
+            state: string;
+            /** @description Its title now: a started card keeps its own. */
+            title: string;
+            url: string;
+        };
+        /** @description One message of a card's thread, as `board_read` gives it. */
+        CardMessage: {
+            /** @description `user` or `assistant`. */
+            role: string;
+            text: string;
+        };
+        /** @description A pull request linked to a card's thread (§19.1). */
+        CardPullRequest: {
+            checks?: components["schemas"]["CardChecks"] | null;
+            /** Format: int64 */
+            number: number;
+            /** @description `owner/name`. */
+            repo: string;
+            state?: components["schemas"]["CardPullState"] | null;
+        };
+        /** @enum {string} */
+        CardPullState: "draft" | "open" | "merged" | "closed";
+        /** @description `board_read`: a card and what its thread said last. */
+        CardRead: {
+            /** @description Its thread's latest answer. */
+            answer?: string | null;
+            card: components["schemas"]["Card"];
+            /** @description The last messages, oldest first. */
+            messages: components["schemas"]["CardMessage"][];
+        };
+        /** @description A card's review at its column's gate. */
+        CardReview: {
+            /**
+             * Format: int32
+             * @description Approvals so far in this round.
+             */
+            approvals: number;
+            /** @description Whether you may approve or ask for changes now. */
+            can_decide?: boolean;
+            /** @description Whether you may force it past the gate (project owners and org admins). */
+            can_force?: boolean;
+            /** @description This round's decisions, oldest first. */
+            decisions?: components["schemas"]["ReviewDecision"][];
+            /** @description Who forced it past the gate. */
+            forced_by?: string | null;
+            /** Format: int32 */
+            required: number;
+            /**
+             * Format: uuid
+             * @description Its agent reviewer's thread, while it reviews.
+             */
+            reviewer_thread?: string | null;
+            state: components["schemas"]["ReviewState"];
+            /** @description Who it waits on: names, or `any editor`. */
+            waiting_on?: string[];
         };
         /** @enum {string} */
         CheckState: "pending" | "success" | "failure" | "neutral" | "skipped";
@@ -4784,6 +5896,24 @@ export interface components {
             /** @description Its `node.iroh.relay_url`, when this node's config knows it. */
             relay?: string | null;
         };
+        /**
+         * @description A column's gate (docs/board-automation.md §5): its cards stay until
+         *     enough of the right people approve, after an optional agent review.
+         */
+        ColumnGate: {
+            agent?: components["schemas"]["AgentReview"] | null;
+            /**
+             * @description Who may approve: these people, who must be the project's editors; any
+             *     editor without them.
+             */
+            approvers?: string[] | null;
+            /**
+             * Format: int32
+             * @description How many distinct approvals it takes: 1 by default, at most the
+             *     number of named approvers.
+             */
+            required?: number;
+        };
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
         /** @description `POST /v1/threads/{id}/compact` (§14.6). */
@@ -4793,6 +5923,14 @@ export interface components {
         };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
+        /**
+         * @description Connect a workspace through a Linear OAuth app made for it, with client
+         *     credentials turned on: the app acts as itself, never as a person.
+         */
+        ConnectLinear: {
+            client_id: string;
+            client_secret: string;
+        };
         /** @description `POST /v1/mcp-servers/{id}/connect`. */
         ConnectMcpServer: {
             client?: components["schemas"]["ClientKind"] | null;
@@ -4893,6 +6031,13 @@ export interface components {
              * @description How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).
              */
             ttl_seconds: number;
+        };
+        CreateBoard: {
+            /** @description The columns, in order, in place of a template's. */
+            columns?: components["schemas"]["NewColumn"][] | null;
+            /** @description One line, at most 80 characters, unique in the project. */
+            name: string;
+            template?: components["schemas"]["BoardTemplate"] | null;
         };
         CreateInvite: {
             email: string;
@@ -5258,6 +6403,8 @@ export interface components {
         };
         /** @enum {string} */
         Feedback: "useful" | "not_useful";
+        /** @enum {string} */
+        FilterOp: "eq" | "ne" | "in" | "exists" | "contains";
         Fork: {
             /**
              * Format: int64
@@ -5498,6 +6645,11 @@ export interface components {
             /** @description The account's primary email on GitHub. */
             primary: boolean;
         };
+        /**
+         * @description A GitHub event on the project's repositories.
+         * @enum {string}
+         */
+        GithubEvent: "pull_request_opened" | "check_failed" | "review_comment" | "push";
         GithubInstallation: {
             account: string;
             /** @description `Organization` or `User`. */
@@ -5855,6 +7007,25 @@ export interface components {
             project_role?: string | null;
             role: string;
         };
+        /** @description An issue a search found, to add as a card. */
+        IssueHit: {
+            issue: components["schemas"]["IssueRef"];
+            key: string;
+            title: string;
+            url: string;
+        };
+        /** @description An issue, by where it lives. */
+        IssueRef: {
+            /** @enum {string} */
+            kind: "github";
+            /** Format: int64 */
+            number: number;
+            repo: string;
+        } | {
+            issue: string;
+            /** @enum {string} */
+            kind: "linear";
+        };
         IssuedToken: {
             /** Format: date-time */
             expires_at: string;
@@ -5883,6 +7054,46 @@ export interface components {
              */
             pause_ms?: number | null;
             to?: string | null;
+        };
+        /** @description A team's workflow state. */
+        LinearState: {
+            id: string;
+            /** @description `triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`. */
+            kind: string;
+            name: string;
+        };
+        LinearTeam: {
+            id: string;
+            /** @description `ENG`. */
+            key: string;
+            name: string;
+            /** Format: uuid */
+            workspace: string;
+        };
+        /**
+         * @description How a workspace's issue changes reach the cluster.
+         * @enum {string}
+         */
+        LinearWebhook: "registered" | "manual" | "none";
+        /** @description A webhook added in Linear by hand: its signing secret. */
+        LinearWebhookSecret: {
+            secret: string;
+        };
+        LinearWorkspace: {
+            client_id: string;
+            /** Format: date-time */
+            connected_at: string;
+            connected_by?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            url_key: string;
+            webhook: components["schemas"]["LinearWebhook"];
+            /**
+             * @description Where Linear sends webhooks, with the tunnel on: to add by hand
+             *     when the app couldn't register one.
+             */
+            webhook_url?: string | null;
         };
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
@@ -6360,6 +7571,32 @@ export interface components {
              */
             selector?: string | null;
         };
+        NewColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
+            name: string;
+            step?: components["schemas"]["Step"] | null;
+        };
+        NewSource: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            /** Format: uuid */
+            column?: string | null;
+            filter: components["schemas"]["SourceFilter"];
+            /**
+             * Format: int32
+             * @description 3 by default.
+             */
+            max_in_flight?: number | null;
+        };
+        NewTrigger: {
+            action: components["schemas"]["TriggerAction"];
+            /**
+             * Format: int32
+             * @description 1 by default.
+             */
+            max_running?: number | null;
+            name: string;
+            on: components["schemas"]["TriggerOn"];
+        };
         NicFacts: {
             driver?: string | null;
             name: string;
@@ -6636,6 +7873,8 @@ export interface components {
             type?: string;
         };
         Project: {
+            /** @description Boards are on (docs/boards.md §2); off by default. */
+            boards?: boolean;
             /** Format: date-time */
             created_at: string;
             /** @description What the UI shows: as people typed it, or `name` when they didn't. */
@@ -6716,6 +7955,11 @@ export interface components {
             bindings: components["schemas"]["SecretBinding"][];
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
+        };
+        /** @description What `PATCH /v1/projects/{project}/settings` changes; what's left out stays. */
+        ProjectSettings: {
+            /** @description Turn boards on or off (docs/boards.md §2). */
+            boards?: boolean | null;
         };
         /** @description A change the assistant proposes to what only its person writes (D4). */
         Proposal: {
@@ -6992,6 +8236,9 @@ export interface components {
         RemoveHost: {
             detach_stopped?: boolean;
         };
+        RenameBoard: {
+            name: string;
+        };
         RenameOrg: {
             name: string;
         };
@@ -7051,6 +8298,17 @@ export interface components {
             /** @description `approve`, `deny` or `escalate`. */
             verdict: string;
         };
+        /** @description `POST …/cards/{card}/review`. */
+        ReviewCard: {
+            /** @description Required to request changes: it goes to the card's thread. */
+            comment?: string;
+            decision: components["schemas"]["ReviewChoice"];
+        };
+        /**
+         * @description What a person decides at a card's gate.
+         * @enum {string}
+         */
+        ReviewChoice: "approve" | "request_changes";
         /** @description What auto-review has done lately, to tune it by. */
         ReviewCounts: {
             /** Format: int64 */
@@ -7070,6 +8328,23 @@ export interface components {
              */
             overruled: number;
         };
+        /** @description One decision of a card's current review. */
+        ReviewDecision: {
+            /** Format: date-time */
+            at: string;
+            /** @description Who: a person's name, or `agent reviewer`. */
+            by: string;
+            comment?: string;
+            /** @description `approve`, `request_changes` or `force`. */
+            decision: string;
+            /** Format: uuid */
+            user?: string | null;
+        };
+        /**
+         * @description Where a card's gate stands.
+         * @enum {string}
+         */
+        ReviewState: "agent" | "pending" | "approved" | "changes_requested";
         /** @enum {string} */
         ReviewVerdict: "comment" | "approve" | "request_changes";
         Reviews: {
@@ -7125,6 +8400,12 @@ export interface components {
             title: string;
             /** @description What woke it, oldest first. */
             woke_on: components["schemas"]["InboxItem"][];
+        };
+        /** @enum {string} */
+        RunOutcome: "started" | "skipped" | "filtered" | "failed";
+        /** @description `POST …/triggers/{id}/run`: fire it by hand, with a test body for a webhook. */
+        RunTrigger: {
+            body?: unknown;
         };
         /** @enum {string} */
         SaveApproval: "always" | "none";
@@ -7267,6 +8548,13 @@ export interface components {
             path: string;
             viewed: boolean;
         };
+        /** @description `POST …/cards/{card}/issue`: close or reopen its issue. */
+        SetIssueState: {
+            /** @description A GitHub issue: open or closed. */
+            open?: boolean | null;
+            /** @description A Linear issue: its team's workflow state's ID. */
+            state?: string | null;
+        };
         SetOrgRole: {
             role: components["schemas"]["OrgRole"];
         };
@@ -7339,6 +8627,50 @@ export interface components {
             note?: string | null;
             snapshot: string;
         };
+        /** @description A board's source of cards. */
+        Source: {
+            access: components["schemas"]["ThreadAccess"];
+            /**
+             * Format: uuid
+             * @description Where new cards go; the board's first column without one.
+             */
+            column?: string | null;
+            /** @description Whom its threads act as. */
+            created_by?: string | null;
+            enabled: boolean;
+            /** @description Why its last sync failed; it keeps its last good state meanwhile. */
+            error?: string | null;
+            filter: components["schemas"]["SourceFilter"];
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            max_in_flight: number;
+            /** Format: date-time */
+            synced_at?: string | null;
+        };
+        /** @description What a source reads (docs/board-automation.md §8.1). */
+        SourceFilter: {
+            /** @description A GitHub login. */
+            assignee?: string | null;
+            /** @enum {string} */
+            kind: "github";
+            labels?: string[];
+            /**
+             * Format: int64
+             * @description Its number.
+             */
+            milestone?: number | null;
+            /** @description `owner/name`. */
+            repo: string;
+        } | {
+            /** @description An assignee's email. */
+            assignee?: string | null;
+            /** @enum {string} */
+            kind: "linear";
+            labels?: string[];
+            /** @description The team's ID. */
+            team: string;
+        };
         /** @description `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread. */
         SpawnSubagent: {
             effort?: components["schemas"]["Effort"] | null;
@@ -7381,6 +8713,36 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        /** @description A column's step: a prompt each card entering it gets in its thread. */
+        Step: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            advance?: components["schemas"]["Advance"];
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description The model the step's message asks for; the thread's otherwise. */
+            model?: string | null;
+            /** @description At most 16 KiB. */
+            prompt: string;
+        };
+        /** @description `board_step_done`. */
+        StepDone: {
+            /** @description At most 4 KiB. */
+            summary: string;
+            verdict?: components["schemas"]["StepVerdict"];
+        };
+        /** @description The cards a `board_step_done` acted on. */
+        StepDoneResult: {
+            cards: components["schemas"]["Card"][];
+        };
+        /**
+         * @description Where the turn a card's step started stands.
+         * @enum {string}
+         */
+        StepState: "sent" | "running" | "done";
+        /**
+         * @description What `board_step_done` says of a step.
+         * @enum {string}
+         */
+        StepVerdict: "done" | "blocked" | "approve" | "request_changes";
         /** @description One check of `POST /v1/storage/{store}/test`. */
         StoreCheck: {
             detail?: string | null;
@@ -7571,6 +8933,27 @@ export interface components {
         };
         /** @enum {string} */
         ThreadAccess: "supervised" | "full";
+        /** @description A card a thread is, for people: its board and the card as they see it. */
+        ThreadBoardCard: {
+            /** Format: uuid */
+            board: string;
+            board_name: string;
+            card: components["schemas"]["Card"];
+            column_name: string;
+        };
+        /** @description A card a thread is, as its agent's board tools see it. */
+        ThreadCard: {
+            /** Format: uuid */
+            board: string;
+            board_name: string;
+            /** Format: uuid */
+            card: string;
+            /** Format: uuid */
+            column: string;
+            column_name: string;
+            step?: components["schemas"]["StepState"] | null;
+            title: string;
+        };
         /** @description What a new thread gets unless it asks otherwise. */
         ThreadDefaults: {
             /** @description `[threads] default_access`. */
@@ -7761,6 +9144,118 @@ export interface components {
              */
             updated_at: number;
         };
+        Trigger: {
+            action: components["schemas"]["TriggerAction"];
+            /** Format: date-time */
+            created_at: string;
+            /** @description Whom its threads act as. */
+            created_by?: string | null;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            max_running: number;
+            name: string;
+            /**
+             * Format: date-time
+             * @description For a schedule: its next run.
+             */
+            next_at?: string | null;
+            on: components["schemas"]["TriggerOn"];
+            /** @description For a webhook: where to send it. */
+            url?: string | null;
+        };
+        /**
+         * @description What a trigger does. Titles, descriptions and prompts are templates
+         *     with `{{…}}` paths; values from outside go into prompts fenced as data.
+         */
+        TriggerAction: {
+            /** @description The board's ID or name. */
+            board: string;
+            /** @description A column's ID or name; the first column by default. */
+            column?: string | null;
+            description?: string;
+            /** @enum {string} */
+            kind: "card";
+            title: string;
+        } | {
+            /** @enum {string} */
+            kind: "message";
+            prompt: string;
+            /** @description For GitHub pull request events: the thread the pull request is linked to. */
+            pull_request_thread?: boolean;
+            /** Format: uuid */
+            thread?: string | null;
+        } | {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            effort?: components["schemas"]["Effort"] | null;
+            /** @enum {string} */
+            kind: "run";
+            model?: string | null;
+            prompt: string;
+            title: string;
+        };
+        /** @description A trigger made, with a webhook's secret: shown this once. */
+        TriggerCreated: {
+            secret?: string | null;
+            trigger: components["schemas"]["Trigger"];
+        };
+        /** @description What fires a trigger. */
+        TriggerOn: {
+            /** @enum {string} */
+            kind: "schedule";
+            schedule: string;
+            /** @description An IANA time zone; UTC by default. */
+            tz?: string | null;
+        } | {
+            auth?: components["schemas"]["WebhookAuth"];
+            /** @description A body path holding a delivery ID; `X-Anastro-Delivery` otherwise. */
+            delivery?: string | null;
+            filters?: components["schemas"]["BodyFilter"][];
+            /**
+             * @description The header with the secret or signature: `X-Anastro-Secret` or
+             *     `X-Anastro-Signature` by default.
+             */
+            header?: string | null;
+            /** @enum {string} */
+            kind: "webhook";
+        } | {
+            /** @description By this GitHub login. */
+            author?: string | null;
+            /** @description Pull requests into this base branch. */
+            base?: string | null;
+            /** @description For `push`: branches matching this (`*` any characters). */
+            branch?: string | null;
+            /** @description For `check_failed`: only these checks. */
+            checks?: string[];
+            /** @description Draft pull requests too. */
+            drafts?: boolean;
+            event: components["schemas"]["GithubEvent"];
+            /** @enum {string} */
+            kind: "github";
+            /** @description Pull requests with all these labels. */
+            labels?: string[];
+            /** @description One of the project's repositories; all of them without one. */
+            repo?: string | null;
+        };
+        /** @description One firing. */
+        TriggerRun: {
+            /** Format: date-time */
+            at: string;
+            /** Format: uuid */
+            card?: string | null;
+            error?: string | null;
+            /** @description `schedule`, `webhook`, `github` or `manual`. */
+            fired_by: string;
+            /** Format: uuid */
+            id: string;
+            outcome: components["schemas"]["RunOutcome"];
+            /** Format: uuid */
+            thread?: string | null;
+        };
+        TriggerSecret: {
+            secret: string;
+        };
         Unmovable: {
             /** Format: uuid */
             machine: string;
@@ -7820,6 +9315,43 @@ export interface components {
             working_days?: string | null;
             working_hours?: string | null;
         };
+        /** @description What a card change sets; what's left out stays. A new `column` is a move. */
+        UpdateCard: {
+            /** Format: uuid */
+            column?: string | null;
+            description?: string | null;
+            /**
+             * @description Move it out of a gated column it isn't approved in: project owners
+             *     and org admins only, and recorded.
+             */
+            force?: boolean;
+            /**
+             * Format: int32
+             * @description 0-based, in the column it ends up in; the end without one.
+             */
+            position?: number | null;
+            title?: string | null;
+        };
+        /** @description What a column change sets; what's left out stays. */
+        UpdateColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
+            gate?: components["schemas"]["ColumnGate"] | null;
+            /** @description Replaces the column's Linear states: {team ID: state ID}; `{}` clears them. */
+            linear_states?: {
+                [key: string]: string;
+            } | null;
+            name?: string | null;
+            /** Format: uuid */
+            on_closed?: string | null;
+            /**
+             * Format: uuid
+             * @description A column of the board; `null` removes the rule.
+             */
+            on_merged?: string | null;
+            /** Format: int32 */
+            position?: number | null;
+            step?: components["schemas"]["Step"] | null;
+        };
         UpdateConnection: {
             label?: string | null;
             /** @description The enabled vaults, by name or ID. */
@@ -7857,6 +9389,18 @@ export interface components {
             name?: string | null;
             projects?: string[] | null;
             url?: string | null;
+        };
+        UpdateSource: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            /**
+             * Format: uuid
+             * @description `null`: the board's first column.
+             */
+            column?: string | null;
+            enabled?: boolean | null;
+            filter?: components["schemas"]["SourceFilter"] | null;
+            /** Format: int32 */
+            max_in_flight?: number | null;
         };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
@@ -7900,6 +9444,16 @@ export interface components {
             enabled?: boolean | null;
             every?: string | null;
             note?: string | null;
+        };
+        UpdateTrigger: {
+            action?: components["schemas"]["TriggerAction"] | null;
+            enabled?: boolean | null;
+            /** Format: int32 */
+            max_running?: number | null;
+            name?: string | null;
+            on?: components["schemas"]["TriggerOn"] | null;
+            /** @description Make its threads act as you from now on; recorded. */
+            take_over?: boolean;
         };
         /** @enum {string} */
         Urgency: "low" | "normal" | "high";
@@ -8046,6 +9600,11 @@ export interface components {
             /** @description `approval` or `question`, when waiting. */
             waiting_on?: string | null;
         };
+        /**
+         * @description How a webhook's sender proves it.
+         * @enum {string}
+         */
+        WebhookAuth: "secret" | "hmac";
         /** @description The caller as the API sees it. */
         WhoAmI: {
             /** @enum {string} */
@@ -8120,6 +9679,49 @@ export interface components {
             user: string;
             /** @description A recovery link's user's name. */
             user_name?: string | null;
+        };
+        /** @description Controls apply in list order before a run or transition. Moves respect dependencies and review gates. */
+        WorkflowAction: {
+            /** @enum {string} */
+            type: "auto_start_agent";
+        } | {
+            prompt?: string | null;
+            /** @enum {string} */
+            type: "queue_run";
+        } | {
+            /** @enum {string} */
+            type: "enable_plan_mode";
+        } | {
+            /** @enum {string} */
+            type: "disable_plan_mode";
+        } | {
+            /** @enum {string} */
+            type: "reset_agent_context";
+        } | {
+            mode: components["schemas"]["ThreadAccess"];
+            /** @enum {string} */
+            type: "set_session_mode";
+        } | {
+            /** @enum {string} */
+            type: "move_to_next";
+        } | {
+            /** @enum {string} */
+            type: "move_to_previous";
+        } | {
+            /** Format: uuid */
+            column: string;
+            /** @enum {string} */
+            type: "move_to_step";
+        };
+        /**
+         * @description Explicit events replace the legacy prompt-on-entry and advance behavior.
+         *     An empty object disables automatic actions while retaining the step prompt.
+         */
+        WorkflowEvents: {
+            on_enter?: components["schemas"]["WorkflowAction"][];
+            on_exit?: components["schemas"]["WorkflowAction"][];
+            on_turn_complete?: components["schemas"]["WorkflowAction"][];
+            on_turn_start?: components["schemas"]["WorkflowAction"][];
         };
         WorkstationMount: {
             /** Format: uuid */
@@ -10070,6 +11672,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WhoAmI"];
+                };
+            };
+        };
+    };
+    list_board_notices: {
+        parameters: {
+            query?: {
+                /** @description Only this org's. */
+                org?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNotice"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_board_notice_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNoticeSettings"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_board_notice_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BoardNoticeSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNoticeSettings"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -14107,6 +15797,28 @@ export interface operations {
             };
         };
     };
+    org_events: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Hints of what changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+        };
+    };
     get_git_settings: {
         parameters: {
             query?: never;
@@ -14456,6 +16168,173 @@ export interface operations {
             };
             /** @description You're the last owner */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_linear_workspaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"][];
+                };
+            };
+        };
+    };
+    connect_linear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectLinear"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_linear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_linear_workspace_teams: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_linear_webhook_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinearWebhookSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15144,6 +17023,913 @@ export interface operations {
             };
         };
     };
+    list_boards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Board"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Boards are off for the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateBoard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A board or column name in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Boards are off for the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rename_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameBoard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddCard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such board, column or thread */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The thread is on the board already */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such board, card or column */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_board_card_dependency: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddDependency"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It would wait for itself */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_board_card_dependency: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+                on: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_board_card_issue_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetIssueState"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    review_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description You may not review it */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It isn't waiting for people's review */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has a thread */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddColumn"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A column of that name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                column: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has cards */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                column: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateColumn"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A column of that name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_board_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewSource"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSource"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_project_inference: {
         parameters: {
             query?: never;
@@ -15194,6 +17980,160 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectInference"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_project_issues: {
+        parameters: {
+            query: {
+                /** @description Words of the title. */
+                q: string;
+            };
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueHit"][];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_project_linear_teams: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"][];
+                };
+            };
+        };
+    };
+    add_project_linear_team: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddLinearTeam"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_project_linear_team: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or key */
+                team: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_linear_team_states: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or key */
+                team: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearState"][];
                 };
             };
             404: {
@@ -15894,6 +18834,341 @@ export interface operations {
             };
         };
     };
+    update_project_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_triggers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Trigger"][];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewTrigger"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerCreated"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Trigger"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTrigger"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerCreated"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    run_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunTrigger"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerRun"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_trigger_runs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerRun"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotate_trigger_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerSecret"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     claim_redirect: {
         parameters: {
             query?: never;
@@ -16568,6 +19843,563 @@ export interface operations {
             };
             /** @description An assistant's chat */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_boards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBoards"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Boards are off for the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_board: {
+        parameters: {
+            query?: {
+                /** @description Only this column's cards (its ID or name). */
+                column?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_add_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentAddCard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_edit_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentEditCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_depend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentDepend"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It would wait for itself */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_message_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMessage"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_move_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMoveCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_read_card: {
+        parameters: {
+            query?: {
+                /** @description How many of the last messages (default 5, at most 50). */
+                last?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardRead"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_start_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_stop_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_step_done: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepDone"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StepDoneResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No step of this thread's is under way */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    thread_board_cards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadBoardCard"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

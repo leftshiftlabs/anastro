@@ -319,7 +319,11 @@ mod tests {
         assert_eq!(ctx.org.as_deref(), Some("acme"));
         assert_eq!(ctx.nodes[0].addrs.len(), 1, "direct addresses stay");
         // The document lists the control plane only: workers stay.
-        let w1 = ctx.nodes.iter().find(|n| n.name == "w1").expect("the worker stays");
+        let w1 = ctx
+            .nodes
+            .iter()
+            .find(|n| n.name == "w1")
+            .expect("the worker stays");
         assert_eq!(w1.node_id.to_string(), worker.to_string());
         assert_eq!(w1.addrs.len(), 1);
         assert_eq!(ctx.nodes.iter().filter(|n| n.name == "cp1").count(), 1);

@@ -5,6 +5,7 @@
 // as the first admin's device. Playwright runs this before the tests and the
 // function it returns after them.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -95,8 +96,11 @@ export default async function stack() {
     child.stdout?.on("data", log);
     child.stderr?.on("data", log);
     children.push(child);
+    return child;
   };
   const file = (name: string) => join(tmp, name);
+  writeFileSync(file("inference.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+  writeFileSync(file("tokens.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
 
   // The node's iroh endpoint, which forwards the cluster API to apid's socket.
   run("machined", anastrod, [
@@ -161,12 +165,17 @@ export default async function stack() {
     agentsToken,
     "--agents-socket",
     file("apid-agents.sock"),
+    "--inference-kek-file",
+    file("inference.key"),
+    "--token-key-file",
+    file("tokens.key"),
+    "--inference-allow-http",
   ]);
   await until("apid", async () => (await fetch(`${API}/healthz`)).ok);
   await until("the first admin", async () => sql("select count(*) from auth.users") === "1");
 
   // Its build (`pnpm build` in agents/), on the Node running this.
-  run(
+  const startAgents = () => run(
     "agents",
     process.execPath,
     ["dist/main.js"],
@@ -179,14 +188,24 @@ export default async function stack() {
     },
     join(root, "agents"),
   );
+  let agents = startAgents();
   await until("the agents sidecar", async () => (await fetch(`http://127.0.0.1:${AGENTS_PORT}/healthz`)).ok);
   // The admin's device is admitted once apid has published it.
   await until("the admin's device", async () => readFileSync(file("identities.json"), "utf8").includes(admin));
 
-  return async () => {
+  const stop = async () => {
     for (const c of children) c.kill("SIGTERM");
     await Promise.all(children.map((c) => new Promise((r) => (c.exitCode !== null ? r(null) : c.once("exit", r)))));
     execFileSync("dropdb", [...pg, "--if-exists", "--force", DATABASE]);
     rmSync(tmp, { recursive: true, force: true });
   };
+  return Object.assign(stop, {
+    async restartAgents() {
+      const exited = new Promise((resolve) => agents.once("exit", resolve));
+      agents.kill("SIGTERM");
+      await exited;
+      agents = startAgents();
+      await until("the restarted agents sidecar", async () => (await fetch(`http://127.0.0.1:${AGENTS_PORT}/healthz`)).ok);
+    },
+  });
 }

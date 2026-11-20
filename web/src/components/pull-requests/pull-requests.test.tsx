@@ -155,7 +155,7 @@ test("without GitHub on the cluster, the tabs say how to turn it on", async () =
   useUi.getState().inspectPullRequests();
   renderPanel();
   expect(await screen.findByText("GitHub isn't enabled on this cluster")).toBeInTheDocument();
-  expect(screen.getByText(/anastroctl github app create/)).toBeInTheDocument();
+  expect(screen.getByText(/anastroctl apps github setup create/)).toBeInTheDocument();
 });
 
 test("a pull request's summary, merge, review, timeline and its number on mod+Shift+K", async () => {

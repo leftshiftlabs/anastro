@@ -61,12 +61,12 @@ export function PullRequestsUnavailable({ error, retry }: { error: unknown; retr
     status === 503
       ? [
           "GitHub isn't enabled on this cluster",
-          "A cluster admin turns it on with [integrations.github] enabled = true in the cluster's config, then registers the GitHub App: Settings → Integrations → GitHub, or anastroctl github app create.",
+          "A cluster admin turns it on with [integrations.github] enabled = true in the cluster's config, then registers the GitHub App: Settings → Integrations → GitHub, or anastroctl apps github setup create.",
         ]
       : status === 409
         ? [
             "This cluster has no GitHub App yet",
-            "A cluster admin registers it (Settings → Integrations → GitHub, or anastroctl github app create), and an org admin installs it on the org's repositories (anastroctl github installation add).",
+            "A cluster admin registers it (Settings → Integrations → GitHub, or anastroctl apps github setup create), and an org admin installs it on the org's repositories (anastroctl apps github installation add).",
           ]
         : ["Pull requests unavailable", null];
   return (

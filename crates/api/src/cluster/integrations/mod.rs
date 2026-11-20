@@ -12,8 +12,10 @@ mod agent;
 mod gh;
 mod git;
 pub(crate) mod github;
+pub(super) mod issues;
+pub(crate) mod linear;
 pub mod mcp;
-mod pulls;
+pub(super) mod pulls;
 pub(crate) mod redirects;
 mod secrets;
 
@@ -48,12 +50,15 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(secrets::router())
         .merge(mcp::router())
         .merge(redirects::router())
+        .merge(linear::router())
 }
 
 /// What `apid` needs for §19; one per process, any node serves any request.
 pub struct Integrations {
     kek: Kek,
     github: Option<GithubSettings>,
+    /// Linear's API, for orgs' Linear apps (docs/board-automation.md §10.2).
+    linear: anastro_integrations::linear::Linear,
     opd: Option<OpdClient>,
     /// `https://<api.public_hostname>`: webhooks and GitHub's redirects.
     public_url: Option<String>,
@@ -111,6 +116,7 @@ impl Integrations {
         Self {
             kek,
             github: None,
+            linear: Default::default(),
             opd: None,
             public_url: None,
             app: Mutex::default(),
@@ -142,6 +148,12 @@ impl Integrations {
         self
     }
 
+    /// Linear's API somewhere else (a fake, in tests).
+    pub fn with_linear(mut self, linear: anastro_integrations::linear::Linear) -> Self {
+        self.linear = linear;
+        self
+    }
+
     pub fn with_git_branch_enforcement(mut self, enabled: bool) -> Self {
         self.enforce_branch_prefix = enabled;
         self
@@ -152,9 +164,42 @@ impl Integrations {
         self
     }
 
+    /// Whether GitHub's webhooks reach this cluster (a public URL).
+    pub fn webhooks(&self) -> bool {
+        self.public_url.is_some()
+    }
+
+    /// The hooks hostname's URL, where webhooks come in.
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
     pub fn with_public_url(mut self, url: Option<String>) -> Self {
         self.public_url = url.map(|u| u.trim_end_matches('/').to_owned());
         self
+    }
+
+    /// Seal bytes with `integrations/kek` under `context`: the wrapped key and the ciphertext.
+    pub(crate) fn seal_bytes(&self, context: &str, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let s = self.kek.seal(context, plain);
+        (s.wrapped_dek, s.ciphertext)
+    }
+
+    pub(crate) fn open_bytes(
+        &self,
+        context: &str,
+        dek: &[u8],
+        ciphertext: &[u8],
+    ) -> Option<Vec<u8>> {
+        self.kek
+            .open(
+                context,
+                &Sealed {
+                    wrapped_dek: dek.to_vec(),
+                    ciphertext: ciphertext.to_vec(),
+                },
+            )
+            .ok()
     }
 
     fn seal<T: Serialize>(&self, context: &str, value: &T) -> SealedRow {
@@ -242,7 +287,7 @@ impl Integrations {
         self.try_app(db).await?.ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
-                "this cluster has no GitHub App yet: `anastroctl github app create`",
+                "this cluster has no GitHub App yet: `anastroctl apps github setup create`",
             )
         })
     }

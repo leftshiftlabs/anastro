@@ -1,6 +1,6 @@
 // T3 Code's command palette (MIT; see THIRD_PARTY_NOTICES.md): CommandPalette,
 // CommandPaletteContent and CommandPaletteResults, on Base UI's autocomplete.
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
   ArrowDownIcon,
@@ -19,12 +19,13 @@ import {
   MoonIcon,
   PanelRightIcon,
   SettingsIcon,
+  SquareKanbanIcon,
   SquarePenIcon,
   SunIcon,
   TextSearchIcon,
 } from "lucide-react";
 import { type KeyboardEvent, useEffect, useState } from "react";
-import { threadsQuery } from "@/api/queries";
+import { boardsQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { filterGroups, type PaletteGroup, type PaletteItem, type PaletteSubmenu, RECENT_THREAD_LIMIT, rootGroups } from "@/lib/command-palette";
@@ -35,6 +36,7 @@ import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings, useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { openAddProject } from "./add-project";
+import { openNewBoard } from "./new-board";
 import { openNewOrg } from "./new-org";
 import { openFileSearch } from "./file-search";
 import { copyThreadReference } from "./thread-menu";
@@ -119,6 +121,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
   const [views, setViews] = useState<string[]>(initial ? [initial] : []);
 
   const lists = useQueries({ queries: projects.map((p) => threadsQuery(p.id)) });
+  const boards = useQuery({ ...boardsQuery(project?.id ?? ""), enabled: !!project && !project.one_off_for && !!project.boards });
   const projectName = new Map(projects.map((p) => [p.id, p.display_name]));
   const threads = lists
     .flatMap((l) => l.data ?? [])
@@ -250,6 +253,28 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       icon: <FolderPlusIcon className={ICON} />,
       run: openAddProject,
     },
+    ...(project && !project.one_off_for && project.boards
+      ? [
+          {
+            kind: "action" as const,
+            value: "action:new-board",
+            title: "New board",
+            description: project.display_name,
+            searchTerms: ["new board", "create board", "kanban", "columns"],
+            icon: <SquareKanbanIcon className={ICON} />,
+            run: () => openNewBoard(project),
+          },
+          ...(boards.data ?? []).map((b) => ({
+            kind: "action" as const,
+            value: `board:${b.id}`,
+            title: b.name,
+            description: `Board in ${project.display_name}`,
+            searchTerms: [b.name, `board ${b.name}`, "board", "kanban"],
+            icon: <SquareKanbanIcon className={ICON} />,
+            run: () => void navigate({ to: "/projects/$projectId/boards/$boardId", params: { projectId: project.id, boardId: b.id } }),
+          })),
+        ]
+      : []),
     {
       kind: "action",
       value: "action:new-org",

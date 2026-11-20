@@ -23,6 +23,8 @@ anastro-secretd.workspace = true
 anastro-keyd.workspace = true
 anyhow.workspace = true
 humantime = "2"
+# Triggers' schedules in their time zones (src/cluster/schedule.rs).
+jiff = "0.2"
 cedar-policy.workspace = true
 data-encoding = "2"
 futures = "0.3"

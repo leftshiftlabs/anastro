@@ -1,11 +1,13 @@
 //! Request and response types shared by the server and generated clients.
 
 pub mod assistant;
+pub mod boards;
 pub mod credentials;
 pub mod dwfs;
 pub mod hardware;
 pub mod inference;
 pub mod integrations;
+pub mod linear;
 pub mod machines;
 pub mod mcp;
 pub mod orgs;
@@ -14,6 +16,7 @@ pub mod redirect;
 pub mod secrets;
 pub mod storage;
 pub mod threads;
+pub mod triggers;
 
 use std::collections::BTreeMap;
 

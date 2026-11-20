@@ -1099,6 +1099,77 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(prompts.some).not.toContain("call project_notes");
   });
 
+  it("describes the project's boards, and runs them through apid, asking first to move a card", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const card = crypto.randomUUID();
+    fake.boards = [
+      {
+        id: crypto.randomUUID(),
+        name: "Release",
+        columns: [
+          { id: "c1", name: "Backlog", position: 0, cards: 1 },
+          { id: "c2", name: "Build", position: 1, cards: 0, step: { prompt: "Build it.", advance: "when_done" } },
+        ],
+      },
+    ];
+    fake.cards = [{ id: card, column: "c1", position: 0, title: "Dark mode", description: "", pull_requests: [], created_at: "2026-11-17T00:00:00Z", updated_at: "2026-11-17T00:00:00Z" }];
+    let prompt = "";
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            (context) => {
+              prompt = JSON.stringify(context.messages);
+              return fauxAssistantMessage(fauxToolCall("board_get", { board: "Release" }), { stopReason: "toolUse" });
+            },
+            fauxAssistantMessage(fauxToolCall("board_add", { board: "Release", title: "Write the docs" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("board_move", { card, column: "Build" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("board_step_done", { summary: "Filed and moved." }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("done"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "plan the release" });
+    // Filing a draft doesn't ask; moving does.
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    expect(waiting.pending_approvals[0]).toMatchObject({ tool: "board_move", summary: `move card ${card} to Build` });
+    expect(fake.calls.some((c) => c.path === `/v1/threads/${thread}/board/cards` && c.method === "POST")).toBe(true);
+    expect(fake.calls.some((c) => c.path.endsWith("/move"))).toBe(false);
+    await h.decide(thread, waiting.pending_approvals[0]!.id, { decision: "approved", decided_by: "user:alice" });
+    await settled(h, thread);
+    expect(prompt).toContain("This project has boards");
+    expect(prompt).toContain("Release (Backlog → Build*)");
+    const move = fake.calls.find((c) => c.path === `/v1/threads/${thread}/board/cards/${card}/move`)!;
+    expect(move.body).toEqual({ column: "Build" });
+    expect(move.headers.authorization).toBe(`Bearer token-${thread}`);
+    expect(fake.calls.find((c) => c.path.endsWith("/board/step-done"))!.body).toEqual({ summary: "Filed and moved.", verdict: "done" });
+    const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result").map((e) => JSON.stringify(e.model));
+    expect(results[0]).toContain(`- ${card} Dark mode (draft)`);
+    expect(results[1]).toContain("filed: ");
+  });
+
+  it("leaves boards out of the prompt while the project's boards are off", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    let prompt = "";
+    const h = host(fake, new Map([[thread, [(context) => {
+      prompt = JSON.stringify(context.messages);
+      return fauxAssistantMessage(fauxToolCall("board_list", {}), { stopReason: "toolUse" });
+    }, fauxAssistantMessage("done")]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi" });
+    await settled(h, thread);
+    expect(prompt).not.toContain("This project has boards");
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result.model)).toContain("boards are off for this project");
+  });
+
   it("streams a running command's output to whoever watches the thread, as it comes", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
@@ -1596,6 +1667,61 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("applies queued workflow controls at the next turn and keeps them after takeover", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const script = new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("user_ask", QUESTIONS), { stopReason: "toolUse" }),
+      fauxAssistantMessage("First turn finished"),
+      fauxAssistantMessage("Planning now"),
+      fauxAssistantMessage("Building now"),
+    ]]]);
+    const h = host(fake, script);
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "Investigate" });
+    const question = await until(async () => (await h.state(thread)).pending_questions[0], "question");
+    const request = { message: "Plan next", mode: "queue" as const, request_id: "workflow-1",
+      workflow: { key: "card:1", plan_mode: true, access: "supervised" as const, reset_context: true } };
+    const submitted = await h.submit(thread, request);
+    expect(await h.submit(thread, request)).toEqual(submitted);
+    const [before] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(before).toMatchObject({ plan_mode: false, access: "full" });
+    await expect(h.steerQueued(thread, submitted.submission_id)).rejects.toMatchObject({ status: 409 });
+    await h.withdraw(thread, submitted.submission_id);
+    await h.submit(thread, { ...request, request_id: "workflow-replacement" });
+    await h.answer(thread, question.id, { dismiss: true, answered_by: "user:alice" });
+    await until(async () => (await kinds(h, thread)).filter((k) => k === "pi.assistant").length >= 3 ? true : undefined, "queued turn");
+    await settled(h, thread);
+    const [after] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(after).toMatchObject({ plan_mode: true, access: "supervised" });
+    expect((await kinds(h, thread)).filter((k) => k === "pi.reset")).toHaveLength(1);
+    // Another message admitted with the same entry controls doesn't reset twice.
+    await h.submit(thread, { ...request, request_id: "workflow-repeat" });
+    await settled(h, thread);
+    expect((await kinds(h, thread)).filter((k) => k === "pi.reset")).toHaveLength(1);
+    await h.stop();
+    const reopened = host(fake, new Map());
+    await reopened.submit(thread, { message: "Implement", mode: "queue", workflow: { plan_mode: false, access: "full" } });
+    await settled(reopened, thread);
+    const [built] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(built).toMatchObject({ plan_mode: false, access: "full" });
+  });
+
+  it("blocks implementation tools in plan mode even with full access", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const h = host(fake, new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("machine_create", { name: "should-not-exist" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Here is the plan"),
+    ]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    await h.submit(thread, { message: "Plan it", mode: "queue", workflow: { plan_mode: true } });
+    await settled(h, thread);
+    expect(fake.machines.size).toBe(0);
+    expect(JSON.stringify(await log(h, thread))).toContain("Plan mode");
+    await h.submit(thread, { message: "Now implement", mode: "queue", workflow: { plan_mode: false } });
+    await settled(h, thread);
   });
 
   it("compacts a thread's context on request, and before a message that asks for it", async () => {

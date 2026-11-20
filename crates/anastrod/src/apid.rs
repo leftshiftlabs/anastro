@@ -453,6 +453,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     anastro_api::cluster::assistant::spawn(state.clone());
     anastro_api::cluster::threads::spawn_archive_settled(state.clone());
     anastro_api::push::spawn(state.clone());
+    anastro_api::cluster::boards::spawn(state.clone());
     let app = anastro_api::app(
         state.clone(),
         ServeOptions {

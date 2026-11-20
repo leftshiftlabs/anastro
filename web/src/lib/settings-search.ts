@@ -22,7 +22,8 @@ export type SettingsPath =
   | "/settings/inference"
   | "/settings/mcp"
   | "/settings/secrets"
-  | "/settings/github";
+  | "/settings/github"
+  | "/settings/linear";
 
 export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings": "Account",
@@ -45,6 +46,7 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings/mcp": "Connectors",
   "/settings/secrets": "Secrets",
   "/settings/github": "GitHub",
+  "/settings/linear": "Linear",
 };
 
 export type SettingsSearchItem = { id: string; title: string; to: SettingsPath; terms?: string[] };
@@ -98,6 +100,8 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "claude", "subscription", "setup-token", "api key", "models"] },
   { id: "mcp", title: "Connectors", to: "/settings/mcp", terms: ["mcp", "mcp servers", "tools", "integrations"] },
   { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
+  { id: "board-notices-review", title: "Board notifications", to: "/settings/notifications", terms: ["boards", "review", "gate", "trigger", "source", "blocked"] },
+  { id: "linear-workspaces", title: "Linear workspaces", to: "/settings/linear", terms: ["linear", "issues", "teams", "webhook", "oauth"] },
   { id: "github-repos", title: "Repositories", to: "/settings/github", terms: ["github", "git", "repos", "read-write", "project"] },
   { id: "github-account", title: "GitHub account", to: "/settings", terms: ["link", "commits", "author", "email", "github"] },
   { id: "onepassword", title: "1Password connections", to: "/settings/secrets", terms: ["connect", "service account", "token", "vault", "write vault"] },

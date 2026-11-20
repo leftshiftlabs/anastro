@@ -1,7 +1,8 @@
 # Boards
 
-Status: built on the `boards` branch, as described except where §9 says
-otherwise; not yet on main.
+Status: built as described, except where §9 says otherwise. The code is in
+`crates/db/src/boards.rs`, `crates/api/src/cluster/boards.rs`,
+`crates/anastroctl/src/boards.rs` and `web/src/routes/board.tsx`.
 
 A project's threads are a list today (§15.2): each person orders, pins,
 snoozes and settles them for themselves (§14.15). That works for following
@@ -34,17 +35,10 @@ a pipeline: one step plans, the next implements, the next reviews.
 
 ### Non-goals (this version)
 
-- Importing issues from GitHub (or anywhere else) as cards. The GitHub App
-  can read issues now, so this is the natural next step (§9).
-- Live pull request state on cards. A card shows its thread's linked pull
-  requests by number; their state is read from GitHub only in the thread's
-  Pull requests tab, as now (§19.1).
-- Agents moving cards or making them from inside a thread (§9).
-- Review gates that need a named person's approval to leave a column.
-  Supervised access (§14.6) already gates what an agent does; a column
-  without `advance` already waits for a person to move the card.
 - Per-person boards. A board belongs to its project.
-- Live push of board changes. The UI polls while a board is open (§6).
+
+Issue sources, live pull request state, agents' board tools and review
+gates were non-goals here; `docs/board-automation.md` adds them (§9).
 
 ## 2. Concepts
 
@@ -177,6 +171,67 @@ A new board gets its columns from a template, or the ones it's made with:
 
 The prompts are a starting point, edited like any other step.
 
+### 3.1 Explicit workflow events
+
+Built: a column can set `events` independently of its optional step prompt.
+The web column menu's **Edit step** has **Configure workflow events**.
+The same settings are accepted by `POST …/columns` and `PATCH …/columns/{column}`,
+and by `anastroctl board column events BOARD COLUMN --file events.json`.
+`--off`, or `"events": null`, restores the existing prompt-on-entry and
+`advance` behavior. An empty object disables automatic actions without
+removing the prompt. Existing columns keep their behavior until events are set.
+
+- `on_enter`: `auto_start_agent`, `queue_run`, `enable_plan_mode`,
+  `reset_agent_context`, `set_session_mode`.
+- `on_exit`: `disable_plan_mode`.
+- `on_turn_start`: `move_to_next`, `move_to_previous`, `move_to_step`.
+- `on_turn_complete`: the same moves, plus `disable_plan_mode`.
+
+An action is an object with `type`. `move_to_step` also takes `column`,
+a column UUID on the same board. `set_session_mode` takes `mode`, either
+`supervised` or `full`, and changes existing threads too. `queue_run` can
+supply `prompt`; otherwise it uses the column's step prompt. A run without
+either uses the card's title and description. Each event may start one
+turn or move once, and has at most eight actions. Invalid actions and
+destinations are refused; a referenced destination cannot be deleted.
+Create a board before configuring transitions that refer to its column IDs.
+
+For example, a work column can start on entry and move to Review on completion:
+
+```json
+{
+  "on_enter": [
+    { "type": "reset_agent_context" },
+    { "type": "set_session_mode", "mode": "supervised" },
+    { "type": "auto_start_agent" }
+  ],
+  "on_turn_complete": [{ "type": "move_to_next" }]
+}
+```
+
+Review can set `on_turn_start` to `[{"type":"move_to_previous"}]`.
+Sending a queued message then moves its card back and sends the destination
+prompt with the message as one turn. It does not also auto-start a second
+turn or follow a chain of message-triggered moves. Retries with the same
+request ID reuse the prepared message. Mid-turn steers do not run this event.
+Board-generated prompts and review feedback do not run it either.
+
+Entry controls are saved with the card's transition. They apply when its
+next queued turn begins, including when the previous turn is still running
+or the sidecar restarts. Context reset keeps the conversation log but
+removes earlier messages from the model's context. Plan mode instructs the
+agent to investigate and present a plan, blocks implementation tools, and
+requires approval for shell commands even with full access or a remembered
+allow rule. Read-only MCP tools, board reads, questions, and the task list
+remain available. Leaving a planning column can disable plan mode for the
+next turn. Pending controls wait while the project's boards are off.
+
+Completion actions work for any turn in an explicitly configured column,
+including one without a step prompt. Stopping or failing a turn does not
+advance its card. All moves still respect dependencies and review gates;
+a gate approval uses the configured completion destination. Shell-script
+hooks and Kandev's Office participant fan-out are not part of these events.
+
 ## 4. API
 
 Everything is under the project, so its roles decide (`x-resource` kind
@@ -212,7 +267,7 @@ route is an MCP tool for `anastroctl mcp serve` (`x-mcp`) except deletes.
 
 ## 5. Storage and the step worker
 
-Migration `0102_boards.sql`, a `boards` schema:
+Migration `0105_boards.sql`, a `boards` schema:
 
 ```sql
 create table boards.boards (
@@ -307,8 +362,10 @@ screen.
   its title and description, with **Start**.
 - **From a thread.** The thread menu has **Add to board**, listing the
   project's boards and their columns.
-- **Refreshing.** An open board refetches every 5 s and after each change
-  you make, as the thread list refetches every 15 s.
+- **Refreshing.** Live: the org's stream of hints
+  (`docs/board-automation.md` §2) refetches a board as it changes. While
+  the stream is down, an open board refetches every 5 s and shows a dot
+  saying it isn't live.
 - **A phone** (below 768 px, §15.7): one column fills the width, and the
   columns snap as you swipe between them, under a row of their names and
   counts that jumps to one. Dragging starts on a long press (250 ms) so a
@@ -366,7 +423,7 @@ API's answer on all of them.
 
 ## 9. Later
 
-`docs/board-automation.md` specifies the next part: live updates, board
+`docs/board-automation.md` adds the next part, built: live updates, board
 tools for agents, review gates, dependencies and pull request rules, GitHub
 and Linear issue sources, triggers, and notifications. Still later:
 

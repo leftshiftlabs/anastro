@@ -2774,6 +2774,127 @@
         ]
       }
     },
+    "/v1/board-notices": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Your board notices of the last 30 days, newest first.",
+        "operationId": "list_board_notices",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this org's.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BoardNotice"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/board-notices/settings": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Which board notices you hear.",
+        "operationId": "get_board_notice_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardNoticeSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "operationId": "set_board_notice_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardNoticeSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardNoticeSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/cluster/audit": {
       "get": {
         "tags": [
@@ -5161,7 +5282,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state says which org it's for, and the installing\nuser's GitHub account must reach the installation the redirect names.\nWithout a linked account the state keeps, for `anastroctl github\ninstallation add` once they've linked one.",
+        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state says which org it's for, and the installing\nuser's GitHub account must reach the installation the redirect names.\nWithout a linked account the state keeps, for `anastroctl apps github\ninstallation add` once they've linked one.",
         "operationId": "github_setup",
         "parameters": [
           {
@@ -8728,6 +8849,45 @@
         ]
       }
     },
+    "/v1/orgs/{org}/events": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "What changed in the org's projects, as server-sent events whose names\nare the hint's kind (`board`, `threads`, `thread-state`,\n`pull-requests`, `triggers`) and whose data is `{project, ids}`: what to\nrefetch. Only projects the caller can view; `thread-state` only for the\ncaller. An event `ready` opens the stream, and `lagged` says hints were\nlost, so the client should refetch everything.",
+        "operationId": "org_events",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hints of what changed",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      }
+    },
     "/v1/orgs/{org}/git": {
       "get": {
         "tags": [
@@ -9294,6 +9454,293 @@
         },
         "x-roles": [
           "org:viewer"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The org's connected Linear workspaces.",
+        "operationId": "list_linear_workspaces",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearWorkspace"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Connect a Linear workspace through its Linear app (client credentials):\nthe app registers its webhook when it has `admin` and the tunnel is on.\nConnecting it again takes new credentials. Recorded.",
+        "operationId": "connect_linear",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectLinear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Disconnect a workspace: its webhook goes, and projects' teams of it.\nCards and sources stay, and stop syncing. Recorded.",
+        "operationId": "disconnect_linear",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}/teams": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A workspace's teams, as Linear has them now, for projects to add.",
+        "operationId": "list_linear_workspace_teams",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearTeam"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}/webhook": {
+      "put": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A webhook added in Linear by hand (the app lacked `admin`): its signing secret.",
+        "operationId": "set_linear_webhook_secret",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinearWebhookSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearWorkspace"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
         ]
       }
     },
@@ -10414,6 +10861,1597 @@
         ]
       }
     },
+    "/v1/projects/{project}/boards": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The project's boards, by name, each with its columns.",
+        "operationId": "list_boards",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Board"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Boards are off for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a board, with a template's columns or the ones given.",
+        "operationId": "create_board",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBoard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A board or column name in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A board: its columns, and its cards with their threads.",
+        "operationId": "get_board",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Boards are off for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Delete a board and its cards; their threads stay.",
+        "operationId": "delete_board",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "operationId": "rename_board",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameBoard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Add a card: a draft, or one of the project's threads. It runs its\ncolumn's step.",
+        "operationId": "add_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such board, column or thread",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The thread is on the board already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Remove a card; its thread stays.",
+        "operationId": "delete_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Edit a card, or move it: a new `column` runs that column's step.",
+        "operationId": "update_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such board, card or column",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a card wait for another of the project's: it's blocked (can't\nstart, its column's step waits, it can't leave its column) until that's\nin its own board's last column.",
+        "operationId": "add_board_card_dependency",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDependency"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It would wait for itself",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Stop a card waiting for another.",
+        "operationId": "remove_board_card_dependency",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "on",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/issue": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Close or reopen a card's GitHub issue, as the app.",
+        "operationId": "set_board_card_issue_state",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetIssueState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Approve a card at its column's gate, or ask for changes (with a\ncomment, sent to its thread, whose column step then runs again).",
+        "operationId": "review_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "You may not review it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It isn't waiting for people's review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/start": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Start a draft: its thread, with its column's step if it has one.",
+        "operationId": "start_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has a thread",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/columns": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Add a column, at the end unless `position` says otherwise.",
+        "operationId": "add_board_column",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddColumn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A column of that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/columns/{column}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Delete an empty column.",
+        "operationId": "delete_board_column",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "column",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has cards",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Rename, move, or set or remove the step of a column.",
+        "operationId": "update_board_column",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "column",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateColumn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A column of that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/sources": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A board's sources.",
+        "operationId": "list_board_sources",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Source"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Add a source: its issues become the board's cards, acting as you.",
+        "operationId": "create_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/sources/{source}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Remove a source; its cards stay.",
+        "operationId": "delete_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Change a source; a new filter reads every issue again.",
+        "operationId": "update_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/sources/{source}/sync": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Sync a source now.",
+        "operationId": "sync_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/projects/{project}/inference": {
       "get": {
         "tags": [
@@ -10513,6 +12551,277 @@
         },
         "x-roles": [
           "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/issues": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Open issues of the project's repositories, to add one as a card.",
+        "operationId": "search_project_issues",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words of the title.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IssueHit"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The Linear teams the project uses: its sources and Add from an issue offer only these.",
+        "operationId": "list_project_linear_teams",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearTeam"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Add one of a connected workspace's teams to the project.",
+        "operationId": "add_project_linear_team",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddLinearTeam"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearTeam"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams/{team}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "remove_project_linear_team",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "team",
+            "in": "path",
+            "description": "Its ID or key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams/{team}/states": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A project team's workflow states, in order: for a card's Issue state and a column's Linear states.",
+        "operationId": "list_linear_team_states",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "team",
+            "in": "path",
+            "description": "Its ID or key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearState"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -11748,6 +14057,575 @@
         ]
       }
     },
+    "/v1/projects/{project}/settings": {
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Change the project's settings: turn boards on or off (docs/boards.md §2).\nTurned off, its boards stay as they are, hidden, and their steps wait.",
+        "operationId": "update_project_settings",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The project's triggers, by name.",
+        "operationId": "list_triggers",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Trigger"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a trigger; it acts as you. A webhook trigger's secret is in the\nanswer, this once.",
+        "operationId": "create_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "operationId": "get_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trigger"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Remove a trigger; what it made stays.",
+        "operationId": "delete_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Change a trigger. Its creator stays unless `take_over` makes it you,\nwhich is recorded. One that becomes a webhook gets a secret, shown this once.",
+        "operationId": "update_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/run": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Fire a trigger by hand, with a test body for a webhook's filters and\ntemplates. What it did.",
+        "operationId": "run_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerRun"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/runs": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A trigger's runs of the last 30 days, newest first.",
+        "operationId": "list_trigger_runs",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TriggerRun"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/secret": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Give a webhook trigger a new secret, shown this once; the old one stops working.",
+        "operationId": "rotate_trigger_secret",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerSecret"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/redirects/claim": {
       "post": {
         "tags": [
@@ -12794,6 +15672,924 @@
         },
         "x-roles": [
           "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The project's boards and their columns, with steps, and the cards this\nthread is.",
+        "operationId": "agent_boards",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentBoards"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Boards are off for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/boards/{board}": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A board's cards, each with its thread's status and step.",
+        "operationId": "agent_board",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "column",
+            "in": "query",
+            "description": "Only this column's cards (its ID or name).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "File a card: a draft, or with `start` a thread. A column with a step\nstarts what enters it, so a card goes there only with `start`.",
+        "operationId": "agent_add_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentAddCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}": {
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Edit a card's title or description.",
+        "operationId": "agent_edit_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentEditCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/depend": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a card wait for another of the project's, or stop it waiting.",
+        "operationId": "agent_depend",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentDepend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It would wait for itself",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/message": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Send a message to a card's thread: queued after its run, or\ninterrupting it.",
+        "operationId": "agent_message_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/move": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Move any of the project's cards to a column of its board, running that\ncolumn's step.",
+        "operationId": "agent_move_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentMoveCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/read": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A card and what its thread said last: its latest answer and the last\nmessages.",
+        "operationId": "agent_read_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "description": "How many of the last messages (default 5, at most 50).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardRead"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/start": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Start a draft: its thread, with its column's step if it has one.",
+        "operationId": "agent_start_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/stop": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Stop a card's thread, as its Stop button does. Its card doesn't move on.",
+        "operationId": "agent_stop_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/step-done": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Say this thread's step is done (or blocked): it acts on the cards whose\nstep this thread is working on. A turn ending without it counts as done.",
+        "operationId": "agent_step_done",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepDone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StepDoneResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No step of this thread's is under way",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/cards": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The cards a thread is, on its project's boards: none while boards are off.",
+        "operationId": "thread_board_cards",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadBoardCard"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -16076,6 +19872,131 @@
           "destructive"
         ]
       },
+      "AddCard": {
+        "type": "object",
+        "properties": {
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The first column without one."
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Cards of the project's it waits for."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Markdown, at most 64 KiB."
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueRef",
+                "description": "An issue to make it from: linked, as a source's are, with its title\nand body unless given."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "A thread of the project to put on the board; a draft without one."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One line, at most 200 characters; the thread's title by default."
+          }
+        }
+      },
+      "AddColumn": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "At most 40 characters, unique on the board."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0-based; the end without one."
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Step"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "AddDependency": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/dependencies`.",
+        "required": [
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The card it waits for, on any of the project's boards."
+          }
+        }
+      },
+      "AddLinearTeam": {
+        "type": "object",
+        "required": [
+          "workspace",
+          "team"
+        ],
+        "properties": {
+          "team": {
+            "type": "string",
+            "description": "Its ID or key."
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "AddMcpServer": {
         "type": "object",
         "description": "`POST /v1/orgs/{org}/mcp-servers`.",
@@ -16143,6 +20064,179 @@
           },
           "write": {
             "type": "boolean"
+          }
+        }
+      },
+      "Advance": {
+        "type": "string",
+        "description": "What a step does once its turn ends.",
+        "enum": [
+          "manual",
+          "when_done"
+        ]
+      },
+      "AgentAddCard": {
+        "type": "object",
+        "description": "`board_add`: a card on one of the project's boards.",
+        "required": [
+          "board",
+          "title"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "The board's ID or name."
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A column's ID or name; the first column by default."
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cards it waits for, by ID or the end of it."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start": {
+            "type": "boolean",
+            "description": "Start it at once, rather than leave a draft."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentBoards": {
+        "type": "object",
+        "description": "The project's boards, for a thread's agent (`board_list`).",
+        "required": [
+          "boards",
+          "cards"
+        ],
+        "properties": {
+          "boards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Board"
+            }
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadCard"
+            },
+            "description": "The cards this thread is."
+          }
+        }
+      },
+      "AgentDepend": {
+        "type": "object",
+        "description": "`board_depend`.",
+        "required": [
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "string",
+            "description": "The card it waits for: its ID, or the end of it."
+          },
+          "remove": {
+            "type": "boolean",
+            "description": "Remove the dependency instead."
+          }
+        }
+      },
+      "AgentEditCard": {
+        "type": "object",
+        "description": "`board_update`.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AgentMessage": {
+        "type": "object",
+        "description": "`board_message`.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "interrupt": {
+            "type": "boolean",
+            "description": "Interrupt its run rather than queue after it."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentMoveCard": {
+        "type": "object",
+        "description": "`board_move`.",
+        "required": [
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "string",
+            "description": "A column's ID or name on the card's board."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 first; the end by default."
+          }
+        }
+      },
+      "AgentReview": {
+        "type": "object",
+        "description": "A gate's agent reviewer: a sub-agent of the card's thread.",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string",
+            "description": "What it reviews for, at most 16 KiB."
           }
         }
       },
@@ -17133,6 +21227,269 @@
           "every-use"
         ]
       },
+      "Board": {
+        "type": "object",
+        "required": [
+          "id",
+          "project",
+          "name",
+          "columns",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BoardColumn"
+            },
+            "description": "In order."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "BoardColumn": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "position",
+          "cards"
+        ],
+        "properties": {
+          "cards": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many cards it has."
+          },
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnGate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "linear_states": {
+            "type": "object",
+            "description": "The Linear state a Linear card's issue moves to as it enters, by team ID.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "on_closed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where they go when they close unmerged."
+          },
+          "on_merged": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where its cards go when their thread's pull requests merge."
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 first."
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Step"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "BoardDetail": {
+        "type": "object",
+        "required": [
+          "board",
+          "cards"
+        ],
+        "properties": {
+          "board": {
+            "$ref": "#/components/schemas/Board"
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Card"
+            },
+            "description": "Each column's in order."
+          }
+        }
+      },
+      "BoardNotice": {
+        "type": "object",
+        "description": "Something about a board for you (docs/board-automation.md §7).",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "body",
+          "link",
+          "project",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "card": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`review`, `changes`, `step_failed`, `blocked`, `trigger_failed`,\n`trigger_skipped`, `trigger_disabled` or `source_failed`."
+          },
+          "link": {
+            "type": "string",
+            "description": "A path in the app."
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "BoardNoticeSettings": {
+        "type": "object",
+        "description": "Which board notices you hear; what's left out of a change stays.",
+        "properties": {
+          "changes": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Changes requested on cards you moved in."
+          },
+          "review": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Reviews waiting on you at gates that name you."
+          },
+          "review_any": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Reviews waiting at gates any editor may pass (off by default)."
+          },
+          "source": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Your sources failing to sync."
+          },
+          "step": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Steps of cards you moved in failing, or their agents saying they're blocked."
+          },
+          "trigger": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Your triggers failing, skipped five times, or turned off."
+          }
+        }
+      },
+      "BoardTemplate": {
+        "type": "string",
+        "description": "The columns a new board starts with.",
+        "enum": [
+          "simple",
+          "pipeline"
+        ]
+      },
+      "BodyFilter": {
+        "type": "object",
+        "description": "A condition on a webhook's body: the value at `path` (dotted: `a.b.0`).",
+        "required": [
+          "path",
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/FilterOp"
+          },
+          "path": {
+            "type": "string"
+          },
+          "value": {}
+        }
+      },
       "Branch": {
         "type": "object",
         "required": [
@@ -17165,6 +21522,375 @@
           },
           "tool": {
             "type": "string"
+          }
+        }
+      },
+      "Card": {
+        "type": "object",
+        "required": [
+          "id",
+          "column",
+          "position",
+          "title",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its agent said it can't finish its step."
+          },
+          "column": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardDependency"
+            },
+            "description": "The cards it waits for; it's blocked while one isn't done."
+          },
+          "description": {
+            "type": "string",
+            "description": "Markdown."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardIssue",
+                "description": "The issue it is, from a source or added by hand."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 first, in its column."
+          },
+          "pull_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardPullRequest"
+            }
+          },
+          "queued": {
+            "type": "boolean",
+            "description": "A source's card waiting for a slot under its `max_in_flight`."
+          },
+          "review": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardReview",
+                "description": "Its review at its column's gate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StepState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step_summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What its agent said when it finished the last step."
+          },
+          "thread": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Thread",
+                "description": "Its thread, as the thread list has it for you; none for a draft."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CardChanged": {
+        "type": "object",
+        "description": "A card after a change that may have run its column's step.",
+        "required": [
+          "card"
+        ],
+        "properties": {
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "step_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the column's step couldn't be sent; the card moved all the same."
+          }
+        }
+      },
+      "CardChecks": {
+        "type": "string",
+        "enum": [
+          "passing",
+          "failing",
+          "pending"
+        ]
+      },
+      "CardDependency": {
+        "type": "object",
+        "description": "A card another waits for.",
+        "required": [
+          "card",
+          "board",
+          "title",
+          "done"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "card": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "done": {
+            "type": "boolean",
+            "description": "In its board's last column."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "CardIssue": {
+        "type": "object",
+        "description": "A card's issue, as last read.",
+        "required": [
+          "kind",
+          "key",
+          "url",
+          "title",
+          "state",
+          "closed"
+        ],
+        "properties": {
+          "closed": {
+            "type": "boolean",
+            "description": "Closed upstream while the card was at work."
+          },
+          "key": {
+            "type": "string",
+            "description": "`acme/api#12`, `ENG-42`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`github` or `linear`."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "From a source, rather than added by hand."
+          },
+          "state": {
+            "type": "string",
+            "description": "`open` or `closed` on GitHub; the state's name on Linear."
+          },
+          "title": {
+            "type": "string",
+            "description": "Its title now: a started card keeps its own."
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "CardMessage": {
+        "type": "object",
+        "description": "One message of a card's thread, as `board_read` gives it.",
+        "required": [
+          "role",
+          "text"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "`user` or `assistant`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "CardPullRequest": {
+        "type": "object",
+        "description": "A pull request linked to a card's thread (§19.1).",
+        "required": [
+          "repo",
+          "number"
+        ],
+        "properties": {
+          "checks": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardPullState",
+                "description": "As GitHub last said; none until it's read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CardPullState": {
+        "type": "string",
+        "enum": [
+          "draft",
+          "open",
+          "merged",
+          "closed"
+        ]
+      },
+      "CardRead": {
+        "type": "object",
+        "description": "`board_read`: a card and what its thread said last.",
+        "required": [
+          "card",
+          "messages"
+        ],
+        "properties": {
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its thread's latest answer."
+          },
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardMessage"
+            },
+            "description": "The last messages, oldest first."
+          }
+        }
+      },
+      "CardReview": {
+        "type": "object",
+        "description": "A card's review at its column's gate.",
+        "required": [
+          "state",
+          "approvals",
+          "required"
+        ],
+        "properties": {
+          "approvals": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Approvals so far in this round.",
+            "minimum": 0
+          },
+          "can_decide": {
+            "type": "boolean",
+            "description": "Whether you may approve or ask for changes now."
+          },
+          "can_force": {
+            "type": "boolean",
+            "description": "Whether you may force it past the gate (project owners and org admins)."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewDecision"
+            },
+            "description": "This round's decisions, oldest first."
+          },
+          "forced_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who forced it past the gate."
+          },
+          "required": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reviewer_thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Its agent reviewer's thread, while it reviews."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReviewState"
+          },
+          "waiting_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Who it waits on: names, or `any editor`."
           }
         }
       },
@@ -17322,6 +22048,40 @@
           }
         }
       },
+      "ColumnGate": {
+        "type": "object",
+        "description": "A column's gate (docs/board-automation.md §5): its cards stay until\nenough of the right people approve, after an optional agent review.",
+        "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentReview",
+                "description": "An agent review that runs first; its approval counts as one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Who may approve: these people, who must be the project's editors; any\neditor without them."
+          },
+          "required": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many distinct approvals it takes: 1 by default, at most the\nnumber of named approvers.",
+            "minimum": 0
+          }
+        }
+      },
       "CommitSigning": {
         "type": "string",
         "enum": [
@@ -17349,6 +22109,22 @@
           "down",
           "disabled"
         ]
+      },
+      "ConnectLinear": {
+        "type": "object",
+        "description": "Connect a workspace through a Linear OAuth app made for it, with client\ncredentials turned on: the app acts as itself, never as a person.",
+        "required": [
+          "client_id",
+          "client_secret"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string"
+          }
+        }
       },
       "ConnectMcpServer": {
         "type": "object",
@@ -17586,6 +22362,39 @@
             "format": "int64",
             "description": "How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).",
             "minimum": 0
+          }
+        }
+      },
+      "CreateBoard": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "columns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/NewColumn"
+            },
+            "description": "The columns, in order, in place of a template's."
+          },
+          "name": {
+            "type": "string",
+            "description": "One line, at most 80 characters, unique in the project."
+          },
+          "template": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BoardTemplate",
+                "description": "Ignored with `columns`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -18660,6 +23469,16 @@
           "not_useful"
         ]
       },
+      "FilterOp": {
+        "type": "string",
+        "enum": [
+          "eq",
+          "ne",
+          "in",
+          "exists",
+          "contains"
+        ]
+      },
       "Fork": {
         "type": "object",
         "properties": {
@@ -19323,6 +24142,16 @@
             "description": "The account's primary email on GitHub."
           }
         }
+      },
+      "GithubEvent": {
+        "type": "string",
+        "description": "A GitHub event on the project's repositories.",
+        "enum": [
+          "pull_request_opened",
+          "check_failed",
+          "review_comment",
+          "push"
+        ]
       },
       "GithubInstallation": {
         "type": "object",
@@ -20379,6 +25208,78 @@
           }
         }
       },
+      "IssueHit": {
+        "type": "object",
+        "description": "An issue a search found, to add as a card.",
+        "required": [
+          "issue",
+          "key",
+          "title",
+          "url"
+        ],
+        "properties": {
+          "issue": {
+            "$ref": "#/components/schemas/IssueRef"
+          },
+          "key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "IssueRef": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "repo",
+              "number",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Its ID or identifier (`ENG-42`).",
+            "required": [
+              "issue",
+              "kind"
+            ],
+            "properties": {
+              "issue": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "linear"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "An issue, by where it lives."
+      },
       "IssuedToken": {
         "type": "object",
         "required": [
@@ -20451,6 +25352,119 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "LinearState": {
+        "type": "object",
+        "description": "A team's workflow state.",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LinearTeam": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "name",
+          "workspace"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string",
+            "description": "`ENG`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "LinearWebhook": {
+        "type": "string",
+        "description": "How a workspace's issue changes reach the cluster.",
+        "enum": [
+          "registered",
+          "manual",
+          "none"
+        ]
+      },
+      "LinearWebhookSecret": {
+        "type": "object",
+        "description": "A webhook added in Linear by hand: its signing secret.",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string"
+          }
+        }
+      },
+      "LinearWorkspace": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "url_key",
+          "client_id",
+          "webhook",
+          "connected_at"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "connected_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "connected_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url_key": {
+            "type": "string"
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/LinearWebhook"
+          },
+          "webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where Linear sends webhooks, with the tunnel on: to add by hand\nwhen the app couldn't register one."
           }
         }
       },
@@ -21703,6 +26717,101 @@
           }
         }
       },
+      "NewColumn": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Step"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "NewSource": {
+        "type": "object",
+        "required": [
+          "filter"
+        ],
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess",
+                "description": "Supervised by default, since issue text comes from outside."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SourceFilter"
+          },
+          "max_in_flight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "3 by default."
+          }
+        }
+      },
+      "NewTrigger": {
+        "type": "object",
+        "required": [
+          "name",
+          "on",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/TriggerAction"
+          },
+          "max_running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 by default."
+          },
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "$ref": "#/components/schemas/TriggerOn"
+          }
+        }
+      },
       "NicFacts": {
         "type": "object",
         "required": [
@@ -22517,6 +27626,10 @@
           "created_at"
         ],
         "properties": {
+          "boards": {
+            "type": "boolean",
+            "description": "Boards are on (docs/boards.md §2); off by default."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -22691,6 +27804,19 @@
           },
           "settings": {
             "$ref": "#/components/schemas/SecretSettings"
+          }
+        }
+      },
+      "ProjectSettings": {
+        "type": "object",
+        "description": "What `PATCH /v1/projects/{project}/settings` changes; what's left out stays.",
+        "properties": {
+          "boards": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Turn boards on or off (docs/boards.md §2)."
           }
         }
       },
@@ -23571,6 +28697,17 @@
         },
         "additionalProperties": false
       },
+      "RenameBoard": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "RenameOrg": {
         "type": "object",
         "required": [
@@ -23756,6 +28893,30 @@
           }
         }
       },
+      "ReviewCard": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/review`.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "comment": {
+            "type": "string",
+            "description": "Required to request changes: it goes to the card's thread."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ReviewChoice"
+          }
+        }
+      },
+      "ReviewChoice": {
+        "type": "string",
+        "description": "What a person decides at a card's gate.",
+        "enum": [
+          "approve",
+          "request_changes"
+        ]
+      },
       "ReviewCounts": {
         "type": "object",
         "description": "What auto-review has done lately, to tune it by.",
@@ -23790,6 +28951,49 @@
             "description": "Escalations the person approved anyway."
           }
         }
+      },
+      "ReviewDecision": {
+        "type": "object",
+        "description": "One decision of a card's current review.",
+        "required": [
+          "by",
+          "decision",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "by": {
+            "type": "string",
+            "description": "Who: a person's name, or `agent reviewer`."
+          },
+          "comment": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "description": "`approve`, `request_changes` or `force`."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "ReviewState": {
+        "type": "string",
+        "description": "Where a card's gate stands.",
+        "enum": [
+          "agent",
+          "pending",
+          "approved",
+          "changes_requested"
+        ]
       },
       "ReviewVerdict": {
         "type": "string",
@@ -23934,6 +29138,22 @@
             },
             "description": "What woke it, oldest first."
           }
+        }
+      },
+      "RunOutcome": {
+        "type": "string",
+        "enum": [
+          "started",
+          "skipped",
+          "filtered",
+          "failed"
+        ]
+      },
+      "RunTrigger": {
+        "type": "object",
+        "description": "`POST …/triggers/{id}/run`: fire it by hand, with a test body for a webhook.",
+        "properties": {
+          "body": {}
         }
       },
       "SaveApproval": {
@@ -24339,6 +29559,26 @@
           }
         }
       },
+      "SetIssueState": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/issue`: close or reopen its issue.",
+        "properties": {
+          "open": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A GitHub issue: open or closed."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A Linear issue: its team's workflow state's ID."
+          }
+        }
+      },
       "SetOrgRole": {
         "type": "object",
         "required": [
@@ -24540,6 +29780,145 @@
           }
         }
       },
+      "Source": {
+        "type": "object",
+        "description": "A board's source of cards.",
+        "required": [
+          "id",
+          "filter",
+          "max_in_flight",
+          "access",
+          "enabled"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ThreadAccess"
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where new cards go; the board's first column without one."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whom its threads act as."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its last sync failed; it keeps its last good state meanwhile."
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SourceFilter"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "max_in_flight": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SourceFilter": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One of the project's repositories' open issues with all these labels.",
+            "required": [
+              "repo",
+              "kind"
+            ],
+            "properties": {
+              "assignee": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A GitHub login."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "milestone": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Its number.",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string",
+                "description": "`owner/name`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One of the project's Linear teams' open issues with all these labels.",
+            "required": [
+              "team",
+              "kind"
+            ],
+            "properties": {
+              "assignee": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An assignee's email."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "linear"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "team": {
+                "type": "string",
+                "description": "The team's ID."
+              }
+            }
+          }
+        ],
+        "description": "What a source reads (docs/board-automation.md §8.1)."
+      },
       "SpawnSubagent": {
         "type": "object",
         "description": "`POST /v1/threads/{id}/subagents`: start a sub-agent of the thread.",
@@ -24653,6 +30032,100 @@
           "next_round",
           "interrupt",
           "queue"
+        ]
+      },
+      "Step": {
+        "type": "object",
+        "description": "A column's step: a prompt each card entering it gets in its thread.",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess",
+                "description": "For a thread the step starts; the cluster's default otherwise."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "advance": {
+            "$ref": "#/components/schemas/Advance"
+          },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model the step's message asks for; the thread's otherwise."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "At most 16 KiB."
+          }
+        }
+      },
+      "StepDone": {
+        "type": "object",
+        "description": "`board_step_done`.",
+        "required": [
+          "summary"
+        ],
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "At most 4 KiB."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/StepVerdict"
+          }
+        }
+      },
+      "StepDoneResult": {
+        "type": "object",
+        "description": "The cards a `board_step_done` acted on.",
+        "required": [
+          "cards"
+        ],
+        "properties": {
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Card"
+            }
+          }
+        }
+      },
+      "StepState": {
+        "type": "string",
+        "description": "Where the turn a card's step started stands.",
+        "enum": [
+          "sent",
+          "running",
+          "done"
+        ]
+      },
+      "StepVerdict": {
+        "type": "string",
+        "description": "What `board_step_done` says of a step.",
+        "enum": [
+          "done",
+          "blocked",
+          "approve",
+          "request_changes"
         ]
       },
       "StoreCheck": {
@@ -25162,6 +30635,76 @@
           "supervised",
           "full"
         ]
+      },
+      "ThreadBoardCard": {
+        "type": "object",
+        "description": "A card a thread is, for people: its board and the card as they see it.",
+        "required": [
+          "board",
+          "board_name",
+          "column_name",
+          "card"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "column_name": {
+            "type": "string"
+          }
+        }
+      },
+      "ThreadCard": {
+        "type": "object",
+        "description": "A card a thread is, as its agent's board tools see it.",
+        "required": [
+          "board",
+          "board_name",
+          "card",
+          "title",
+          "column",
+          "column_name"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "column": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "column_name": {
+            "type": "string"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StepState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        }
       },
       "ThreadDefaults": {
         "type": "object",
@@ -25751,6 +31294,394 @@
           }
         }
       },
+      "Trigger": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "on",
+          "action",
+          "max_running",
+          "enabled",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/TriggerAction"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whom its threads act as."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "max_running": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "For a schedule: its next run."
+          },
+          "on": {
+            "$ref": "#/components/schemas/TriggerOn"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a webhook: where to send it."
+          }
+        }
+      },
+      "TriggerAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A card on a board: its column's step runs, or it waits as a draft.",
+            "required": [
+              "board",
+              "title",
+              "kind"
+            ],
+            "properties": {
+              "board": {
+                "type": "string",
+                "description": "The board's ID or name."
+              },
+              "column": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A column's ID or name; the first column by default."
+              },
+              "description": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "card"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A prompt queued to one thread, or to the pull request's thread.",
+            "required": [
+              "prompt",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "pull_request_thread": {
+                "type": "boolean",
+                "description": "For GitHub pull request events: the thread the pull request is linked to."
+              },
+              "thread": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A thread of the project, off the board.",
+            "required": [
+              "title",
+              "prompt",
+              "kind"
+            ],
+            "properties": {
+              "access": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAccess",
+                    "description": "Supervised by default, since what fires it comes from outside."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "effort": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Effort"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "run"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "What a trigger does. Titles, descriptions and prompts are templates\nwith `{{…}}` paths; values from outside go into prompts fenced as data."
+      },
+      "TriggerCreated": {
+        "type": "object",
+        "description": "A trigger made, with a webhook's secret: shown this once.",
+        "required": [
+          "trigger"
+        ],
+        "properties": {
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/Trigger"
+          }
+        }
+      },
+      "TriggerOn": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A five-field cron expression, or `every 15m`.",
+            "required": [
+              "schedule",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "schedule"
+                ]
+              },
+              "schedule": {
+                "type": "string"
+              },
+              "tz": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An IANA time zone; UTC by default."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "`POST https://<hooks hostname>/hooks/triggers/{id}`.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "auth": {
+                "$ref": "#/components/schemas/WebhookAuth"
+              },
+              "delivery": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A body path holding a delivery ID; `X-Anastro-Delivery` otherwise."
+              },
+              "filters": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/BodyFilter"
+                }
+              },
+              "header": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The header with the secret or signature: `X-Anastro-Secret` or\n`X-Anastro-Signature` by default."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "event",
+              "kind"
+            ],
+            "properties": {
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "By this GitHub login."
+              },
+              "base": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Pull requests into this base branch."
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "For `push`: branches matching this (`*` any characters)."
+              },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "For `check_failed`: only these checks."
+              },
+              "drafts": {
+                "type": "boolean",
+                "description": "Draft pull requests too."
+              },
+              "event": {
+                "$ref": "#/components/schemas/GithubEvent"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Pull requests with all these labels."
+              },
+              "repo": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "One of the project's repositories; all of them without one."
+              }
+            }
+          }
+        ],
+        "description": "What fires a trigger."
+      },
+      "TriggerRun": {
+        "type": "object",
+        "description": "One firing.",
+        "required": [
+          "id",
+          "at",
+          "fired_by",
+          "outcome"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "card": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fired_by": {
+            "type": "string",
+            "description": "`schedule`, `webhook`, `github` or `manual`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RunOutcome"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "TriggerSecret": {
+        "type": "object",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string"
+          }
+        }
+      },
       "Unmovable": {
         "type": "object",
         "required": [
@@ -25950,6 +31881,123 @@
           }
         }
       },
+      "UpdateCard": {
+        "type": "object",
+        "description": "What a card change sets; what's left out stays. A new `column` is a move.",
+        "properties": {
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Move it out of a gated column it isn't approved in: project owners\nand org admins only, and recorded."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0-based, in the column it ends up in; the end without one."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateColumn": {
+        "type": "object",
+        "description": "What a column change sets; what's left out stays.",
+        "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents",
+                "description": "`null` restores legacy step behavior; `{}` disables automatic actions."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnGate",
+                "description": "`null` removes the gate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "linear_states": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces the column's Linear states: {team ID: state ID}; `{}` clears them.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_closed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "on_merged": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "A column of the board; `null` removes the rule."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Step",
+                "description": "`null` removes the step."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "UpdateConnection": {
         "type": "object",
         "properties": {
@@ -26079,6 +32127,52 @@
           }
         }
       },
+      "UpdateSource": {
+        "type": "object",
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "`null`: the board's first column."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceFilter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_in_flight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "UpdateThread": {
         "type": "object",
         "description": "What `PATCH /v1/threads/{id}` changes; what's left out stays as it is.",
@@ -26180,6 +32274,54 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateTrigger": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TriggerAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TriggerOn"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "take_over": {
+            "type": "boolean",
+            "description": "Make its threads act as you from now on; recorded."
           }
         }
       },
@@ -26594,6 +32736,14 @@
           }
         }
       },
+      "WebhookAuth": {
+        "type": "string",
+        "description": "How a webhook's sender proves it.",
+        "enum": [
+          "secret",
+          "hmac"
+        ]
+      },
       "WhoAmI": {
         "oneOf": [
           {
@@ -26817,6 +32967,185 @@
         ],
         "description": "The caller as the API sees it."
       },
+      "WorkflowAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "auto_start_agent"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Queue the column's prompt, optionally replaced by this prompt.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "queue_run"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "enable_plan_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "disable_plan_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "reset_agent_context"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Anastro's permission modes, applied to existing threads too.",
+            "required": [
+              "mode",
+              "type"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/ThreadAccess"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "set_session_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_next"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_previous"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "column",
+              "type"
+            ],
+            "properties": {
+              "column": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_step"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Controls apply in list order before a run or transition. Moves respect dependencies and review gates."
+      },
+      "WorkflowEvents": {
+        "type": "object",
+        "description": "Explicit events replace the legacy prompt-on-entry and advance behavior.\nAn empty object disables automatic actions while retaining the step prompt.",
+        "properties": {
+          "on_enter": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_exit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_turn_complete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_turn_start": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "WorkstationMount": {
         "type": "object",
         "required": [
@@ -26913,6 +33242,10 @@
     {
       "name": "assistant",
       "description": "Your assistant: an always-on agent that watches your threads (docs/assistant.md)"
+    },
+    {
+      "name": "boards",
+      "description": "A project's boards: shared columns of threads and drafts (docs/boards.md)"
     },
     {
       "name": "integrations",

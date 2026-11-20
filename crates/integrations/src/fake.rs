@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -58,6 +58,10 @@ pub struct GithubState {
     pub bad_jwts: u32,
     /// Pull requests by `owner/repo` (lowercase) and number.
     pub pulls: BTreeMap<(String, u64), FakePull>,
+    /// Issues by repository and number, as GitHub answers them.
+    pub issues: BTreeMap<(String, u64), Value>,
+    /// Comments made on issues: repository, number, by whom, the body.
+    pub issue_comments_made: Vec<(String, u64, String, String)>,
     /// What tokens did to pull requests, in order.
     pub acted: Vec<Acted>,
     /// The linked user's `/user` answer, if not Alice's account.
@@ -130,7 +134,14 @@ impl FakeGithub {
             .route("/installation/token", delete(revoke))
             .route("/installation/repositories", get(installation_repos))
             .route("/users/{login}", get(bot))
-            .route("/repos/{owner}/{repo}/pulls", post(create_pull))
+            .route(
+                "/repos/{owner}/{repo}/pulls",
+                get(list_pulls).post(create_pull),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/comments",
+                get(repo_review_comments),
+            )
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}",
                 get(get_pull).patch(patch_pull),
@@ -157,8 +168,14 @@ impl FakeGithub {
             )
             .route(
                 "/repos/{owner}/{repo}/issues/{number}/comments",
-                get(issue_comments),
+                get(issue_comments).post(comment_issue),
             )
+            .route("/repos/{owner}/{repo}/issues", get(list_issues).post(other))
+            .route(
+                "/repos/{owner}/{repo}/issues/{number}",
+                get(get_issue).patch(patch_issue),
+            )
+            .route("/search/issues", get(search_issues))
             .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 get(check_runs),
@@ -175,6 +192,47 @@ impl FakeGithub {
             url: serve(router).await,
             state,
         }
+    }
+
+    /// An open issue, updated now: its URL.
+    pub fn issue(
+        &self,
+        repo: &str,
+        number: u64,
+        title: &str,
+        body: &str,
+        labels: &[&str],
+    ) -> String {
+        let repo = repo.to_ascii_lowercase();
+        let url = format!("https://github.com/{repo}/issues/{number}");
+        let now = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let labels: Vec<Value> = labels.iter().map(|l| json!({ "name": l })).collect();
+        self.state.lock().unwrap().issues.insert(
+            (repo, number),
+            json!({
+                "number": number, "title": title, "body": body, "state": "open",
+                "html_url": url, "labels": labels, "assignee": null, "milestone": null,
+                "updated_at": now,
+            }),
+        );
+        url
+    }
+
+    /// Change an issue, as someone on GitHub would: it's updated now.
+    pub fn with_issue(&self, repo: &str, number: u64, f: impl FnOnce(&mut Value)) {
+        let mut s = self.state.lock().unwrap();
+        let issue = s
+            .issues
+            .get_mut(&(repo.to_ascii_lowercase(), number))
+            .expect("a fake issue");
+        f(issue);
+        issue["updated_at"] = json!(
+            OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        );
     }
 
     /// An installation on `account` covering `repos` (`owner/name`).
@@ -634,6 +692,17 @@ fn token_actor(
     repo: &str,
     write: bool,
 ) -> Result<String, Response> {
+    token_actor_for(s, h, repo, write, "pull_requests")
+}
+
+/// As `token_actor`, writing what `permission` covers (`issues` for issues).
+fn token_actor_for(
+    s: &GithubState,
+    h: &HeaderMap,
+    repo: &str,
+    write: bool,
+    permission: &str,
+) -> Result<String, Response> {
     let token = bearer(h);
     if token == "ghu_usertoken" {
         return match s.user_access.get(repo) {
@@ -657,7 +726,7 @@ fn token_actor(
     if s.repos.get(repo) != Some(&m.installation) || !m.repositories.iter().any(|r| r == name) {
         return Err(not_found());
     }
-    if write && m.permissions["pull_requests"] != "write" {
+    if write && m.permissions[permission] != "write" {
         return Err(forbidden());
     }
     Ok(format!("{APP_SLUG}[bot]"))
@@ -741,6 +810,221 @@ async fn review_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Respo
 
 async fn issue_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
     read_pull(&State(s), &h, p, |pull| json!(pull.issue_comments))
+}
+
+/// A repository's open pull requests, newest first.
+async fn list_pulls(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let s = s.lock().unwrap();
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let mut open: Vec<&Value> = s
+        .pulls
+        .iter()
+        .filter(|((r, _), p)| *r == repo && p.pr["state"] == "open")
+        .map(|(_, p)| &p.pr)
+        .collect();
+    open.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
+    Json(json!(open)).into_response()
+}
+
+/// Review comments across a repository's pull requests, each with its pull request's URL.
+async fn repo_review_comments(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let s = s.lock().unwrap();
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let since = q.get("since").cloned().unwrap_or_default();
+    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+    if page > 1 {
+        return Json(json!([])).into_response();
+    }
+    let mut out = Vec::new();
+    for ((r, n), p) in &s.pulls {
+        if *r != repo {
+            continue;
+        }
+        for c in &p.review_comments {
+            if c["created_at"].as_str().unwrap_or("") >= since.as_str() {
+                let mut c = c.clone();
+                c["pull_request_url"] =
+                    json!(format!("https://api.github.com/repos/{r}/pulls/{n}"));
+                out.push(c);
+            }
+        }
+    }
+    out.sort_by_key(|c| c["created_at"].as_str().unwrap_or("").to_owned());
+    Json(json!(out)).into_response()
+}
+
+/// A repository's issues; a repository the fake holds none of is anyone's
+/// request, recorded as `other`.
+async fn list_issues(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if !s.lock().unwrap().issues.keys().any(|(r, _)| *r == repo) {
+        return other(State(s), method, uri, h, body).await;
+    }
+    let s = s.lock().unwrap();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let labels: Vec<&str> = q
+        .get("labels")
+        .map(|l| l.split(',').filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default();
+    let since = q.get("since").cloned().unwrap_or_default();
+    let mut found: Vec<&Value> = s
+        .issues
+        .iter()
+        .filter(|((r, _), _)| *r == repo)
+        .map(|(_, i)| i)
+        .filter(|i| {
+            labels.iter().all(|l| {
+                i["labels"]
+                    .as_array()
+                    .is_some_and(|ls| ls.iter().any(|x| x["name"] == *l))
+            })
+        })
+        .filter(|i| i["updated_at"].as_str().unwrap_or("") >= since.as_str())
+        .collect();
+    found.sort_by_key(|i| i["updated_at"].as_str().unwrap_or("").to_owned());
+    let per: usize = q.get("per_page").and_then(|p| p.parse().ok()).unwrap_or(30);
+    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+    let out: Vec<&Value> = found.into_iter().skip((page - 1) * per).take(per).collect();
+    Json(json!(out)).into_response()
+}
+
+async fn get_issue(
+    State(s): Gs,
+    Path((owner, repo, number)): PullPath,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let key = pull_key(&owner, &repo, number);
+    if !s.lock().unwrap().issues.contains_key(&key) {
+        return other(State(s), method, uri, h, body).await;
+    }
+    let s = s.lock().unwrap();
+    if let Err(r) = token_actor(&s, &h, &key.0, false) {
+        return r;
+    }
+    match s.issues.get(&key) {
+        Some(i) => Json(i.clone()).into_response(),
+        None => not_found(),
+    }
+}
+
+async fn patch_issue(
+    State(s): Gs,
+    Path((owner, repo, number)): PullPath,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Response {
+    let key = pull_key(&owner, &repo, number);
+    if !s.lock().unwrap().issues.contains_key(&key) {
+        return other(State(s), method, uri, h, raw).await;
+    }
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let mut s = s.lock().unwrap();
+    let by = match token_actor_for(&s, &h, &key.0, true, "issues") {
+        Ok(by) => by,
+        Err(r) => return r,
+    };
+    let Some(issue) = s.issues.get_mut(&key) else {
+        return not_found();
+    };
+    if let Some(state) = body["state"].as_str() {
+        issue["state"] = json!(state);
+    }
+    let out = issue.clone();
+    s.acted.push(Acted {
+        by,
+        repo: key.0,
+        number,
+        action: "issue_state".into(),
+        body,
+    });
+    Json(out).into_response()
+}
+
+async fn comment_issue(
+    State(s): Gs,
+    Path((owner, repo, number)): PullPath,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Response {
+    let key = pull_key(&owner, &repo, number);
+    if !s.lock().unwrap().issues.contains_key(&key) {
+        return other(State(s), method, uri, h, raw).await;
+    }
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let mut s = s.lock().unwrap();
+    let by = match token_actor_for(&s, &h, &key.0, true, "issues") {
+        Ok(by) => by,
+        Err(r) => return r,
+    };
+    let text = body["body"].as_str().unwrap_or("").to_owned();
+    s.issue_comments_made.push((key.0, number, by, text));
+    let id = s.issue_comments_made.len() as u64 + 9000;
+    (StatusCode::CREATED, Json(json!({ "id": id }))).into_response()
+}
+
+async fn search_issues(
+    State(s): Gs,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let s = s.lock().unwrap();
+    let query = q.get("q").cloned().unwrap_or_default();
+    let repo = query
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("repo:"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let words: Vec<String> = query
+        .split_whitespace()
+        .filter(|w| !w.contains(':'))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let items: Vec<&Value> = s
+        .issues
+        .iter()
+        .filter(|((r, _), i)| *r == repo && i["state"] == "open")
+        .map(|(_, i)| i)
+        .filter(|i| {
+            let title = i["title"].as_str().unwrap_or("").to_ascii_lowercase();
+            words.iter().all(|w| title.contains(w.as_str()))
+        })
+        .collect();
+    Json(json!({ "items": items })).into_response()
 }
 
 /// What the pull request whose head is `sha` reports for it.

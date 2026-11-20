@@ -14,12 +14,16 @@ import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { AddProjectHost } from "./add-project";
+import { NewBoardHost } from "./new-board";
+import { AddToBoardHost } from "./add-to-board";
 import { NewOrgHost } from "./new-org";
 import { CommandPalette } from "./command-palette";
 import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
 import { DesktopLinks } from "./desktop-links";
 import { AssistantEvents } from "./assistant-events";
+import { BoardNotices } from "./board-notices";
+import { LiveEvents } from "./live-events";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices } from "./notices";
 import { Sidebar } from "./sidebar";
@@ -155,10 +159,14 @@ export function Shell() {
           <CommandPalette />
           <FileSearch />
           <AddProjectHost />
+          <NewBoardHost />
+          <AddToBoardHost />
           <NewOrgHost />
           <CustomSnoozeHost />
           <ThreadNotifications />
           <AssistantEvents />
+          <LiveEvents />
+          <BoardNotices />
           <DesktopLinks />
         </div>
       </ToastProvider>

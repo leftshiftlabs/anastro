@@ -33,6 +33,7 @@ import {
   KeySettings,
 } from "./routes/settings";
 import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, KeybindingSettings, NotificationSettings } from "./routes/preferences";
+import { LinearSettings } from "./routes/linear";
 import { SecretSettings } from "./routes/secrets";
 import { SignIn } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
@@ -40,6 +41,7 @@ import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
 import { AssistantSettings } from "./routes/assistant-settings";
 import { AssistantPage } from "./routes/assistant";
+import { BoardView } from "./routes/board";
 import {
   activateAccountStorage,
   clearSensitiveAccountState,
@@ -117,6 +119,15 @@ const threadRoute = createRoute({
   },
 });
 
+const boardRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/projects/$projectId/boards/$boardId",
+  component: function BoardPage() {
+    const { projectId, boardId } = boardRoute.useParams();
+    return <BoardView key={boardId} projectId={projectId} boardId={boardId} />;
+  },
+});
+
 const machinesRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/machines",
@@ -170,6 +181,7 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/usage", component: UsageSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/about", component: AboutSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/secrets", component: SecretSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/linear", component: LinearSettings }),
   // Where GitHub sends the browser back to (§19.1): the manifest flow's and
   // an account link's code, or an install's installation.
   createRoute({
@@ -229,6 +241,7 @@ const routeTree = rootRoute.addChildren([
     projectRoute,
     projectSettingsRoute,
     threadRoute,
+    boardRoute,
     machinesRoute,
     assistantRoute,
     fleetRoute,

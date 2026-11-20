@@ -18,6 +18,7 @@ import {
   defineDoc,
   defineExtension,
   GenerationTask,
+  ToolTask,
   Harness,
   hook,
   InboxDoc,
@@ -50,6 +51,7 @@ import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
 import { HTML_PROMPT, htmlTools } from "./html";
 import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
+import { boardsState, boardTools, type BoardsState } from "./boards";
 import { notesState, notesTools, type NotesState } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { configureAssistant, type ThreadKind } from "./assistant";
@@ -100,7 +102,14 @@ export type QueuedMessage = {
   created_at: string;
 };
 
+export type Workflow = {
+  plan_mode?: boolean; access?: Access; reset_context?: boolean;
+  key?: string;
+  cards?: { id: string; revision: number }[];
+};
+
 export type Submit = Settings & {
+  workflow?: Workflow;
   message: string;
   mode: SteerMode;
   request_id?: string;
@@ -147,7 +156,7 @@ const ACTIVITY_REQUEST = "activity:";
 const ACTIVITY_TOLD_REQUEST = "activity-told:";
 
 const COLUMNS =
-  "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending, " +
+  "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending, plan_mode, " +
   "coalesce((select t.kind from threads.threads t where t.id = pi.threads.thread_id), 'thread') as kind";
 
 export type HostOptions = {
@@ -180,6 +189,7 @@ type Row = {
   conversation_id: number;
   project_id: string;
   access: Access;
+  plan_mode: boolean;
   model: string | null;
   effort: Effort | null;
   fast: boolean;
@@ -195,7 +205,11 @@ type Row = {
 type Selection = Pick<Row, "model" | "effort" | "fast" | "context_window" | "dialect" | "account">;
 type SelectionsState = {
   current?: Selection;
-  queued: { id: number; selection: Selection; handoff: boolean }[];
+  workflow?: { plan_mode: boolean; access: Access };
+  appliedWorkflow?: number;
+  appliedWorkflows?: string[];
+  workflowCards?: Workflow["cards"];
+  queued: { id: number; selection: Selection; handoff: boolean; workflow?: Workflow }[];
 };
 
 // A queued message keeps its selection until it runs, including after lease
@@ -237,6 +251,7 @@ class OpenSession {
   /** Each project's GitHub repositories, refreshed with the MCP tools. */
   repos = new Map<string, { repo: string; write: boolean }[]>();
   notes = new Map<string, NotesState | undefined>();
+  boards = new Map<string, BoardsState | undefined>();
 
   constructor(
     readonly id: string,
@@ -388,7 +403,7 @@ export class Host {
       thread: (conversationId) => {
         const thread = session.byConversation.get(conversationId);
         const row = thread === undefined ? undefined : session.threads.get(thread);
-        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access, kind: row.kind } satisfies ThreadInfo);
+        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access, plan_mode: row.plan_mode, kind: row.kind } satisfies ThreadInfo);
       },
       cluster: (thread) => this.opts.cluster(thread),
       allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
@@ -401,10 +416,23 @@ export class Host {
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
     registry.install(notesTools(deps, (project) => session.notes.get(project)));
+    registry.install(boardTools(deps, (project) => session.boards.get(project)));
     registry.install(
       defineExtension({
         name: "anastro",
+        hooks: [hook(ToolTask, {
+          beforeTool: (call, api) => {
+            if (!deps.thread(api.conversationId)?.plan_mode) return;
+            // Shell commands are individually approved by the normal gate.
+            // MCP tools enforce their read-only annotation in that gate.
+            if (call.name.startsWith("mcp__") || ["bash", "machine_list", "fs_diff", "board_list", "board_get", "board_read", "board_step_done", "user_ask", "todo_update"].includes(call.name)) return;
+            return { block: "Plan mode: investigate and propose a plan. Move the card to an implementation step before using this tool." };
+          },
+        })],
         sections: [
+          section("anastro-workflow", (input) => deps.thread(input.conversationId)?.plan_mode
+            ? "You are in plan mode. Investigate, ask questions, and write a plan. Do not implement changes. Shell commands require approval; use them only to inspect. Finish by presenting the plan."
+            : undefined, { tag: false }),
           section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${HTML_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false }),
           section("anastro-repos", (input) => {
             const project = deps.thread(input.conversationId)?.project;
@@ -425,9 +453,13 @@ export class Host {
               const row = thread === undefined ? undefined : session.threads.get(thread);
               if (row) await this.applyQueuedSelection(session, row);
             },
-            beforeProviderRequest: ({ model, payload }, api) => {
+            beforeProviderRequest: async ({ model, payload }, api) => {
               const thread = session.byConversation.get(api.conversationId);
               const row = thread === undefined ? undefined : session.threads.get(thread);
+              // A cached or local response can finish before the 50 ms observer
+              // refresh. Persist the running state before sending the request
+              // so board steps always see both sides of the turn.
+              if (thread) await this.refresh(session, thread);
               const next = row && threadPayload(model.api, payload, row);
               return next === undefined ? undefined : { payload: next };
             },
@@ -453,6 +485,10 @@ export class Host {
     for (const row of await sql<Row[]>`
       select ${sql.unsafe(COLUMNS)} from pi.threads where session_id = ${id}`) {
       const selected = (await harness.snapshot(SelectionsDoc, row.conversation_id as ConversationId, context)) as SelectionsState | undefined;
+      if (selected?.workflow) {
+        Object.assign(row, selected.workflow);
+        await this.persistWorkflow(row, selected.workflowCards);
+      }
       const restore = selected?.current && this.selectionChanged(row, selected.current);
       if (restore) Object.assign(row, selected.current);
       session.add(row);
@@ -491,11 +527,14 @@ export class Host {
         order by r.repo`;
     session.repos = new Map(projects.map((p) => [p, repos.filter((r) => r.project_id === p).map(({ repo, write }) => ({ repo, write }))]));
     // Read as one of the project's threads: a thread's token is what notes turned off for agents refuse.
-    const [notes, list] = await Promise.all([
-      Promise.all(projects.map(async (p) => [p, await notesState(session.deps, threads.find((r) => r.project_id === p)!.thread_id, p)] as const)),
+    const first = (p: string) => threads.find((r) => r.project_id === p)!.thread_id;
+    const [notes, boards, list] = await Promise.all([
+      Promise.all(projects.map(async (p) => [p, await notesState(session.deps, first(p), p)] as const)),
+      Promise.all(projects.map(async (p) => [p, await boardsState(session.deps, first(p))] as const)),
       listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) }))),
     ]);
     session.notes = new Map(notes);
+    session.boards = new Map(boards);
     const key = toolsKey(list);
     if (key === session.mcpKey) return;
     session.mcpKey = key;
@@ -722,6 +761,7 @@ export class Host {
         conversation_id: 0,
         project_id: req.project_id,
         access: req.access,
+        plan_mode: false,
         model,
         effort: req.effort ?? null,
         fast: req.fast ?? false,
@@ -822,21 +862,34 @@ export class Host {
   }
 
   /** Only at an idle or completed-turn boundary. This doesn't drain the inbox. */
-  private async applySelection(session: OpenSession, row: Row, next: Selection, handoff: boolean, queuedId?: number): Promise<boolean> {
+  private async applySelection(session: OpenSession, row: Row, next: Selection, handoff: boolean, queuedId?: number, workflow?: Workflow): Promise<boolean> {
     const changed = this.selectionChanged(row, next);
-    if (!changed && queuedId === undefined) return true;
+    if (!changed && queuedId === undefined && !workflow) return true;
     const conversation = await this.conversation(session, row);
-    const view = changed && handoff && this.needsHandoff(row, next) && !row.clear_pending ? await conversation.context(context) : undefined;
+    const view = !workflow?.reset_context && changed && handoff && this.needsHandoff(row, next) && !row.clear_pending ? await conversation.context(context) : undefined;
     const applied = await conversation.commit(async (tx) => {
       if (queuedId !== undefined) {
         const inbox = await tx.doc(InboxDoc, conversation.id);
         const first = inbox.items.find((i) => i.mode === "steer") ?? inbox.items.find((i) => i.mode === "followUp");
         if (first?.id !== queuedId) return false;
       }
+      const selected = await tx.doc(SelectionsDoc, conversation.id);
+      if (workflow && (queuedId === undefined || selected.appliedWorkflow !== queuedId)
+          && (!workflow.key || !selected.appliedWorkflows?.includes(workflow.key))) {
+        selected.workflow = {
+          plan_mode: workflow.plan_mode ?? row.plan_mode,
+          access: workflow.access ?? row.access,
+        };
+        if (workflow.reset_context) await tx.appendEntry(ResetEntry, conversation.id, { head: "self", model: [] });
+        if (queuedId !== undefined) selected.appliedWorkflow = queuedId;
+        else delete selected.appliedWorkflow;
+        if (workflow.key) selected.appliedWorkflows = [...(selected.appliedWorkflows ?? []), workflow.key];
+        if (workflow.cards) selected.workflowCards = workflow.cards;
+        else delete selected.workflowCards;
+      }
       if (!changed) return true;
       const live = await tx.doc(LiveDoc, conversation.id);
       if (view?.messages.length && live.run && !live.run.afterRun) throw new HostError(409, "the thread started another turn; retry the message");
-      const selected = await tx.doc(SelectionsDoc, conversation.id);
       selected.current = next;
       await configureAgent(tx, conversation.id, this.agentOf({ ...row, ...next }));
       if (view?.messages.length) {
@@ -846,12 +899,30 @@ export class Host {
       }
       return true;
     }, context);
+    if (applied && workflow) {
+      const selected = (await session.harness.snapshot(SelectionsDoc, conversation.id, context)) as SelectionsState;
+      if (selected.workflow) {
+        Object.assign(row, selected.workflow);
+        await this.persistWorkflow(row, selected.workflowCards);
+      }
+    }
     if (!applied || !changed) return applied;
     const previous = this.gatewayModel(row);
     Object.assign(row, next);
     session.models.setProvider(this.providerFor(row, previous));
     await this.persistSelection(row);
     return true;
+  }
+
+  /** Repeatable after takeover: clear only the entry revision this turn consumed. */
+  private async persistWorkflow(row: Row, cards: Workflow["cards"]) {
+    await this.opts.sql.begin(async (tx) => {
+      await tx`update pi.threads set plan_mode=${row.plan_mode}, access=${row.access} where thread_id=${row.thread_id}`;
+      await tx`update threads.threads set access=${row.access} where id=${row.thread_id}`;
+      for (const card of cards ?? []) {
+        await tx`update boards.cards set workflow='{}' where id=${card.id} and thread_id=${row.thread_id} and workflow_revision=${card.revision}`;
+      }
+    });
   }
 
   private async configure(session: OpenSession, row: Row, change: Settings) {
@@ -869,7 +940,7 @@ export class Host {
       if (!selected) return false;
       // Keep the selection until placement so takeover can repeat it. Recheck
       // its position in the commit, since the person can reorder or withdraw it.
-      if (await this.applySelection(session, row, selected.selection, selected.handoff, selected.id)) return true;
+      if (await this.applySelection(session, row, selected.selection, selected.handoff, selected.id, selected.workflow)) return true;
     }
   }
 
@@ -924,6 +995,7 @@ export class Host {
     this.notArchived(row);
     await this.requireAccess(row.thread_id);
     const conversation = await this.conversation(session, row);
+    if (req.workflow && req.mode !== "queue") throw new HostError(400, "workflow controls require a queued turn");
     const requestId = req.mode === "queue" ? (req.request_id ?? crypto.randomUUID()) : `${STEER}${req.request_id ?? crypto.randomUUID()}`;
     const draft: SubmissionDraft = {
       type: "input", content: content(req.message, req.attachments),
@@ -953,7 +1025,7 @@ export class Host {
           const inbox = await tx.doc(InboxDoc, conversation.id);
           const ids = new Set(inbox.items.map((i) => i.id as number));
           selected.queued = selected.queued.filter((q) => ids.has(q.id) && q.id !== id);
-          selected.queued.push({ id, selection: this.selection(row, req), handoff: req.handoff === true });
+          selected.queued.push({ id, selection: this.selection(row, req), handoff: req.handoff === true, ...(req.workflow ? { workflow: req.workflow } : {}) });
           return { status: "queued" as const, id };
         }, context);
         if (admitted.status === "idle") break;
@@ -969,7 +1041,7 @@ export class Host {
     // cancellation records partial output and tool results before the handoff.
     const restart = req.mode !== "queue" && req.handoff === true && this.needsHandoff(row, this.selection(row, req))
       ? await this.stopRun(session, conversation) : false;
-    await this.configure(session, row, req);
+    await this.applySelection(session, row, this.selection(row, req), req.handoff === true, undefined, req.workflow);
     const fresh = await this.takeClear(row);
     if (fresh) await conversation.reset(undefined, context);
     else if (req.compact && !compacted) await this.compacted(session, conversation);
@@ -1100,6 +1172,11 @@ export class Host {
     this.notArchived(row);
     await this.requireAccess(row.thread_id);
     row.access = access;
+    const conversation = await this.conversation(session, row);
+    await conversation.commit(async (tx) => {
+      const selected = await tx.doc(SelectionsDoc, conversation.id);
+      if (selected.workflow) selected.workflow.access = access;
+    }, context);
     await this.opts.sql`update pi.threads set access = ${access}, updated_at = now() where thread_id = ${thread}`;
     return this.refresh(session, thread);
   }
@@ -1179,6 +1256,7 @@ export class Host {
     const item = inbox?.items.find((i) => i.id === id);
     const selections = (await session.harness.snapshot(SelectionsDoc, row.conversation_id as ConversationId, context)) as SelectionsState | undefined;
     const selected = selections?.queued.find((q) => q.id === id);
+    if (selected?.workflow) throw new HostError(409, "a workflow turn must wait for the current turn to finish");
     if (item?.mode === "write") throw new HostError(409, `${id} isn't a message`);
     await this.unqueue(session, row, id);
     if (item === undefined) throw new HostError(409, `message ${id} isn't queued any more`);
@@ -1393,9 +1471,9 @@ export class Host {
     child.conversation_id = fork.id;
     await this.opts.sql`
       insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window,
-                              dialect, account)
+                              dialect, account, plan_mode)
       values (${child.thread_id}, ${row.session_id}, ${fork.id}, ${child.project_id}, ${child.access}, ${model},
-              ${child.effort}, ${child.fast}, ${child.context_window}, ${child.dialect}, ${child.account})`;
+              ${child.effort}, ${child.fast}, ${child.context_window}, ${child.dialect}, ${child.account}, ${child.plan_mode})`;
     session.add(child);
     this.register(session, child);
     return { ...(await this.state(req.thread_id)), at_entry: at };

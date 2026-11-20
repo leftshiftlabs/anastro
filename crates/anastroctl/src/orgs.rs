@@ -180,6 +180,13 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: Option<crate::integrations::ReposCmd>,
     },
+    /// The Linear teams a project's boards take issues from.
+    LinearTeam {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[command(subcommand)]
+        cmd: Option<crate::linear::LinearTeamCmd>,
+    },
     /// A project's secrets from 1Password: bindings, approvals and agents'
     /// saves (§19.5–§19.7).
     #[command(alias = "secrets")]
@@ -197,6 +204,14 @@ pub enum ProjectCmd {
         project: ProjectScope,
         #[command(subcommand)]
         cmd: Option<crate::notes::NotesCmd>,
+    },
+    /// Turn the project's boards on or off (docs/boards.md §2), or say which
+    /// they are. Owners turn them on; they're off by default.
+    Boards {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[arg(value_enum)]
+        to: Option<crate::notes::OnOff>,
     },
 }
 
@@ -613,14 +628,45 @@ pub async fn project_cmd(
         ProjectCmd::Notes { project, cmd } => {
             return crate::notes::notes(session, flag, project.name(session)?, cmd).await;
         }
+        ProjectCmd::LinearTeam { project, cmd } => {
+            return crate::linear::teams(session, flag, project.name(session)?, cmd).await;
+        }
         ProjectCmd::Secret { project, cmd } => {
             return crate::integrations::secrets(session, flag, project.name(session)?, cmd).await;
+        }
+        ProjectCmd::Boards { project, to } => {
+            let id = project_id(session, flag, project.name(session)?).await?;
+            let path = format!("/v1/projects/{id}");
+            let p: Project = match to {
+                None => session.call(None, Method::GET, &path, None).await?,
+                Some(to) => {
+                    let on = matches!(to, crate::notes::OnOff::On);
+                    session
+                        .call(
+                            None,
+                            Method::PATCH,
+                            &format!("{path}/settings"),
+                            Some(&serde_json::json!({ "boards": on })),
+                        )
+                        .await?
+                }
+            };
+            println!(
+                "boards are {} for {}",
+                if p.boards { "on" } else { "off" },
+                p.display_name
+            );
+            return Ok(());
         }
         _ => {}
     }
     let org = org(session, flag).await?;
     match cmd {
-        ProjectCmd::Repo { .. } | ProjectCmd::Notes { .. } | ProjectCmd::Secret { .. } => {
+        ProjectCmd::Repo { .. }
+        | ProjectCmd::LinearTeam { .. }
+        | ProjectCmd::Notes { .. }
+        | ProjectCmd::Secret { .. }
+        | ProjectCmd::Boards { .. } => {
             unreachable!()
         }
         ProjectCmd::MachineDefaults {

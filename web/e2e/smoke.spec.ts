@@ -41,7 +41,7 @@ test("sign in through a device, make a project, a thread and a machine", async (
   await page.goto(at(page, `/projects/${project}/threads/${created.body.id ?? created.body.thread?.id}`));
   await expect(page.getByRole("heading", { name: "Say hello" })).toBeVisible();
   await expect(page.getByRole("main").getByRole("listitem").getByText("Say hello", { exact: true }).first()).toBeVisible();
-  await expect(page.getByText(/The model call failed, retrying|The last run ended without an answer/)).toBeVisible({
+  await expect(page.getByText("No model provider is linked to this org, so the agent can't answer.", { exact: true })).toBeVisible({
     timeout: 30_000,
   });
   await expect(nav.getByRole("link", { name: /Say hello/ })).toBeVisible();

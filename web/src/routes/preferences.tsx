@@ -9,6 +9,7 @@ import { type KeyboardEvent, type ReactNode, useState } from "react";
 import { versionQuery } from "@/api/queries";
 import { ACCESS_MODES, type Access } from "@/components/chat/access-picker";
 import { ModelPicker } from "@/components/chat/model-picker";
+import { BoardNoticeSettings } from "@/components/board-notice-settings";
 import { PhoneNotifications } from "@/components/phone-notifications";
 import { Choice } from "@/components/page";
 import { SettingsRow, SettingsSection } from "@/components/settings-layout";
@@ -285,6 +286,7 @@ export function NotificationSettings() {
           control={<Switch aria-label={inDesktop ? "Badge" : "Tab title badge"} checked={badge} onCheckedChange={(on) => updateSettings({ titleBadge: !!on })} />}
         />
       </SettingsSection>
+      <BoardNoticeSettings />
       <PhoneNotifications />
     </SettingsPage>
   );

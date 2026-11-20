@@ -2,6 +2,7 @@
 
 mod assistant;
 mod auth;
+mod boards;
 mod bootstrap;
 mod config;
 mod connector;
@@ -13,6 +14,7 @@ mod hardware;
 mod inference;
 mod init;
 mod integrations;
+mod linear;
 mod machines;
 mod mcp;
 mod node;
@@ -23,6 +25,7 @@ mod secrets;
 mod storage;
 mod terminal;
 mod threads;
+mod triggers;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -210,6 +213,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: threads::ThreadCmd,
     },
+    /// Boards: a project's shared columns of threads and drafts (docs/boards.md).
+    Board(boards::BoardArgs),
+    /// Triggers: schedules, webhooks and GitHub events that make cards and
+    /// run threads.
+    Trigger(Box<triggers::TriggerArgs>),
     /// Machines: sandboxes with their own workspace (§14.8).
     #[command(alias = "machines")]
     Machine {
@@ -238,10 +246,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: inference::Cmd,
     },
-    /// The cluster's GitHub App, its installations, and your linked account (§19.1).
-    Github {
+    /// Apps connected to other services: GitHub and Linear.
+    Apps {
         #[command(subcommand)]
-        cmd: integrations::GithubCmd,
+        cmd: AppsCmd,
     },
     /// Anastro as an MCP server for a client on this device (§18.2).
     Mcp {
@@ -270,6 +278,20 @@ enum Cmd {
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppsCmd {
+    /// The cluster's GitHub App, its installations, and your linked account (§19.1).
+    Github {
+        #[command(subcommand)]
+        cmd: integrations::GithubCmd,
+    },
+    /// The org's Linear workspaces, connected through their Linear apps.
+    Linear {
+        #[command(subcommand)]
+        cmd: linear::LinearCmd,
     },
 }
 
@@ -1109,6 +1131,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result
         }
+        Cmd::Board(args) => {
+            let session = ctx.session().await?;
+            let result = boards::run(&session, ctx.org(), args).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Trigger(args) => {
+            let session = ctx.session().await?;
+            let result = triggers::run(&session, ctx.org(), *args).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Machine { cmd } => {
             let session = ctx.session().await?;
             let result = match cmd {
@@ -1179,9 +1213,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
-        Cmd::Github { cmd } => {
+        Cmd::Apps { cmd } => {
             let session = ctx.session().await?;
-            let result = integrations::github(&session, ctx.org(), cmd).await;
+            let result = match cmd {
+                AppsCmd::Github { cmd } => integrations::github(&session, ctx.org(), cmd).await,
+                AppsCmd::Linear { cmd } => linear::run(&session, ctx.org(), cmd).await,
+            };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
@@ -1776,7 +1813,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 16);
+        assert_eq!(super::command().get_subcommands().count(), 18);
     }
 
     #[test]
@@ -1946,7 +1983,9 @@ mod tests {
             vec!["anastroctl", "org", "invite", "create", "user@example.com"],
             vec!["anastroctl", "inference", "account", "add", "openai"],
             vec!["anastroctl", "inference", "token", "create", "--ttl", "1h"],
-            vec!["anastroctl", "github", "installation", "list"],
+            vec!["anastroctl", "apps", "github", "installation", "list"],
+            vec!["anastroctl", "apps", "github", "setup", "status"],
+            vec!["anastroctl", "apps", "linear", "teams", "acme"],
             vec!["anastroctl", "machine", "exec", "vm", "exit 7"],
             vec!["anastroctl", "machine", "diff", "snapshot1", "snapshot2"],
             vec![

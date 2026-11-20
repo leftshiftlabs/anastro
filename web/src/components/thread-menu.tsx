@@ -14,6 +14,7 @@ import {
   PinIcon,
   PinOffIcon,
   RefreshCwIcon,
+  SquareKanbanIcon,
   TextSearchIcon,
   TimerIcon,
   Trash2Icon,
@@ -39,6 +40,7 @@ import { snoozePresets } from "@/lib/thread-list";
 import { ConfirmDialog } from "./confirm";
 import { requestCustomSnooze } from "./custom-snooze";
 import { DeleteThreadDialog } from "./delete-thread";
+import { openAddToBoard } from "./add-to-board";
 import { notify } from "./notices";
 import { MenuCheckboxItem, MenuItem, MenuItemDetail, MenuSeparator, MenuShortcut, MenuSub, MenuSubPopup, MenuSubTrigger } from "./ui/menu";
 import { showCopiedNotice } from "./ui/toast";
@@ -60,6 +62,7 @@ const ICONS: Partial<Record<ThreadActionId, ReactNode>> = {
   "copy-id": <HashIcon />,
   "copy-reference": <MessageSquareIcon />,
   fork: <GitForkIcon />,
+  "add-to-board": <SquareKanbanIcon />,
   archive: <ArchiveIcon />,
   delete: <Trash2Icon />,
 };
@@ -225,6 +228,9 @@ export function useThreadActions({ onRename, onFork }: { onRename?(t: Thread): v
         return regenerate(t);
       case "fork":
         onFork?.(t);
+        return;
+      case "add-to-board":
+        openAddToBoard(t);
         return;
       case "archive":
         setArchiving(t);

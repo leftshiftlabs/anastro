@@ -1,4 +1,4 @@
-//! `anastroctl github`, `git` and `secrets` (§19.8): the GitHub App, its
+//! `anastroctl apps github`, `git` and `secrets` (§19.8): the GitHub App, its
 //! installations and project repositories, git settings, and 1Password
 //! connections, bindings, approvals and saves. Values never pass through
 //! here, but a service account token on its way in, read from stdin.
@@ -24,7 +24,7 @@ use crate::remote::Session;
 #[derive(Subcommand)]
 pub enum GithubCmd {
     /// The cluster's GitHub App (cluster admins).
-    App {
+    Setup {
         #[command(subcommand)]
         cmd: AppCmd,
     },
@@ -407,7 +407,10 @@ pub(crate) async fn claim_landed(
     let mut verifier: Option<String> = None;
     loop {
         let body = json!({ "state": state, "claim": claim, "verifier": verifier });
-        match session.call::<Value>(None, Method::POST, path, Some(&body)).await {
+        match session
+            .call::<Value>(None, Method::POST, path, Some(&body))
+            .await
+        {
             // 202 (no body yet) until the browser comes back.
             Ok(v) if !v.is_null() => return Ok(v),
             Ok(_) => {}
@@ -491,7 +494,7 @@ fn print_installations(list: &[GithubInstallation]) {
 
 pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> anyhow::Result<()> {
     match cmd {
-        GithubCmd::App {
+        GithubCmd::Setup {
             cmd: AppCmd::Remove { yes },
         } => {
             let a: GithubApp = session
@@ -512,7 +515,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 a.name
             );
         }
-        GithubCmd::App {
+        GithubCmd::Setup {
             cmd: AppCmd::Status,
         } => {
             let a: GithubApp = session
@@ -520,7 +523,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             print_app(&a);
         }
-        GithubCmd::App {
+        GithubCmd::Setup {
             cmd:
                 AppCmd::Create {
                     github_org,
@@ -569,9 +572,9 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 )
                 .await?;
             print_app(&a);
-            println!("next: install it for an org with `anastroctl github installation add`");
+            println!("next: install it for an org with `anastroctl apps github installation add`");
         }
-        GithubCmd::App {
+        GithubCmd::Setup {
             cmd:
                 AppCmd::Import {
                     app_id,

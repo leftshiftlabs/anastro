@@ -470,7 +470,7 @@ async fn reaches(i: &Integrations, db: &Db, user: Uuid, installation: i64) -> Re
     let Some((token, _)) = user_token_and_login(i, db, &app, user).await? else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "link your GitHub account in Settings → Account so Anastro can check that you can reach the installation, then run `anastroctl github installation add`",
+            "link your GitHub account in Settings → Account so Anastro can check that you can reach the installation, then run `anastroctl apps github installation add`",
         ));
     };
     let reachable = i
@@ -528,7 +528,7 @@ async fn link_github_installation(
     if !vouched {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "link an installation with the state its install started with (`anastroctl github installation add`), or as a cluster admin",
+            "link an installation with the state its install started with (`anastroctl apps github installation add`), or as a cluster admin",
         ));
     }
     if let Some(hash) = &state {
@@ -658,7 +658,7 @@ pub(crate) struct Setup {
 /// GitHub's setup redirect after an install, carrying the state the install
 /// started with: that state says which org it's for, and the installing
 /// user's GitHub account must reach the installation the redirect names.
-/// Without a linked account the state keeps, for `anastroctl github
+/// Without a linked account the state keeps, for `anastroctl apps github
 /// installation add` once they've linked one.
 #[utoipa::path(
     get,
@@ -717,7 +717,7 @@ fn for_browser(e: ApiError) -> ApiError {
     tracing::warn!(status = %e.status, error = %e, "linking a GitHub installation from its setup redirect");
     ApiError::new(
         e.status,
-        "couldn't link the installation: try `anastroctl github installation add`, or ask a cluster admin to check the API's logs",
+        "couldn't link the installation: try `anastroctl apps github installation add`, or ask a cluster admin to check the API's logs",
     )
 }
 
@@ -820,7 +820,17 @@ pub(crate) async fn github_webhook(
             )
             .await?;
         }
+        // Hints too: the sources reading the repository sync now, from GitHub.
+        "issues" => {
+            if let Some(repo) = v["repository"]["full_name"].as_str() {
+                anastro_db::sources::github_repo_changed(db, repo).await?;
+            }
+        }
         _ => {}
+    }
+    // Triggers on GitHub events (docs/board-automation.md §9.2).
+    if let Err(e) = crate::cluster::triggers::github_event(&state, event, &v).await {
+        tracing::warn!(event, error = ?e.detail, "GitHub triggers");
     }
     store::record_delivery(db, &digest).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -2,6 +2,7 @@
 
 pub mod api_keys;
 pub mod auth;
+pub mod boards;
 pub mod control;
 pub mod enrollments;
 pub mod hardware;
@@ -9,16 +10,20 @@ pub mod inference;
 pub mod integrations;
 pub mod leader;
 pub mod limit_recovery;
+pub mod linear;
 pub mod machines;
 pub mod mcp;
 pub mod notes;
+pub mod notices;
 pub mod object_quota;
 pub mod orgs;
 mod pause;
 pub mod pull_requests;
 pub mod push;
 pub mod secrets;
+pub mod sources;
 pub mod threads;
+pub mod triggers;
 
 use std::time::Duration;
 
