@@ -1396,7 +1396,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        ClusterCmd::Validate => Ok(exit(!validate(&Repo::load(&ctx.dir)?)?)),
+        ClusterCmd::Validate => Ok(exit(validate(&Repo::load(&ctx.dir)?)?)),
         ClusterCmd::Config { cmd } => match cmd {
             ConfigCmd::Render { node } => {
                 let cfg = Repo::load(&ctx.dir)?.node_config(&node)?;
@@ -1808,6 +1808,39 @@ mod tests {
     fn parse(args: &[&str]) -> Cli {
         let matches = command().try_get_matches_from(args).unwrap();
         Cli::from_arg_matches(&matches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cluster_validate_exit_code_matches_config_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = include_str!("../../../examples/single-node/anastro.toml")
+            .replace(anastro_config::OPERATOR_KEY_SENTINEL, &"ab".repeat(32));
+        let node = include_str!("../../../examples/single-node/nodes/node1.toml");
+        std::fs::create_dir(dir.path().join("nodes")).unwrap();
+        for (cluster, node, expected) in [
+            (cluster.clone(), node.to_owned(), ExitCode::SUCCESS),
+            (
+                cluster.replace("control_plane = [\"node1\"]", "control_plane = []"),
+                node.to_owned(),
+                ExitCode::FAILURE,
+            ),
+            (
+                cluster,
+                format!("{node}\n[cluster]\ncontrol_plane = []\n"),
+                ExitCode::FAILURE,
+            ),
+        ] {
+            std::fs::write(dir.path().join("anastro.toml"), cluster).unwrap();
+            std::fs::write(dir.path().join("nodes/node1.toml"), node).unwrap();
+            let cli = parse(&[
+                "anastroctl",
+                "-C",
+                dir.path().to_str().unwrap(),
+                "cluster",
+                "validate",
+            ]);
+            assert_eq!(run(cli).await.unwrap(), expected);
+        }
     }
 
     #[test]
