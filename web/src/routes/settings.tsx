@@ -60,7 +60,7 @@ import { DICTATION_LANGUAGES, speechRecognition, useVoice } from "@/lib/dictatio
 import type { TimestampFormat } from "@/lib/format";
 import type { ToolCallVisibility } from "@/lib/turns";
 import { ago } from "@/lib/format";
-import { useCurrent } from "@/lib/org";
+import { useCurrent, useOnePassword } from "@/lib/org";
 import { apiKeySecret, newDeviceKey } from "@/lib/phone-link";
 import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
 import { AUTO_SETTLE_DAYS, MAX_AUTO_SETTLE_DAYS, MIN_AUTO_SETTLE_DAYS } from "@/lib/thread-list";
@@ -105,9 +105,16 @@ const organization: Page[] = [
   { to: "/settings/secrets", title: "Secrets", icon: LockKeyhole },
 ];
 
+/** The org's pages, without Secrets while 1Password is off. */
+function useOrganizationPages(): Page[] {
+  const onePassword = useOnePassword();
+  return onePassword ? organization : organization.filter((page) => page.to !== "/settings/secrets");
+}
+
 /** Settings, in T3 Code's layout: sections on the left, the section on the right. */
 export function SettingsLayout() {
   const { org } = useCurrent();
+  const orgPages = useOrganizationPages();
   return (
     <div className="flex min-h-0 flex-1">
       <nav aria-label="Settings sections" className="hidden w-56 shrink-0 flex-col border-e md:flex">
@@ -118,7 +125,7 @@ export function SettingsLayout() {
           <SettingsSearch>
             <div className="flex flex-col gap-4">
               <NavGroup heading="User" pages={personal} />
-              <NavGroup heading="Organization" detail={org?.name} pages={organization} />
+              <NavGroup heading="Organization" detail={org?.name} pages={orgPages} />
             </div>
           </SettingsSearch>
         </div>
@@ -173,10 +180,11 @@ function MobileSettingsSection() {
   const path = useLocation({ select: (location) => location.pathname.replace(/\/$/, "") });
   const navigate = useNavigate();
   const { org } = useCurrent();
+  const orgPages = useOrganizationPages();
   const pages = [...personal, ...organization];
   const groups: [string, Page[]][] = [
     ["User", personal],
-    [org ? `Organization · ${org.name}` : "Organization", organization],
+    [org ? `Organization · ${org.name}` : "Organization", orgPages],
   ];
   return (
     <Select

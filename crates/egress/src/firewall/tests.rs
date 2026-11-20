@@ -99,7 +99,7 @@ async fn osv_query(
     let name = q["package"]["name"].as_str().unwrap().to_owned();
     let eco = q["package"]["ecosystem"].as_str().unwrap().to_owned();
     let vulns = match name.as_str() {
-        "evil" | "@evil/scoped" | "evilpy" => json!([
+        "evil" | "@evil/scoped" | "evilpy" | "github.com/evil/mod" | "com.evil:lib" => json!([
             {"id": "MAL-2025-1", "affected": [{"package": {"name": name, "ecosystem": eco}, "versions": ["1.0.0", "1.0"]}]}
         ]),
         "wholly-evil" => json!([
@@ -108,6 +108,87 @@ async fn osv_query(
         _ => json!([]),
     };
     axum::Json(json!({ "vulns": vulns })).into_response()
+}
+
+/// The newest of three versions is an hour old; the others, a month.
+fn published(version: &str) -> String {
+    if version.trim_start_matches('v') == "1.2.0" {
+        ago(3600)
+    } else {
+        ago(30 * 86400)
+    }
+}
+
+const VERSIONS: [&str; 3] = ["1.0.0", "1.1.0", "1.2.0"];
+
+async fn crates_index(Path(rest): Path<String>) -> String {
+    let name = rest.rsplit('/').next().unwrap();
+    VERSIONS
+        .iter()
+        .map(|v| {
+            json!({"name": name, "vers": v, "deps": [], "cksum": "00", "features": {}, "yanked": false, "pubtime": published(v)})
+                .to_string()
+                + "\n"
+        })
+        .collect()
+}
+
+async fn go(Path(rest): Path<String>) -> axum::response::Response {
+    let info = |v: &str| axum::Json(json!({"Version": v, "Time": published(v)})).into_response();
+    if rest.ends_with("/@v/list") {
+        return "v1.0.0\nv1.1.0\nv1.2.0\n".into_response();
+    }
+    if rest.ends_with("/@latest") {
+        return info("v1.2.0");
+    }
+    if let Some(v) = rest
+        .strip_suffix(".info")
+        .and_then(|r| r.rsplit('/').next())
+    {
+        return info(v);
+    }
+    format!("go {rest}").into_response()
+}
+
+async fn gems(Path(rest): Path<String>) -> axum::response::Response {
+    if rest.starts_with("info/") {
+        let body: String = std::iter::once("---\n".to_owned())
+            .chain(
+                VERSIONS
+                    .iter()
+                    .map(|v| format!("{v} |checksum:00,created_at:{}\n", published(v))),
+            )
+            .collect();
+        return ([("etag", "\"up\""), ("repr-digest", "sha-256=:x:")], body).into_response();
+    }
+    format!("gem {rest}").into_response()
+}
+
+async fn maven_repo(Path(rest): Path<String>) -> axum::response::Response {
+    if rest.ends_with("maven-metadata.xml") {
+        let versions: String = VERSIONS
+            .iter()
+            .map(|v| format!("\n      <version>{v}</version>"))
+            .collect();
+        return format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <versioning>\n    <latest>1.2.0</latest>\n    <release>1.2.0</release>\n    <versions>{versions}\n    </versions>\n  </versioning>\n</metadata>\n"
+        )
+        .into_response();
+    }
+    if rest.ends_with(".pom") {
+        let v = rest.rsplit('/').nth(1).unwrap();
+        let t = OffsetDateTime::parse(
+            &published(v),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        return (
+            [("last-modified", httpdate::fmt_http_date(t.into()))],
+            "<project/>",
+        )
+            .into_response();
+    }
+    format!("maven {rest}").into_response()
 }
 
 async fn fake() -> (Firewall, Fake) {
@@ -124,15 +205,25 @@ async fn fake() -> (Firewall, Fake) {
         .route("/simple/{project}/", get(simple))
         .route("/files/{*rest}", get(file))
         .route("/osv/v1/query", post(osv_query))
+        .route("/crates-index/{*rest}", get(crates_index))
+        .route("/crates/{*rest}", get(file))
+        .route("/go/{*rest}", get(go))
+        .route("/gems/{*rest}", get(gems))
+        .route("/maven2/{*rest}", get(maven_repo))
         .with_state(f.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let args = Args {
         cooldown: "1d".into(),
         cooldown_exempt: vec!["@myorg/*".into(), "Fresh_Py".into()],
-        fail_closed: false,
+        fail_open: false,
         npm_upstream: base,
         pypi_upstream: format!("http://{addr}/simple/"),
         pypi_files_upstream: format!("http://{addr}/files/"),
+        crates_index_upstream: format!("http://{addr}/crates-index/"),
+        crates_upstream: format!("http://{addr}/"),
+        go_upstream: format!("http://{addr}/go/"),
+        rubygems_upstream: format!("http://{addr}/gems/"),
+        maven_upstream: format!("http://{addr}/maven2/"),
         osv: format!("http://{addr}/osv/"),
     };
     (Firewall::new(&args).unwrap(), f)
@@ -236,22 +327,19 @@ async fn osv_down_fails_open_or_closed() {
     f.osv_down.store(true, Ordering::Relaxed);
     let (status, _, _, _) =
         body(fw.handle(M, NPM, req("/evil/-/evil-1.0.0.tgz", None)).await).await;
-    assert_eq!(status, StatusCode::OK, "allowed unchecked");
-    let mut closed = fw;
-    closed.fail_closed = true;
-    let (status, _, doc, _) = body(
-        closed
-            .handle(M, NPM, req("/other/-/other-1.0.0.tgz", None))
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "refused by default"
+    );
+    let mut open = fw;
+    open.fail_open = true;
+    let (status, _, _, _) = body(
+        open.handle(M, NPM, req("/other/-/other-1.0.0.tgz", None))
             .await,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        doc["error"]
-            .as_str()
-            .unwrap()
-            .contains("couldn't reach OSV")
-    );
+    assert_eq!(status, StatusCode::OK, "allowed unchecked");
 }
 
 #[tokio::test]
@@ -332,4 +420,117 @@ async fn pypi_index_and_files() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(text, "file packages/a/good-1.0.tar.gz");
+}
+
+#[tokio::test]
+async fn cargo_index_and_downloads() {
+    let (fw, _) = fake().await;
+    let (status, _, _, text) = body(
+        fw.handle(M, "index.crates.io", req("/ev/il/evil", None))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kept: Vec<(&str, bool)> = lines
+        .iter()
+        .map(|l| (l["vers"].as_str().unwrap(), l["yanked"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        kept,
+        [("1.1.0", false), ("1.2.0", true)],
+        "1.0.0 malware, 1.2.0 new"
+    );
+
+    let get = |path: &'static str| fw.handle(M, "static.crates.io", req(path, None));
+    let (status, _, _, text) = body(get("/crates/evil/evil-1.0.0.crate").await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        text.contains("evil 1.0.0 is malware (MAL-2025-1)"),
+        "{text}"
+    );
+    let (status, _, _, text) = body(get("/crates/evil/evil-1.2.0.crate").await).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an exact version, in the cooldown or not"
+    );
+    assert_eq!(text, "file evil/evil-1.2.0.crate");
+}
+
+#[tokio::test]
+async fn go_lists_versions_and_latest() {
+    let (fw, _) = fake().await;
+    let get = |path: &'static str| fw.handle(M, "proxy.golang.org", req(path, None));
+    let (status, _, _, text) = body(get("/github.com/evil/mod/@v/list").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "v1.1.0\n", "v1.0.0 malware, v1.2.0 new");
+    let (_, _, _, text) = body(get("/github.com/good/mod/@v/list").await).await;
+    assert_eq!(text, "v1.0.0\nv1.1.0\n");
+    let (status, _, _, text) = body(get("/github.com/evil/mod/@v/v1.0.0.zip").await).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "not a 404: Go would go around"
+    );
+    assert!(
+        text.contains("github.com/evil/mod@v1.0.0 is malware"),
+        "{text}"
+    );
+    let (status, _, _, text) = body(get("/github.com/good/mod/@v/v1.2.0.mod").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "go github.com/good/mod/@v/v1.2.0.mod");
+    let (status, _, _, text) = body(get("/github.com/good/mod/@latest").await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("cooldown"), "{text}");
+}
+
+#[tokio::test]
+async fn rubygems_info_and_gems() {
+    let (fw, _) = fake().await;
+    let (status, headers, _, text) = body(
+        fw.handle(M, "index.rubygems.org", req("/info/evil", None))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.starts_with("---\n1.1.0 |"), "{text}");
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(
+        headers.get("etag").is_none() && headers.get("repr-digest").is_none(),
+        "of what upstream sent, not this"
+    );
+    let (status, _, _, text) = body(
+        fw.handle(M, "rubygems.org", req("/gems/evil-1.0.0.gem", None))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text.contains("evil 1.0.0 is malware"), "{text}");
+}
+
+#[tokio::test]
+async fn maven_metadata_checksums_and_files() {
+    let (fw, _) = fake().await;
+    let get = |path: &'static str| fw.handle(M, "repo.maven.apache.org", req(path, None));
+    let (status, _, _, xml) = body(get("/maven2/com/evil/lib/maven-metadata.xml").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(maven::versions(&xml), ["1.1.0"], "{xml}");
+    assert!(xml.contains("<latest>1.1.0</latest>") && xml.contains("<release>1.1.0</release>"));
+    let (_, _, _, sha1) = body(get("/maven2/com/evil/lib/maven-metadata.xml.sha1").await).await;
+    assert_eq!(
+        sha1,
+        maven::checksum(maven::Checksum::Sha1, xml.as_bytes()).unwrap()
+    );
+    let (_, _, _, xml) = body(get("/maven2/org/good/lib/maven-metadata.xml").await).await;
+    assert_eq!(maven::versions(&xml), ["1.0.0", "1.1.0"]);
+    let (status, _, _, text) = body(get("/maven2/com/evil/lib/1.0.0/lib-1.0.0.jar").await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text.contains("com.evil:lib:1.0.0 is malware"), "{text}");
+    let (status, _, _, text) = body(get("/maven2/org/good/lib/1.2.0/lib-1.2.0.jar").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "maven org/good/lib/1.2.0/lib-1.2.0.jar");
 }

@@ -21,5 +21,10 @@
 			</dict>
 		</dict>
 	</dict>
+	<!-- Dictation in the composer: WebKit's speech recognition refuses without both. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Anastro listens to the microphone while you dictate a message.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Anastro turns what you dictate into the text of your message.</string>
 </dict>
 </plist>

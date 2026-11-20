@@ -3,7 +3,7 @@
 // (§17.4) and machine defaults (§2.3). Org-wide setup stays in Settings.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { FolderGit2, Plus, Trash2, Users } from "lucide-react";
+import { FolderGit2, Plus, RotateCw, Trash2, Users } from "lucide-react";
 import { useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import { availableReposQuery, membersQuery, orgsQuery, projectMembersQuery, projectReposQuery, whoamiQuery } from "@/api/queries";
@@ -31,6 +31,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { ago } from "@/lib/format";
+import { useOnePassword } from "@/lib/org";
 import { MachineTokens } from "./inference";
 import { ProjectSecrets } from "./secrets";
 import { report } from "./settings";
@@ -44,6 +45,7 @@ const roles: readonly (readonly [ProjectRole, string])[] = [
 export function ProjectSettings({ project }: { project: Project }) {
   const org = useQuery(orgsQuery).data?.find((o) => o.id === project.org_id);
   const me = useQuery(whoamiQuery).data;
+  const onePassword = useOnePassword();
   const members = useQuery(projectMembersQuery(project.id));
   const myId = me?.kind === "user" ? me.id : undefined;
   // An org's owners and admins own its projects.
@@ -63,7 +65,7 @@ export function ProjectSettings({ project }: { project: Project }) {
             {project.boards && <Triggers project={project} canEdit={owner || members.data?.some((m) => m.user_id === myId && m.role === "editor") === true} />}
             <Repositories project={project} owner={owner} />
             {project.boards && <ProjectLinearTeams project={project} owner={owner} />}
-            <ProjectSecrets org={org} project={project} />
+            {onePassword && <ProjectSecrets org={org} project={project} />}
             <MachineTokens project={project} />
             <MachineDefaults project={project.id} canEdit={owner} />
           </>
@@ -314,7 +316,7 @@ function Repositories({ project, owner }: { project: Project; owner: boolean }) 
   );
 }
 
-/** Repositories the org's installations cover, read from GitHub only once the picker opens. */
+/** Repositories the org's installations cover, read from GitHub each time the picker opens. */
 function RepoPicker({ project, have, pending, onPick }: { project: Project; have: Set<string>; pending: boolean; onPick(repo: string): void }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -355,12 +357,7 @@ function RepoPicker({ project, have, pending, onPick }: { project: Project; have
           <p className="px-3 py-3 text-xs text-muted-foreground">{errorMessage(available.error)}</p>
         ) : (
           <>
-            <ComboboxEmpty>
-              {items.length === 0 ? "Every repository the installations cover is added." : "No matching repositories."}{" "}
-              <Link to="/settings/github" className="text-foreground underline underline-offset-2">
-                Manage installations
-              </Link>
-            </ComboboxEmpty>
+            <ComboboxEmpty>{items.length === 0 ? "Every repository the installations cover is added." : "No matching repositories."}</ComboboxEmpty>
             <ComboboxList>
               {(r: AvailableRepo) => (
                 <ComboboxItem key={r.repo} value={r}>
@@ -375,6 +372,14 @@ function RepoPicker({ project, have, pending, onPick }: { project: Project; have
             </ComboboxList>
           </>
         )}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/70 px-3 py-1.5 text-xs text-muted-foreground">
+          <Link to="/settings/github" className="text-foreground underline underline-offset-2">
+            Manage installations
+          </Link>
+          <Button size="xs" variant="ghost" disabled={available.isFetching} onClick={() => void available.refetch()}>
+            {available.isFetching ? <Spinner /> : <RotateCw />} Refresh
+          </Button>
+        </div>
       </ComboboxPopup>
     </Combobox>
   );

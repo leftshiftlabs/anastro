@@ -2521,8 +2521,22 @@
             "type": "string",
             "description": "What identifies this hardware: CPU, memory modules and disks."
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit the reporting service was built from."
+          },
           "health": {
             "$ref": "#/components/schemas/HardwareHealth"
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release the node runs (`IMAGE_VERSION`), if it's an image."
           },
           "node": {
             "type": "string"

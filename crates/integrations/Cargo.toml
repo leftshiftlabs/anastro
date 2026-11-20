@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Recorded GitHub and 1Password Connect servers, for tests (`fake`).
+# Recorded GitHub and 1Password servers, for tests (`fake`).
 fake = []
 
 [dependencies]

@@ -368,6 +368,24 @@
   }
 }
 
+/* An alert floating over content (a thread's failure banner): a near-opaque
+   base under the variant's tint, so the text behind doesn't show through.
+   The base sits on a ::before below the alert's own background. */
+@utility alert-glass {
+  box-shadow: 0 12px 32px -16px rgb(0 0 0 / 35%);
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: color-mix(in srgb, var(--background) 92%, transparent);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  }
+}
+
 @utility dialog-backdrop {
   background: color-mix(in srgb, var(--background) 60%, transparent);
   -webkit-backdrop-filter: blur(4px);
@@ -526,6 +544,8 @@
   body {
     @apply bg-background text-foreground font-sans antialiased;
     font-size: 16px;
+    /* The app shell fills the viewport; stop WebKit rubber-banding the whole page. */
+    overscroll-behavior: none;
   }
   * {
     scrollbar-width: thin;

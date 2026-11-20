@@ -10,7 +10,7 @@ in **`secrets.age`**, an encrypted file in the config repo. `anastroctl` decrypt
 workstation and sends each node exactly the secrets its config needs. This page covers the bundle,
 getting secrets to nodes, sealed nodes, and the cluster secret store.
 
-Project secrets for machines don't go here: they come from 1Password.
+Project secrets for machines don't go here: they come from [1Password](#1password).
 
 ## The bundle
 
@@ -145,6 +145,26 @@ disaster recovery; store delivery does not replace the bundle.
 The bundle takes only age X25519 recipients, without YubiKey or SSH keys, and
 `[secrets] unseal` is accepted but not read: TPM and peer unsealing are always on.
 :::
+
+## 1Password
+
+Project secrets come from 1Password, which orgs connect themselves ([Secrets](/using/secrets/)).
+The cluster only has to turn it on:
+
+```toml
+[integrations.onepassword]
+enabled = true
+connect_url = ""      # optional: an org's 1Password Connect server instead of 1Password's SDK
+```
+
+It needs `onepassword/kek`, which `cluster bundle init` generates, and `integrations/kek`. Run
+`bundle init` if the bundle predates them, then `cluster unseal` and `cluster apply`. Nothing else
+is installed: the image carries 1Password's SDK. Control-plane nodes then run `opd`, which holds the
+key that seals the orgs' service account tokens, and `op-sdk`, which reaches 1Password with them.
+Both need outbound HTTPS to 1Password (`*.1password.com`, or `connect_url`).
+
+Without `[integrations.onepassword]`, the UI shows no Secrets settings and `org 1password` commands
+say it's off.
 
 ## Next
 

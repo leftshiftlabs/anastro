@@ -2,17 +2,19 @@
 //! as this device, so the browser is you: browsers have no other way in.
 //!
 //! Whatever reaches the port acts as you, so the proxy serves only the browser
-//! it opened. The link carries an HTTP-authentication secret. Browsers bind
-//! that credential to this exact origin, including its port, and page content
-//! cannot read it. Unlike a localhost cookie, a request to another local port
-//! cannot disclose it. The proxy also checks `Host`, `Origin`, Fetch Metadata,
-//! methods, and navigation shape before it accepts the credential.
+//! it opened. The link carries a one-time code, which the proxy exchanges for
+//! an `HttpOnly` session cookie. Browsers send it on every request, WebSocket
+//! handshakes included, and page content cannot read it. The proxy also checks
+//! `Host`, `Origin`, Fetch Metadata, methods, and navigation shape before it
+//! accepts the cookie.
 //!
 //! Each proxy uses a random `<nonce>.anastro.localhost` hostname as well as
-//! an ephemeral port. Browsers reserve `.localhost` for loopback, while the
-//! hostname keeps a worker from an earlier use of the port out of this
-//! origin. The proxy holds the port on both `::1` and `127.0.0.1` and accepts
-//! only its exact generated authority.
+//! an ephemeral port. Browsers reserve `.localhost` for loopback. The cookie
+//! is host-only, so it goes to that unguessable hostname alone: cookies ignore
+//! ports, but no other local port is reached under it unless something already
+//! knows the nonce. The hostname also keeps a worker from an earlier use of
+//! the port out of this origin. The proxy holds the port on both `::1` and
+//! `127.0.0.1` and accepts only its exact generated authority.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -41,9 +43,10 @@ mod dev;
 
 /// The proxy's own page, where the printed link signs the browser in.
 const SIGN_IN: &str = "/.anastroctl/sign-in";
-/// The username is public. The random password authenticates this browser to
-/// this proxy instance.
-const AUTH_USER: &str = "anastroctl";
+/// The session cookie a sign-in sets. `Lax`, not `Strict`: an MCP provider
+/// sends the browser back to [`MCP_CALLBACK`] from its own site.
+const COOKIE: &str = "anastro_ui";
+const COOKIE_ATTRIBUTES: &str = "HttpOnly; SameSite=Lax; Path=/";
 const PROXY_HOST_SUFFIX: &str = ".anastro.localhost";
 const PROXY_HOST_ENTROPY_BYTES: usize = 16;
 /// The context's nodes as this device reaches them, for the UI to hand a
@@ -205,7 +208,7 @@ pub struct Proxy {
     /// both loopback addresses so no other process can receive its traffic.
     host: String,
     origin: String,
-    realm: String,
+    /// The pending sign-in link's one-time code.
     code: Mutex<Option<String>>,
     credential: Mutex<BrowserCredential>,
     callbacks: Mutex<CallbackBindings>,
@@ -218,7 +221,7 @@ pub struct Proxy {
 #[derive(Default)]
 struct BrowserCredential {
     token: Option<String>,
-    /// Changes whenever a sign-in replaces or clears the HTTP credential.
+    /// Changes whenever a sign-in replaces or clears the session cookie.
     generation: u64,
 }
 
@@ -352,7 +355,6 @@ impl Proxy {
         Ok(Self {
             origin: format!("http://{host}"),
             host,
-            realm: random()?,
             code: Mutex::new(Some(random()?)),
             credential: Mutex::new(BrowserCredential::default()),
             callbacks: Mutex::new(CallbackBindings::default()),
@@ -382,13 +384,13 @@ impl Proxy {
         self
     }
 
-    /// A sign-in link whose HTTP credential is valid only at this origin.
+    /// A sign-in link, usable once, at this origin.
     pub fn link(&self) -> String {
         let code = self.code.lock().unwrap().clone().unwrap_or_default();
-        format!("http://{AUTH_USER}:{code}@{}{SIGN_IN}", self.host)
+        format!("http://{}{SIGN_IN}?code={code}", self.host)
     }
 
-    /// A new sign-in link, replacing the previous credential: for the desktop
+    /// A new sign-in link, replacing an unused one: for the desktop
     /// app to sign its window in again after it signs out.
     pub fn relink(&self) -> anyhow::Result<String> {
         *self.code.lock().unwrap() = Some(random()?);
@@ -539,15 +541,14 @@ impl Proxy {
             && !path.starts_with("/.anastroctl/")
     }
 
-    fn credential(headers: &HeaderMap) -> Option<String> {
-        let encoded = Self::header(headers, "authorization")?.strip_prefix("Basic ")?;
-        let decoded = data_encoding::BASE64.decode(encoded.as_bytes()).ok()?;
-        let decoded = String::from_utf8(decoded).ok()?;
-        Some(decoded.strip_prefix(&format!("{AUTH_USER}:"))?.to_owned())
-    }
-
     fn has_credential(headers: &HeaderMap, want: &str) -> bool {
-        Self::credential(headers).is_some_and(|given| same(&given, want))
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|c| c.trim().split_once('='))
+            .any(|(name, value)| name == COOKIE && same(value, want))
     }
 
     /// The immutable credential generation that authenticated this request.
@@ -578,32 +579,11 @@ impl Proxy {
         self.credential_generation(headers).is_some()
     }
 
-    fn challenge(&self, status: StatusCode, text: &str) -> Response<Body> {
-        let mut response = page(status, text);
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_str(&format!(
-                "Basic realm=\"{}\", charset=\"UTF-8\"",
-                self.realm
-            ))
-            .expect("hex realm is a header value"),
-        );
-        response
-    }
-
-    /// A request this browser can no longer make. Only a navigation gets a
-    /// Basic challenge (which WKWebView's delegate answers): one on a fetch or
-    /// a socket opens the browser's login dialog, or in a headless browser
-    /// stalls the request, so the page never sees its 401 and can't say it
-    /// signed out.
-    fn signed_out<B>(&self, req: &Request<B>, text: &str) -> Response<Body> {
-        let navigation = Self::top_level(req)
-            || Self::header(req.headers(), "sec-fetch-mode").is_none() && !Self::is_upgrade(req);
-        if navigation {
-            self.challenge(StatusCode::UNAUTHORIZED, text)
-        } else {
-            page(StatusCode::UNAUTHORIZED, text)
-        }
+    fn signed_out() -> Response<Body> {
+        page(
+            StatusCode::UNAUTHORIZED,
+            "Signed out. Open the link anastroctl ui printed, or run it again.",
+        )
     }
 
     fn sign_in<B>(&self, req: &Request<B>) -> Response<Body> {
@@ -627,39 +607,38 @@ impl Proxy {
                 "Sign in from the link this proxy opened.",
             );
         }
-        // WKWebView waits for a Basic challenge before sending credentials
-        // from a navigation URL. A 403 never starts that exchange.
-        if Self::credential(req.headers()).is_none() {
-            return self.challenge(
-                StatusCode::UNAUTHORIZED,
-                "Sign in with this proxy's HTTP credential.",
-            );
-        }
+        let given = req.uri().query().and_then(|q| {
+            let mut codes = q.split('&').filter_map(|p| p.strip_prefix("code="));
+            codes.next().filter(|_| codes.next().is_none())
+        });
         let mut code = self.code.lock().unwrap();
-        let Some(given) = code
+        if !code
             .as_deref()
-            .filter(|code| Self::has_credential(req.headers(), code))
-            .map(str::to_owned)
-        else {
-            return self.challenge(
-                // A WebView can preemptively send the previous session's
-                // Basic credential after native foreground recovery. While
-                // a fresh link is pending, challenge for its new realm so
-                // the native delegate can supply the replacement credential.
-                if code.is_some() {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    StatusCode::FORBIDDEN
-                },
+            .zip(given)
+            .is_some_and(|(want, given)| same(given, want))
+        {
+            return page(
+                StatusCode::FORBIDDEN,
                 "This sign-in link is wrong or was used already. Run anastroctl ui again for a new one.",
             );
-        };
+        }
         *code = None;
         drop(code);
-        self.replace_credential(Some(given));
+        let token = match random() {
+            Ok(token) => token,
+            Err(e) => {
+                return page(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("signing in: {e:#}"),
+                );
+            }
+        };
+        let cookie = format!("{COOKIE}={token}; {COOKIE_ATTRIBUTES}");
+        self.replace_credential(Some(token));
         Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, "/")
+            .header(header::SET_COOKIE, cookie)
             .header(header::CACHE_CONTROL, "no-store")
             .header(header::REFERRER_POLICY, "no-referrer")
             .body(Either::Right(Either::Right(Empty::new())))
@@ -715,10 +694,7 @@ impl Proxy {
         } else if let Err(why) = self.browser_request(req) {
             page(StatusCode::FORBIDDEN, why)
         } else if !self.signed_in(req.headers()) {
-            self.signed_out(
-                req,
-                "Signed out. Open the link anastroctl ui printed, or run it again.",
-            )
+            Self::signed_out()
         } else {
             response
         };
@@ -739,10 +715,7 @@ impl Proxy {
             return page(StatusCode::FORBIDDEN, why);
         }
         let Some(credential_generation) = self.credential_generation(req.headers()) else {
-            return self.signed_out(
-                &req,
-                "Signed out. Open the link anastroctl ui printed, or run it again.",
-            );
+            return Self::signed_out();
         };
         if req.method() == Method::GET && req.uri().path() == NODES {
             return match &self.nodes {
@@ -762,8 +735,10 @@ impl Proxy {
             self.replace_credential(None);
             return Response::builder()
                 .status(StatusCode::NO_CONTENT)
-                // This includes cached HTTP authentication credentials in
-                // browsers that implement Clear-Site-Data for local origins.
+                .header(
+                    header::SET_COOKIE,
+                    format!("{COOKIE}=; Max-Age=0; {COOKIE_ATTRIBUTES}"),
+                )
                 // `storage` includes service workers, Cache Storage,
                 // IndexedDB and local/session storage. `executionContexts`
                 // stops a live page before it can restore any of them.
@@ -909,10 +884,7 @@ impl Proxy {
         credential_generation: u64,
     ) -> Response<Body> {
         let Some(generation) = self.credential_generation(req.headers()) else {
-            return self.signed_out(
-                &req,
-                "Signed out. Open the link anastroctl ui printed, or run it again.",
-            );
+            return Self::signed_out();
         };
         if let Err(why) = self.callback_request(&req, generation) {
             return page(StatusCode::FORBIDDEN, why);
@@ -920,7 +892,7 @@ impl Proxy {
         let upgrade = req.headers().contains_key(header::UPGRADE);
         let mut credential_changed = self.credential_changed.subscribe();
         if *credential_changed.borrow() != credential_generation {
-            return self.signed_out(&req, "Signed out.");
+            return Self::signed_out();
         }
         let local = upgrade.then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
@@ -1248,6 +1220,7 @@ mod tests {
         let v = |client_protocol, sha: Option<&str>| anastro_api_types::VersionInfo {
             version: "0.1.0".into(),
             git_sha: sha.map(Into::into),
+            image_version: None,
             client_protocol,
         };
         assert_eq!(too_old(&v(anastro_api_types::CLIENT_PROTOCOL, None)), None);
@@ -1612,30 +1585,29 @@ mod tests {
             req
         }
 
-        fn login(&self) -> (String, String) {
-            let link = self.proxy.link();
-            let prefix = format!("http://{AUTH_USER}:");
-            let (secret, path) = link
-                .strip_prefix(&prefix)
+        /// The printed link's path, with its one-time code.
+        fn login(&self) -> String {
+            self.proxy
+                .link()
+                .strip_prefix(&format!("http://{}", self.host()))
                 .unwrap()
-                .split_once(&format!("@{}", self.host()))
-                .unwrap();
-            let authorization = format!(
-                "Basic {}",
-                data_encoding::BASE64.encode(format!("{AUTH_USER}:{secret}").as_bytes())
-            );
-            (path.to_owned(), authorization)
+                .to_owned()
         }
 
-        /// Follow the printed CLI link; return the origin-bound Authorization
-        /// value the browser caches after the redirect.
+        /// The session cookie a sign-in response sets, as the browser sends it back.
+        fn cookie_from(headers: &HeaderMap) -> String {
+            let set = headers[header::SET_COOKIE].to_str().unwrap();
+            assert!(set.ends_with(&format!("; {COOKIE_ATTRIBUTES}")), "{set}");
+            set.split_once(';').unwrap().0.to_owned()
+        }
+
+        /// Follow the printed CLI link; return the cookie the browser keeps
+        /// after the redirect.
         async fn sign_in(&self) -> String {
-            let (path, authorization) = self.login();
             let (status, headers, _) = self
                 .get(
-                    &path,
+                    &self.login(),
                     &[
-                        ("authorization", &authorization),
                         ("sec-fetch-site", "none"),
                         ("sec-fetch-mode", "navigate"),
                         ("sec-fetch-dest", "document"),
@@ -1644,20 +1616,19 @@ mod tests {
                 .await;
             assert_eq!(status, StatusCode::SEE_OTHER);
             assert_eq!(headers["location"], "/");
-            assert!(!headers.contains_key(header::SET_COOKIE));
-            authorization
+            Self::cookie_from(&headers)
         }
 
         async fn websocket(
             &self,
             path: &str,
-            authorization: &str,
+            cookie: &str,
         ) -> WebSocketStream<anastro_iroh_transport::Upgraded> {
             let origin = self.origin();
             let req = self.request(
                 path,
                 &[
-                    ("authorization", authorization),
+                    ("cookie", cookie),
                     ("origin", &origin),
                     ("connection", "upgrade"),
                     ("upgrade", "websocket"),
@@ -1673,47 +1644,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_and_native_desktop_login_flows_work_without_a_cookie() {
+    async fn cli_and_native_desktop_login_flows_set_a_session_cookie() {
         let cli = stack().await;
-        let authorization = cli.sign_in().await;
+        let link = cli.login();
+        let cookie = cli.sign_in().await;
         assert_eq!(
-            cli.get("/v1/auth/whoami", &[("authorization", &authorization)])
-                .await
-                .0,
+            cli.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
             StatusCode::OK
         );
+        // The link's code isn't the session, which a URL could leak.
+        let code = link.split_once("?code=").unwrap().1;
+        assert_eq!(code.len(), 64);
+        assert!(!cookie.contains(code));
 
         // A native WebView navigation may omit Fetch Metadata on the URL the
         // desktop process gives it. Only this one-time sign-in endpoint has
         // that exception. Authenticated API traffic without provenance does
         // not inherit it.
         let desktop = stack().await;
-        let (path, authorization) = desktop.login();
-        let unauthenticated = desktop.raw_request(&path, &[]);
-        let challenge = desktop.send(unauthenticated).await;
-        assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
-        assert!(challenge.headers().contains_key(header::WWW_AUTHENTICATE));
-        let req = desktop.raw_request(&path, &[("authorization", &authorization)]);
-        let response = desktop.send(req).await;
+        let path = desktop.login();
+        for wrong in [
+            SIGN_IN.to_owned(),
+            format!("{SIGN_IN}?code=00"),
+            format!("{path}&code=00"),
+        ] {
+            let response = desktop.send(desktop.raw_request(&wrong, &[])).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{wrong}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+        let response = desktop.send(desktop.raw_request(&path, &[])).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
-        let req = desktop.raw_request("/v1/auth/whoami", &[("authorization", &authorization)]);
+        let cookie = Stack::cookie_from(response.headers());
+        let req = desktop.raw_request("/v1/auth/whoami", &[("cookie", &cookie)]);
         assert_eq!(desktop.send(req).await.status(), StatusCode::FORBIDDEN);
+        let response = desktop.send(desktop.raw_request(&path, &[])).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "spent");
     }
 
     #[tokio::test]
     async fn reconnecting_the_device_preserves_browser_authentication_and_sign_out() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let link = s.proxy.link();
         let connect = s.proxy.upstream.lock().await.connect.clone();
         let client = connect().await.unwrap();
         s.proxy.reconnect(connect.clone(), client).await;
         assert_eq!(s.proxy.link(), link);
         assert_eq!(
-            s.get("/v1/auth/whoami", &[("authorization", &authorization)])
-                .await
-                .0,
+            s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
             StatusCode::OK
         );
         assert_eq!(
@@ -1721,9 +1699,9 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         // Reconnecting must not make the spent sign-in link usable again.
-        let (path, _) = s.login();
+        let path = s.login();
         assert_eq!(
-            s.send(s.raw_request(&path, &[("authorization", &authorization)]))
+            s.send(s.raw_request(&path, &[("cookie", &cookie)]))
                 .await
                 .status(),
             StatusCode::FORBIDDEN
@@ -1732,7 +1710,7 @@ mod tests {
             .send(
                 s.request(
                     "/v1/auth/sign-out",
-                    &[("authorization", &authorization), ("origin", &s.origin())],
+                    &[("cookie", &cookie), ("origin", &s.origin())],
                 )
                 .method(Method::POST),
             )
@@ -1742,9 +1720,7 @@ mod tests {
             .reconnect(connect.clone(), connect().await.unwrap())
             .await;
         assert_eq!(
-            s.get("/v1/auth/whoami", &[("authorization", &authorization)])
-                .await
-                .0,
+            s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -1806,7 +1782,7 @@ mod tests {
     #[tokio::test]
     async fn sign_in_accepts_only_the_generated_authority() {
         let s = stack().await;
-        let (path, authorization) = s.login();
+        let path = s.login();
         let hostname = s.host().rsplit_once(':').unwrap().0.to_owned();
         let wrong_port = if s.addr.port() == u16::MAX {
             s.addr.port() - 1
@@ -1828,36 +1804,36 @@ mod tests {
             ),
             "evil.example".to_owned(),
         ] {
-            let request =
-                s.raw_request(&path, &[("authorization", &authorization), ("host", &host)]);
+            let request = s.raw_request(&path, &[("host", &host)]);
             assert_eq!(
                 s.send(request).await.status(),
                 StatusCode::FORBIDDEN,
                 "{host}"
             );
         }
-        let request = s.raw_request(&path, &[("authorization", &authorization)]);
+        let request = s.raw_request(&path, &[]);
         assert_eq!(s.send(request).await.status(), StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]
-    async fn native_reconnect_challenges_stale_credentials_without_consuming_the_new_link() {
+    async fn a_new_link_replaces_the_session_and_works_once() {
         let s = stack().await;
         let old = s.sign_in().await;
         s.proxy.relink().unwrap();
-        let (path, fresh) = s.login();
-        let response = s
-            .send(s.raw_request(&path, &[("authorization", &old)]))
-            .await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
-        let response = s
-            .send(s.raw_request(&path, &[("authorization", &fresh)]))
-            .await;
+        let path = s.login();
+        let response = s.send(s.raw_request(&path, &[("cookie", &old)])).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let response = s
-            .send(s.raw_request(&path, &[("authorization", &fresh)]))
-            .await;
+        let fresh = Stack::cookie_from(response.headers());
+        assert_ne!(fresh, old);
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("cookie", &old)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("cookie", &fresh)]).await.0,
+            StatusCode::OK
+        );
+        let response = s.send(s.raw_request(&path, &[("cookie", &fresh)])).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
@@ -1871,21 +1847,22 @@ mod tests {
         assert_eq!(s.get(SIGN_IN, &[]).await.0, StatusCode::FORBIDDEN);
 
         let link = s.proxy.link();
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         // The link works once.
-        let path = link.split_once(&format!("@{}", s.host())).unwrap();
+        let path = link.strip_prefix(&s.origin()).unwrap();
         assert_eq!(
-            s.get(path.1, &[("authorization", &authorization)]).await.0,
+            s.get(path, &[("cookie", &cookie)]).await.0,
             StatusCode::FORBIDDEN
         );
 
         let origin = s.origin();
         let mine = [
-            ("authorization", authorization.as_str()),
+            ("cookie", cookie.as_str()),
             (
                 "cookie",
                 "anastro_session=browser-secret; unrelated=binding-secret",
             ),
+            ("authorization", "Basic YW5hc3Ryb2N0bDpzZWNyZXQ="),
             ("origin", origin.as_str()),
             ("sec-fetch-site", "same-origin"),
         ];
@@ -1916,10 +1893,7 @@ mod tests {
             "evil.example".to_owned(),
         ] {
             let status = s
-                .get(
-                    "/v1/auth/whoami",
-                    &[("authorization", &authorization), ("host", &host)],
-                )
+                .get("/v1/auth/whoami", &[("cookie", &cookie), ("host", &host)])
                 .await
                 .0;
             assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
@@ -1927,14 +1901,14 @@ mod tests {
 
         // The reverse direction is sealed too: API cookies never reach the
         // browser origin, where cookies would ignore the loopback port.
-        let (status, headers, _) = s.get("/cookie", &[("authorization", &authorization)]).await;
+        let (status, headers, _) = s.get("/cookie", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key("set-cookie"));
     }
 
-    fn provider_navigation(authorization: &str) -> [(&str, &str); 5] {
+    fn provider_navigation(cookie: &str) -> [(&str, &str); 5] {
         [
-            ("authorization", authorization),
+            ("cookie", cookie),
             ("cookie", "anastro_session=browser-secret; unrelated=value"),
             ("sec-fetch-site", "cross-site"),
             ("sec-fetch-mode", "navigate"),
@@ -1945,14 +1919,11 @@ mod tests {
     #[tokio::test]
     async fn mcp_provider_callback_uses_only_the_proxy_held_binding() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
         let start = format!("/v1/mcp-servers/{MCP_SERVER}/connect");
         let (status, headers, body) = s
-            .post(
-                &start,
-                &[("authorization", &authorization), ("origin", &origin)],
-            )
+            .post(&start, &[("cookie", &cookie), ("origin", &origin)])
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!headers.contains_key(header::SET_COOKIE));
@@ -1967,13 +1938,13 @@ mod tests {
 
         let path =
             format!("{MCP_CALLBACK}?mcp_server={MCP_SERVER}&state={MCP_STATE}&code=provider-code");
-        let (status, headers, _) = s.get(&path, &provider_navigation(&authorization)).await;
+        let (status, headers, _) = s.get(&path, &provider_navigation(&cookie)).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/mcp-complete");
         assert!(!headers.contains_key(header::SET_COOKIE));
 
         assert_eq!(
-            s.get(&path, &provider_navigation(&authorization)).await.0,
+            s.get(&path, &provider_navigation(&cookie)).await.0,
             StatusCode::FORBIDDEN
         );
     }
@@ -1981,18 +1952,18 @@ mod tests {
     #[tokio::test]
     async fn callback_bindings_reject_navigation_and_state_attacks() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
         assert_eq!(
             s.post(
                 &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
-                &[("authorization", &authorization), ("origin", &origin),],
+                &[("cookie", &cookie), ("origin", &origin),],
             )
             .await
             .0,
             StatusCode::OK
         );
-        let navigate = provider_navigation(&authorization);
+        let navigate = provider_navigation(&cookie);
         for path in [
             format!("{MCP_CALLBACK}?state=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE&code=x"),
             format!("{MCP_CALLBACK}?state={MCP_STATE}&state={MCP_STATE}&code=x"),
@@ -2006,7 +1977,7 @@ mod tests {
             );
         }
         let external_origin = [
-            ("authorization", authorization.as_str()),
+            ("cookie", cookie.as_str()),
             ("origin", "https://mcp.example"),
             ("sec-fetch-site", "cross-site"),
             ("sec-fetch-mode", "navigate"),
@@ -2040,7 +2011,7 @@ mod tests {
             ],
         ] {
             let headers = [
-                ("authorization", authorization.as_str()),
+                ("cookie", cookie.as_str()),
                 provenance[0],
                 provenance[1],
                 provenance[2],
@@ -2053,7 +2024,7 @@ mod tests {
         }
         let head = s
             .send(
-                s.raw_request(&callback, &provider_navigation(&authorization))
+                s.raw_request(&callback, &provider_navigation(&cookie))
                     .method(Method::HEAD),
             )
             .await;
@@ -2064,15 +2035,12 @@ mod tests {
     #[tokio::test]
     async fn callback_binding_expires_and_does_not_survive_credential_replacement() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
         assert_eq!(
             s.post(
                 &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
-                &[
-                    ("authorization", authorization.as_str()),
-                    ("origin", origin.as_str()),
-                ],
+                &[("cookie", cookie.as_str()), ("origin", origin.as_str()),],
             )
             .await
             .0,
@@ -2089,7 +2057,7 @@ mod tests {
         assert_eq!(
             s.post(
                 &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
-                &[("authorization", &replacement), ("origin", &origin),],
+                &[("cookie", &replacement), ("origin", &origin),],
             )
             .await
             .0,
@@ -2154,10 +2122,8 @@ mod tests {
             s.get("/.anastroctl/nodes", &[]).await.0,
             StatusCode::UNAUTHORIZED
         );
-        let authorization = s.sign_in().await;
-        let (status, _, body) = s
-            .get("/.anastroctl/nodes", &[("authorization", &authorization)])
-            .await;
+        let cookie = s.sign_in().await;
+        let (status, _, body) = s.get("/.anastroctl/nodes", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         let nodes: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(nodes[0]["name"], "cp1");
@@ -2168,7 +2134,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_other_local_ports_and_captured_cookies() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let other_origin = format!(
             "http://00000000000000000000000000000000.anastro.localhost:{}",
             s.addr.port()
@@ -2184,36 +2150,41 @@ mod tests {
         ];
         for extra in refused {
             let (status, ..) = s
-                .get(
-                    "/v1/auth/whoami",
-                    &[("authorization", &authorization), *extra],
-                )
+                .get("/v1/auth/whoami", &[("cookie", &cookie), *extra])
                 .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{extra:?}");
         }
 
-        // A cookie stolen by an attacker-controlled localhost port is no
-        // longer a proxy credential, even with forged same-origin metadata.
-        let captured = format!("anastroctl_ui_{}=stolen", s.addr.port());
-        let (status, headers, _) = s.get("/v1/auth/whoami", &[("cookie", &captured)]).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        // A fetch gets no challenge, which would open a login dialog; a
-        // navigation does, for WKWebView's delegate to answer.
-        assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
-        let navigate = [
-            ("sec-fetch-site", "same-origin"),
-            ("sec-fetch-mode", "navigate"),
-            ("sec-fetch-dest", "document"),
-        ];
-        let (status, headers, _) = s.get("/", &navigate).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+        // Only this sign-in's token is a credential, even with forged
+        // same-origin metadata; an Authorization header never is.
+        let token = cookie.split_once('=').unwrap().1;
+        let basic = format!(
+            "Basic {}",
+            data_encoding::BASE64.encode(format!("anastroctl:{token}").as_bytes())
+        );
+        for wrong in [
+            [("cookie", "anastro_ui=stolen")],
+            [("cookie", &format!("other={token}"))],
+            [("authorization", &basic)],
+        ] {
+            let (status, headers, _) = s.get("/v1/auth/whoami", &wrong).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{wrong:?}");
+            assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
+        }
+        // Among other cookies, as a browser sends them.
+        let (status, ..) = s
+            .get(
+                "/v1/auth/whoami",
+                &[("cookie", &format!("a=b; {cookie}; c=d"))],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn browser_request_shapes_cannot_turn_markdown_into_a_proxy_client() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let attacker = "http://localhost:3000";
 
         // Synthetic image and script loads from attacker-controlled Markdown.
@@ -2222,7 +2193,7 @@ mod tests {
                 .get(
                     "/v1/auth/whoami",
                     &[
-                        ("authorization", &authorization),
+                        ("cookie", &cookie),
                         ("origin", attacker),
                         ("sec-fetch-site", "same-site"),
                         ("sec-fetch-mode", "no-cors"),
@@ -2243,7 +2214,7 @@ mod tests {
                 .request(
                     "/change",
                     &[
-                        ("authorization", &authorization),
+                        ("cookie", &cookie),
                         ("origin", origin),
                         (
                             "sec-fetch-site",
@@ -2264,7 +2235,7 @@ mod tests {
         // An external top-level callback may reach a UI route, but the proxy
         // serves only a no-referrer bounce. It never opens an API route.
         let top_level = [
-            ("authorization", authorization.as_str()),
+            ("cookie", cookie.as_str()),
             ("sec-fetch-site", "same-site"),
             ("sec-fetch-mode", "navigate"),
             ("sec-fetch-dest", "document"),
@@ -2281,31 +2252,26 @@ mod tests {
     #[tokio::test]
     async fn same_origin_api_fetches_have_narrow_csrf_admission() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
 
-        let (status, _, body) = s
-            .get("/v1/auth/whoami", &[("authorization", &authorization)])
-            .await;
+        let (status, _, body) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let req = s
-            .request(
-                "/change",
-                &[("authorization", &authorization), ("origin", &origin)],
-            )
+            .request("/change", &[("cookie", &cookie), ("origin", &origin)])
             .method(Method::POST);
         let response = s.send(req).await;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let req = s.raw_request("/v1/auth/whoami", &[("authorization", &authorization)]);
+        let req = s.raw_request("/v1/auth/whoami", &[("cookie", &cookie)]);
         assert_eq!(s.send(req).await.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn another_site_sending_the_browser_back_loads_the_page_again_from_here() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let navigate = [
             ("sec-fetch-site", "cross-site"),
             ("sec-fetch-mode", "navigate"),
@@ -2340,12 +2306,7 @@ mod tests {
         let (status, ..) = s
             .get(
                 "/v1/auth/whoami",
-                &[
-                    navigate[0],
-                    navigate[1],
-                    navigate[2],
-                    ("authorization", &authorization),
-                ],
+                &[navigate[0], navigate[1], navigate[2], ("cookie", &cookie)],
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -2420,25 +2381,26 @@ mod tests {
     #[tokio::test]
     async fn signing_out_ends_the_browsers_turn() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
         let req = s
             .request(
                 "/v1/auth/sign-out",
-                &[("authorization", &authorization), ("origin", &origin)],
+                &[("cookie", &cookie), ("origin", &origin)],
             )
             .method(Method::POST);
         let resp = s.send(req).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            resp.headers()[header::SET_COOKIE],
+            format!("{COOKIE}=; Max-Age=0; {COOKIE_ATTRIBUTES}")
+        );
         assert_eq!(
             resp.headers()["clear-site-data"],
             r#""cache", "cookies", "storage", "executionContexts""#
         );
         assert_eq!(
-            s.get("/v1/auth/whoami", &[("authorization", &authorization)])
-                .await
-                .0,
+            s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -2457,10 +2419,8 @@ mod tests {
         );
         assert_eq!(unauthorized[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 
-        let authorization = s.sign_in().await;
-        let (status, malicious, _) = s
-            .get("/malicious-worker.js", &[("authorization", &authorization)])
-            .await;
+        let cookie = s.sign_in().await;
+        let (status, malicious, _) = s.get("/malicious-worker.js", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         // Cluster-supplied headers cannot weaken the proxy's policy.
         assert_eq!(
@@ -2690,7 +2650,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         for (path, status, content_type) in [
             ("/", StatusCode::OK, "text/html; charset=utf-8"),
             ("/assets/app.js", StatusCode::OK, "text/javascript"),
@@ -2700,10 +2660,7 @@ mod tests {
                 "text/html; charset=utf-8",
             ),
         ] {
-            let request = s
-                .request(path, &[("authorization", &authorization)])
-                .body(())
-                .unwrap();
+            let request = s.request(path, &[("cookie", &cookie)]).body(()).unwrap();
             let response = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
@@ -2764,14 +2721,12 @@ mod tests {
         let s = stack_with_dev(Some(&format!("http://{dev_addr}"))).await;
         assert_eq!(s.get("/", &[]).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(s.get("/@vite/ws", &[]).await.0, StatusCode::UNAUTHORIZED);
-        let authorization = s.sign_in().await;
-        let (status, headers, body) = s.get("/", &[("authorization", &authorization)]).await;
+        let cookie = s.sign_in().await;
+        let (status, headers, body) = s.get("/", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "local UI");
         assert!(!headers.contains_key(header::SET_COOKIE));
-        let (status, _, body) = s
-            .get("/v1/auth/whoami", &[("authorization", &authorization)])
-            .await;
+        let (status, _, body) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["peer"],
@@ -2780,10 +2735,7 @@ mod tests {
         assert_eq!(
             s.get(
                 "/",
-                &[
-                    ("authorization", &authorization),
-                    ("origin", "http://localhost:3000"),
-                ]
+                &[("cookie", &cookie), ("origin", "http://localhost:3000"),]
             )
             .await
             .0,
@@ -2793,7 +2745,7 @@ mod tests {
         let req = s.request(
             "/@vite/ws?token=hmr-token",
             &[
-                ("authorization", &authorization),
+                ("cookie", &cookie),
                 ("origin", &origin),
                 ("connection", "upgrade"),
                 ("upgrade", "websocket"),
@@ -2811,7 +2763,7 @@ mod tests {
         ws.close(None).await.unwrap();
         // A failed dev server must not silently show the cluster's older UI.
         server.abort();
-        let (status, _, body) = s.get("/", &[("authorization", &authorization)]).await;
+        let (status, _, body) = s.get("/", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(body.contains("Is Vite running?"));
     }
@@ -2861,11 +2813,11 @@ mod tests {
     #[tokio::test]
     async fn websockets_need_this_origin_not_fetch_metadata() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
+        let cookie = s.sign_in().await;
         let origin = s.origin();
         let handshake = |path: &'static str, origin: Option<&str>| {
             let mut headers = vec![
-                ("authorization", authorization.as_str()),
+                ("cookie", cookie.as_str()),
                 ("connection", "upgrade"),
                 ("upgrade", "websocket"),
                 ("sec-websocket-version", "13"),
@@ -2890,8 +2842,8 @@ mod tests {
     #[tokio::test]
     async fn websockets_go_through() {
         let s = stack().await;
-        let authorization = s.sign_in().await;
-        let mut ws = s.websocket("/v1/ws", &authorization).await;
+        let cookie = s.sign_in().await;
+        let mut ws = s.websocket("/v1/ws", &cookie).await;
         ws.send(Message::text("hello")).await.unwrap();
         let back = ws.next().await.unwrap().unwrap();
         assert_eq!(back, Message::text("hello"));
@@ -2916,7 +2868,7 @@ mod tests {
             .send(
                 s.request(
                     "/v1/auth/sign-out",
-                    &[("authorization", &first), ("origin", &s.origin())],
+                    &[("cookie", &first), ("origin", &s.origin())],
                 )
                 .method(Method::POST),
             )
@@ -2928,16 +2880,12 @@ mod tests {
         let second = s.sign_in().await;
         let mut replaced = s.websocket("/v1/ws", &second).await;
         s.proxy.relink().unwrap();
-        let (path, third) = s.login();
-        let response = s
-            .send(s.raw_request(&path, &[("authorization", &third)]))
-            .await;
+        let path = s.login();
+        let response = s.send(s.raw_request(&path, &[])).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         closed(&mut replaced).await;
         assert_eq!(
-            s.get("/v1/auth/whoami", &[("authorization", &second)])
-                .await
-                .0,
+            s.get("/v1/auth/whoami", &[("cookie", &second)]).await.0,
             StatusCode::UNAUTHORIZED
         );
     }

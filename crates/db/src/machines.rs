@@ -2783,3 +2783,42 @@ pub(crate) async fn archive_thread_machines(
     }
     Ok(())
 }
+
+/// What the package firewall refused for a machine, from its host agent:
+/// the machine's `machine.package_refused` event.
+pub async fn package_refused(
+    db: &Db,
+    machine: Uuid,
+    project: Uuid,
+    mut payload: Value,
+) -> Result<(), sqlx::Error> {
+    payload["project"] = json!(project);
+    let mut conn = db.write().await?;
+    emit_event(
+        &mut *conn,
+        "machine.package_refused",
+        &format!("machine:{machine}"),
+        payload,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The machine's package refusals, newest first: when each was recorded,
+/// and what its host agent said.
+pub async fn package_refusals(
+    db: &Db,
+    machine: Uuid,
+    limit: i64,
+) -> Result<Vec<(OffsetDateTime, Value)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select created_at, payload from core.events \
+         where subject = $1 and type = 'machine.package_refused' \
+         order by id desc limit $2",
+    )
+    .bind(format!("machine:{machine}"))
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}

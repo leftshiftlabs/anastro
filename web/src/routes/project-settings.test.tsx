@@ -60,6 +60,26 @@ test("adds a repository picked from the org's installations, and removes one", a
   await waitFor(() => expect(fake.find("DELETE", `/v1/projects/${ios.id}/repos/acme/ios`)).toHaveLength(1));
 });
 
+test("reads the installations' repositories again on reopen and on Refresh", async () => {
+  let repos = [{ repo: "acme/web", installation_id: 7, private: true }];
+  const fake = fakeApi({ ...routes, "GET /v1/projects/:project/repos/available": () => repos });
+  renderApp(`/projects/${ios.id}/settings`);
+  await screen.findByTestId("repo-acme/ios");
+  const picker = screen.getByRole("combobox", { name: "Add repository" });
+  fireEvent.click(picker);
+  await screen.findByRole("option", { name: /acme\/web/ });
+
+  repos = [...repos, { repo: "acme/api", installation_id: 7, private: true }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("option", { name: /acme\/api/ });
+  expect(fake.find("GET", `/v1/projects/${ios.id}/repos/available`)).toHaveLength(2);
+
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "Search repositories" }), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("option", { name: /acme\/api/ })).toBeNull());
+  fireEvent.click(picker);
+  await waitFor(() => expect(fake.find("GET", `/v1/projects/${ios.id}/repos/available`)).toHaveLength(3));
+});
+
 test("adds an org member to the project and changes their role", async () => {
   const added = { ...dana, role: "viewer", created_at: "2026-01-05T00:00:00Z" };
   const fake = fakeApi({

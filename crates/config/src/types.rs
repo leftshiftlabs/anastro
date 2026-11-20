@@ -707,10 +707,11 @@ impl Default for Machines {
 
 /// The package firewall (`docs/package-firewall.md`): on Linux workers,
 /// machines' web connections go through each host's egress proxy, which
-/// decrypts and checks those to the public npm and PyPI registries. Versions
+/// decrypts and checks those to the public npm, PyPI, crates.io, Go, RubyGems
+/// and Maven Central registries. Versions
 /// OSV reports as malware are left out of metadata and refused as downloads,
-/// and versions newer than `cooldown` are left out of metadata. A machine
-/// whose env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through.
+/// and versions newer than `cooldown` are left out of metadata. `enabled` is
+/// the only way to turn it off: machines can't opt out.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageFirewall {
@@ -721,9 +722,9 @@ pub struct PackageFirewall {
     /// Package names the cooldown doesn't hold back. A trailing `*` matches
     /// any rest: `@myorg/*`.
     pub cooldown_exempt: Vec<String>,
-    /// When OSV can't be reached: refuse what can't be checked (`503`)
-    /// rather than allow it and log.
-    pub fail_closed: bool,
+    /// When OSV can't be reached: allow what can't be checked, and log it,
+    /// rather than refuse it (`503`).
+    pub fail_open: bool,
     pub upstream: PackageUpstreams,
 }
 
@@ -733,7 +734,7 @@ impl Default for PackageFirewall {
             enabled: true,
             cooldown: "1d".into(),
             cooldown_exempt: Vec::new(),
-            fail_closed: false,
+            fail_open: false,
             upstream: PackageUpstreams::default(),
         }
     }
@@ -751,6 +752,16 @@ pub struct PackageUpstreams {
     pub pypi: String,
     /// Where the index's files are.
     pub pypi_files: String,
+    /// crates.io's sparse index.
+    pub crates_index: String,
+    /// Where crates.io's downloads are.
+    pub crates: String,
+    /// A Go module proxy.
+    pub go: String,
+    /// RubyGems' compact index and gems.
+    pub rubygems: String,
+    /// A Maven repository's root.
+    pub maven: String,
 }
 
 impl Default for PackageUpstreams {
@@ -759,6 +770,11 @@ impl Default for PackageUpstreams {
             npm: "https://registry.npmjs.org/".into(),
             pypi: "https://pypi.org/simple/".into(),
             pypi_files: "https://files.pythonhosted.org/".into(),
+            crates_index: "https://index.crates.io/".into(),
+            crates: "https://static.crates.io/".into(),
+            go: "https://proxy.golang.org/".into(),
+            rubygems: "https://rubygems.org/".into(),
+            maven: "https://repo.maven.apache.org/maven2/".into(),
         }
     }
 }

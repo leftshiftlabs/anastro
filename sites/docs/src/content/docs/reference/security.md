@@ -146,8 +146,9 @@ A machine reaches the internet and nothing else. The host agent's nftables rules
 - from any MAC or address but the machine's own, and all IPv6.
 
 A machine's web connections (TCP 80 and 443) go through its host's egress proxy, which logs each
-connection's hostname, and QUIC is dropped. For npm and PyPI, the proxy decrypts with a
-certificate authority only that machine trusts, constrained to the five registry hostnames, and
+connection's hostname; QUIC's handshake is read for its hostname, and dropped for the registries.
+For npm, PyPI, crates.io, Go, RubyGems and Maven Central, the proxy decrypts with a certificate
+authority only that machine trusts, constrained to the registries' hostnames, and
 leaves out versions OSV lists as malware and versions newer than a cooldown. See
 [Package firewall](/operate/package-firewall/).
 

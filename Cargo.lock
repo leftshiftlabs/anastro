@@ -389,29 +389,35 @@ dependencies = [
 name = "anastro-egress"
 version = "0.1.0"
 dependencies = [
+ "anastro-agent-proto",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
  "clap",
  "http-body-util",
+ "httpdate",
  "humantime",
  "hyper",
  "hyper-util",
  "lru",
+ "nfq",
  "nix",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "tokio-rustls",
  "tracing",
  "url",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4146,6 +4152,18 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nfq"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36d0d229b49eb06057d61a09d7bcba023e31920530ddd00031d6ce6d256ccfe"
+dependencies = [
+ "bytes",
+ "libc",
+ "rustix",
+ "zerocopy",
+]
 
 [[package]]
 name = "nix"

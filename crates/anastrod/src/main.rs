@@ -123,3 +123,15 @@ pub async fn shutdown_signal() {
     #[cfg(not(unix))]
     let _ = ctrl_c.await;
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// clap checks a command's definition only in debug builds, as it's
+    /// parsed: a clash in any role's arguments would stop that service.
+    #[test]
+    fn every_role_parses() {
+        super::Cli::command().debug_assert();
+    }
+}

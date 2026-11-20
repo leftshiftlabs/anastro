@@ -179,6 +179,16 @@ export const machineHistoryQuery = (id: string, head?: string | null) =>
     staleTime: Infinity,
   });
 
+/** What the package firewall turned away for the machine, newest first. */
+export const machinePackageRefusalsQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["machine", id, "package-refusals"],
+    queryFn: () =>
+      call(api.GET("/v1/machines/{id}/package-refusals", { params: { path: { id }, query: { limit: 20 } } })),
+    refetchInterval: 60_000,
+    retry: false,
+  });
+
 /**
  * What changed between two snapshots (§13.11). Without `to` it's the head,
  * which `head` keys; two named snapshots never change. `ignoreWhitespace`
@@ -305,7 +315,6 @@ export const availableReposQuery = (project: string) =>
     queryKey: ["project", project, "repos", "available"],
     queryFn: () => call(api.GET("/v1/projects/{project}/repos/available", { params: { path: { project } } })),
     retry: false,
-    staleTime: 60_000,
   });
 
 export const projectMembersQuery = (project: string) =>

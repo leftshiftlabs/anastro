@@ -104,9 +104,27 @@ async fn callers_get_what_their_roles_allow(pool: PgPool) {
     assert_eq!(body["kind"], "user");
     assert_eq!(body["cluster_id"], "c_test");
     assert_eq!(body["cluster_role"], "cluster:admin");
+    assert_eq!(body["onepassword"], false, "1Password is off without opd");
     let (status, body) = api.get("/v1/cluster/nodes", Some(admin)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[0]["name"], "cp1");
+    assert_eq!(body[0]["image_version"], Value::Null, "no report yet");
+    // A node's release comes from its hardware report.
+    let mut report = anastro_hardware::report(
+        "cp1",
+        Default::default(),
+        Default::default(),
+        None,
+        Default::default(),
+    );
+    report.image_version = Some("27".into());
+    report.git_sha = Some("efb90e2c".into());
+    anastro_db::hardware::publish(&db, "cp1", &serde_json::to_value(&report).unwrap())
+        .await
+        .unwrap();
+    let (_, body) = api.get("/v1/cluster/nodes", Some(admin)).await;
+    assert_eq!(body[0]["image_version"], "27");
+    assert_eq!(body[0]["git_sha"], "efb90e2c");
 
     let (_, body) = api.get("/v1/auth/whoami", Some(node)).await;
     assert_eq!(body, json!({ "kind": "node", "name": "cp1" }));

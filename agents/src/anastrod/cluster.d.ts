@@ -854,7 +854,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Registered control-plane nodes and their endpoint IDs. */
+        /**
+         * Registered control-plane nodes, their endpoint IDs, and the release
+         *     each last reported running.
+         */
         get: operations["list_nodes"];
         put?: never;
         post?: never;
@@ -2069,6 +2072,27 @@ export interface paths {
          *     while it waits names another host, or tries a live move that gave up.
          */
         post: operations["move_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/package-refusals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the package firewall refused for the machine, newest first: malware
+         *     downloads, malware versions left out of a package's metadata, and what
+         *     couldn't be checked because OSV was down.
+         */
+        get: operations["machine_package_refusals"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6749,7 +6773,11 @@ export interface components {
             facts: components["schemas"]["HardwareFacts"];
             /** @description What identifies this hardware: CPU, memory modules and disks. */
             fingerprint: string;
+            /** @description The Anastro commit the reporting service was built from. */
+            git_sha?: string | null;
             health: components["schemas"]["HardwareHealth"];
+            /** @description The OS release the node runs (`IMAGE_VERSION`), if it's an image. */
+            image_version?: string | null;
             node: string;
         };
         /** @enum {string} */
@@ -6761,9 +6789,13 @@ export interface components {
             cpu: string;
             /** @description One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`. */
             disks: string[];
+            /** @description The Anastro commit the node runs, from its report. */
+            git_sha?: string | null;
             gpus?: string[];
             health: components["schemas"]["HardwareStatus"];
             health_reasons?: string[];
+            /** @description The OS release the node runs, from its report. */
+            image_version?: string | null;
             /** @description `64 GiB DDR5-5600 ECC`. */
             memory: string;
             /**
@@ -7590,6 +7622,10 @@ export interface components {
         };
         NodeInfo: {
             endpoint_id: string;
+            /** @description The Anastro commit it runs, from its last hardware report. */
+            git_sha?: string | null;
+            /** @description The OS release it runs, from its last hardware report. */
+            image_version?: string | null;
             name: string;
             /** Format: date-time */
             registered_at: string;
@@ -7758,6 +7794,30 @@ export interface components {
         OrgRole: "owner" | "admin" | "member" | "viewer";
         /** @enum {string} */
         OutputStream: "stdout" | "stderr";
+        /**
+         * @description Something the package firewall turned away for the machine
+         *     (`docs/package-firewall.md`), newest first.
+         */
+        PackageRefusal: {
+            /**
+             * @description `refused` (a download, or the package's metadata, turned away) or
+             *     `left_out` (a version left out of the package's metadata).
+             */
+            action: string;
+            /** Format: date-time */
+            at: string;
+            /**
+             * @description OSV's name for it: `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`,
+             *     `Maven`.
+             */
+            ecosystem: string;
+            /** @description The malware's OSV IDs. */
+            ids: string[];
+            package: string;
+            /** @description `malware`, or `unchecked` (OSV couldn't be reached). */
+            reason: string;
+            version?: string | null;
+        };
         /**
          * @description Where a Postgres major upgrade is (§6.5).
          * @enum {string}
@@ -9444,6 +9504,8 @@ export interface components {
              */
             client_protocol?: number;
             git_sha?: string | null;
+            /** @description The OS release of the node that answered, if it runs an image. */
+            image_version?: string | null;
             version: string;
         };
         /** @enum {string} */
@@ -9564,6 +9626,11 @@ export interface components {
             /** @enum {string} */
             kind: "user";
             name: string;
+            /**
+             * @description Whether 1Password is on in this cluster (`[integrations.onepassword]`,
+             *     §19.4); off, clients hide secrets.
+             */
+            onepassword?: boolean;
         } | {
             /** Format: uuid */
             id: string;
@@ -14624,6 +14691,38 @@ export interface operations {
             };
             /** @description Not running, no workspace (its files are only on its host), or already on that host */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_package_refusals: {
+        parameters: {
+            query?: {
+                /** @description Default 50, at most 500. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PackageRefusal"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

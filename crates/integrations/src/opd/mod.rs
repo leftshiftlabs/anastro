@@ -1,6 +1,7 @@
 //! `opd`, the 1Password resolver (§19.4): a sandboxed role that holds the only
 //! key able to open service account tokens (`onepassword/kek`), and reads and
-//! writes 1Password with them, through the `op` CLI or a Connect server.
+//! writes 1Password with them, through 1Password's SDK (`anastro-op-sdk`) or a
+//! Connect server.
 //! Only `apid` talks to it, over a Unix socket, with JSON:
 //!
 //! - `POST /v1/connect` ([`Connect`] → [`Connected`]): check a new token by

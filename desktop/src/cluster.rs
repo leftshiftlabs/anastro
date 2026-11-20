@@ -254,7 +254,7 @@ impl Cluster {
             inner.ui_ready = false;
             inner.attempt
         };
-        let _ = crate::navigate(&window, url);
+        let _ = window.navigate(url);
         let (this, app) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(UI_TIMEOUT).await;

@@ -2096,6 +2096,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo test --workspace},
       %q{pnpm install --frozen-lockfile --filter @anastro/web},
       %q{pnpm install --frozen-lockfile --filter @anastro/agents},
+      %q{pnpm install --frozen-lockfile --filter @anastro/op-sdk},
       %q{pnpm install --frozen-lockfile --filter "./sites/*"},
       %q{pnpm codegen && git diff --exit-code src/api/cluster.d.ts},
       %q{pnpm codegen && git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts},

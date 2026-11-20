@@ -13,18 +13,15 @@ async function origin(
   url: string;
   apiRequests: () => number;
   loginRequests: () => number;
-  requests: () => { url: string; host: string; authorization?: string; cookie?: string }[];
+  requests: () => { url: string; host: string; cookie?: string }[];
 }> {
   let apiRequests = 0;
   let loginRequests = 0;
-  const requests: { url: string; host: string; authorization?: string; cookie?: string }[] = [];
+  const requests: { url: string; host: string; cookie?: string }[] = [];
   const server = createServer((req, res) => {
     requests.push({
       url: req.url ?? "",
       host: req.headers.host ?? "",
-      ...(req.headers.authorization
-        ? { authorization: req.headers.authorization }
-        : {}),
       ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}),
     });
     if (kind === "hardened") {
@@ -69,14 +66,25 @@ async function origin(
       res.end(JSON.stringify({ cluster: kind }));
       return;
     }
+    // As the proxy does: the link's one-time code for a session cookie.
     if (req.url?.startsWith("/.anastroctl/sign-in")) {
       loginRequests++;
-      if (!req.headers.authorization) {
-        res.statusCode = 401;
-        res.setHeader("www-authenticate", 'Basic realm="anastro-test"');
-        res.end("authentication required");
+      const code = new URL(req.url, "http://proxy").searchParams.get("code");
+      if (!code) {
+        res.statusCode = 403;
+        res.end("sign in from the link");
         return;
       }
+      res.statusCode = 303;
+      res.setHeader("location", "/signed-in");
+      res.setHeader(
+        "set-cookie",
+        `anastro_ui=session-after-${code}; HttpOnly; SameSite=Lax; Path=/`,
+      );
+      res.end();
+      return;
+    }
+    if (req.url === "/signed-in") {
       res.setHeader("content-type", "text/html");
       res.end(`<!doctype html><title>${kind}-login</title>`);
       return;
@@ -153,15 +161,12 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
   try {
     await installRootWorker(localhostObserver, old.url);
     const reusedPort = old.port;
-    await page.goto(
-      `http://anastroctl:old-session-secret@localhost:${reusedPort}/.anastroctl/sign-in`,
-    );
+    const oldLink = `http://localhost:${reusedPort}/.anastroctl/sign-in?code=old-session-secret`;
+    await page.goto(oldLink);
     await expect(page).toHaveTitle("old-worker-login");
     await expect
       .poll(() => workerRequests(localhostObserver))
-      .toContain(
-        `http://anastroctl:old-session-secret@localhost:${reusedPort}/.anastroctl/sign-in`,
-      );
+      .toContain(oldLink);
     expect(old.loginRequests()).toBe(0);
     await localhostObserver.evaluate(() => {
       (window as typeof window & { workerRequests: string[] }).workerRequests =
@@ -182,7 +187,7 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
       },
     ]);
     await page.goto(
-      `http://anastroctl:${secret}@${freshHost}:${reusedPort}/.anastroctl/sign-in`,
+      `http://${freshHost}:${reusedPort}/.anastroctl/sign-in?code=${secret}`,
     );
     await expect(page).toHaveTitle("clean-login");
     expect(next.loginRequests()).toBeGreaterThanOrEqual(1);
@@ -200,10 +205,15 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
     expect(
       next
         .requests()
+        .some((request) => request.url === `/.anastroctl/sign-in?code=${secret}`),
+    ).toBe(true);
+    expect(
+      next
+        .requests()
         .some(
           (request) =>
-            request.authorization ===
-            `Basic ${Buffer.from(`anastroctl:${secret}`).toString("base64")}`,
+            request.url === "/signed-in" &&
+            request.cookie?.includes(`anastro_ui=session-after-${secret}`),
         ),
     ).toBe(true);
     expect(await page.evaluate(() => location.href)).not.toContain(secret);
@@ -227,7 +237,7 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
     ]);
     const laterHost = "33333333333333333333333333333333.anastro.localhost";
     await page.goto(
-      `http://anastroctl:later-secret@${laterHost}:${reusedPort}/.anastroctl/sign-in`,
+      `http://${laterHost}:${reusedPort}/.anastroctl/sign-in?code=later-secret`,
     );
     await expect(page).toHaveTitle("clean-login");
     expect(await workerRequests(priorObserver)).toEqual([]);
@@ -243,6 +253,7 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
         .some(
           (request) =>
             request.cookie?.includes("fresh-host-only-session") ||
+            request.cookie?.includes(`session-after-${secret}`) ||
             request.cookie?.includes("prior-host-session"),
         ),
     ).toBe(false);

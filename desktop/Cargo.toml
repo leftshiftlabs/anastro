@@ -44,11 +44,10 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Tauri publishes its zbus 6 migration.
 tauri-plugin-single-instance = { git = "https://github.com/tauri-apps/plugins-workspace.git", rev = "1dba01713786ffbfd960745e73486541ffe93f33", features = ["deep-link"] }
 
-# The proxy's HTTP credentials, answered inside WKWebView (src/http_auth.rs).
+# Signing in to connectors in an authentication session (src/web_auth.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLSession"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
@@ -63,7 +62,7 @@ security-framework = "3"
 # notifications (src/push.rs).
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLSession"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 # Scan code, on the start page (ui/index.html).
 tauri-plugin-barcode-scanner = "2"
 

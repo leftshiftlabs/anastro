@@ -12,7 +12,8 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(list_nodes))
 }
 
-/// Registered control-plane nodes and their endpoint IDs.
+/// Registered control-plane nodes, their endpoint IDs, and the release
+/// each last reported running.
 #[utoipa::path(
     get,
     path = "/v1/cluster/nodes",
@@ -22,14 +23,21 @@ pub fn router() -> OpenApiRouter<AppState> {
     responses((status = 200, body = Vec<NodeInfo>))
 )]
 async fn list_nodes(State(state): State<AppState>) -> Result<Json<Vec<NodeInfo>>, ApiError> {
-    let nodes = anastro_db::auth::list_nodes(db(&state)?).await?;
+    let db = db(&state)?;
+    let nodes = anastro_db::auth::list_nodes(db).await?;
+    let mut hardware = super::hardware::summaries(db).await?;
     Ok(Json(
         nodes
             .into_iter()
-            .map(|n| NodeInfo {
-                name: n.name,
-                endpoint_id: n.endpoint_id,
-                registered_at: n.registered_at,
+            .map(|n| {
+                let hw = hardware.remove(&n.name);
+                NodeInfo {
+                    image_version: hw.as_ref().and_then(|h| h.image_version.clone()),
+                    git_sha: hw.and_then(|h| h.git_sha),
+                    name: n.name,
+                    endpoint_id: n.endpoint_id,
+                    registered_at: n.registered_at,
+                }
             })
             .collect(),
     ))

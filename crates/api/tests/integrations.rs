@@ -1314,6 +1314,10 @@ async fn commit_names(pool: PgPool) {
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn secrets_from_1password(pool: PgPool) {
     let c = Cluster::new(pool).await;
+    assert_eq!(
+        c.ok(Method::GET, "/v1/auth/whoami", c.alice, None).await["onepassword"],
+        true
+    );
     let conns = format!("/v1/orgs/{}/secrets/connections", c.org);
     let (status, _) = c
         .call(
@@ -4426,4 +4430,74 @@ async fn board_notices_reach_the_right_people(pool: PgPool) {
         )
         .await;
     assert_eq!(org_only, json!([]));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn package_refusals_from_the_host_reach_the_machines_viewers(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let refusal = json!({
+        "machine": c.machine,
+        "ecosystem": "npm",
+        "package": "evil",
+        "version": "1.0.0",
+        "action": "refused",
+        "reason": "malware",
+        "ids": ["MAL-2025-1"],
+        "at": "2026-11-18T00:00:00Z"
+    });
+    let (status, v) = c.host("/package-refusals", refusal.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let mut other = refusal.clone();
+    other["machine"] = json!(Uuid::now_v7());
+    assert_eq!(
+        c.host("/package-refusals", other).await.0,
+        StatusCode::BAD_REQUEST,
+        "another machine's"
+    );
+    // Only the host it runs on.
+    let (status, _) = c
+        .send(
+            &c.agent,
+            Method::POST,
+            &format!("/v1/agent/machines/{}/package-refusals", c.machine),
+            Some(SecretKey::generate().public()),
+            Some(refusal),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(c.events("machine.package_refused").await, 1);
+
+    let list = c
+        .ok(
+            Method::GET,
+            &format!("/v1/machines/{}/package-refusals", c.machine),
+            c.carol,
+            None,
+        )
+        .await;
+    assert_eq!(
+        list,
+        json!([{
+            "ecosystem": "npm",
+            "package": "evil",
+            "version": "1.0.0",
+            "action": "refused",
+            "reason": "malware",
+            "ids": ["MAL-2025-1"],
+            "at": "2026-11-18T00:00:00Z"
+        }])
+    );
+    let outsider = user(&c.pool, "mallory").await.1;
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("/v1/machines/{}/package-refusals", c.machine),
+            outsider,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{status}"
+    );
 }

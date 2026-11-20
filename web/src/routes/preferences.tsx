@@ -560,11 +560,36 @@ function Licenses({ open, onOpenChange }: { open: boolean; onOpenChange(open: bo
   );
 }
 
+/** A value with a button that copies it, as Settings → About shows versions. */
+function CopyValue({ label, value }: { label: string; value: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            aria-label={`Copy ${label} ${value}`}
+            className="cursor-pointer font-mono text-2xs font-medium text-muted-foreground hover:text-foreground"
+            onClick={() => void navigator.clipboard?.writeText(value).then(() => showCopiedNotice(`${label[0]!.toUpperCase()}${label.slice(1)} copied`, value))}
+          />
+        }
+      >
+        {value}
+      </TooltipTrigger>
+      <TooltipPopup>Copy {label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
 /** Settings → About (T3 Code's AboutSettingsPanel): the version, the welcome page and the licenses. */
 export function AboutSettings() {
   const version = useQuery(versionQuery).data;
   const [licenses, setLicenses] = useState(false);
-  const full = version ? `${version.version}${version.git_sha ? ` (${version.git_sha.slice(0, 12)})` : ""}` : "";
+  const full = version
+    ? [version.version, version.image_version && `release ${version.image_version}`, version.git_sha?.slice(0, 12)].filter(Boolean).join(" · ")
+    : "";
+  const ui = __ANASTRO_UI_SHA__;
+  const same = !ui || !version?.git_sha || ui.startsWith(version.git_sha) || version.git_sha.startsWith(ui);
   return (
     <SettingsPage title="About">
       <SettingsSection title="App">
@@ -573,26 +598,20 @@ export function AboutSettings() {
           title={
             <span className="inline-flex items-baseline gap-2">
               <span>Version</span>
-              {version && (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        aria-label={`Copy version ${full}`}
-                        className="cursor-pointer font-mono text-2xs font-medium text-muted-foreground hover:text-foreground"
-                        onClick={() => void navigator.clipboard?.writeText(full).then(() => showCopiedNotice("Version copied", full))}
-                      />
-                    }
-                  >
-                    {full}
-                  </TooltipTrigger>
-                  <TooltipPopup>Copy version</TooltipPopup>
-                </Tooltip>
-              )}
+              {version && <CopyValue label="version" value={full} />}
             </span>
           }
-          description="The version of Anastro this cluster runs."
+          description="The version of Anastro the node serving this page runs. Fleet shows every node's."
+        />
+        <SettingsRow
+          id="app-build"
+          title={
+            <span className="inline-flex items-baseline gap-2">
+              <span>Build</span>
+              <CopyValue label="build" value={ui ? ui.slice(0, 12) : "unknown"} />
+            </span>
+          }
+          description={same ? "The commit this app's interface was built from." : "This app's interface was built from a different commit than the cluster runs."}
         />
         <SettingsRow
           id="welcome"

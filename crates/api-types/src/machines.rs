@@ -253,6 +253,26 @@ pub struct MachineSnapshot {
     pub committed_at: Option<OffsetDateTime>,
 }
 
+/// Something the package firewall turned away for the machine
+/// (`docs/package-firewall.md`), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PackageRefusal {
+    /// OSV's name for it: `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`,
+    /// `Maven`.
+    pub ecosystem: String,
+    pub package: String,
+    pub version: Option<String>,
+    /// `refused` (a download, or the package's metadata, turned away) or
+    /// `left_out` (a version left out of the package's metadata).
+    pub action: String,
+    /// `malware`, or `unchecked` (OSV couldn't be reached).
+    pub reason: String,
+    /// The malware's OSV IDs.
+    pub ids: Vec<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct HistoryQuery {

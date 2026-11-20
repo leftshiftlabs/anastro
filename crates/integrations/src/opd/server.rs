@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::State;
@@ -13,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 
-use super::backend::{Backend, ConnectApi, OpCli, find_vault};
+use super::backend::{Backend, ConnectApi, OpSdk, find_vault};
 use super::{
     Connect, Connected, GetItem, ItemFields, ItemSummary, ListItems, OpError, Resolve, Resolved,
     Save, Saved, Token, Vault, token_context,
@@ -38,20 +37,17 @@ pub struct Args {
     pub key_file: PathBuf,
 
     /// `integrations.onepassword.connect_url`: a 1Password Connect server
-    /// instead of the `op` CLI.
+    /// instead of 1Password's SDK.
     #[arg(long, env = "ANASTRO_OPD_CONNECT_URL")]
     pub connect_url: Option<String>,
 
-    #[arg(long, env = "ANASTRO_OPD_OP", default_value = "op")]
-    pub op: PathBuf,
-
-    /// The CLI's home: its config and item templates.
+    /// `anastro-op-sdk`'s socket: 1Password's SDK, without a Connect server.
     #[arg(
         long,
-        env = "ANASTRO_OPD_STATE",
-        default_value = "/var/lib/anastro-opd"
+        env = "ANASTRO_OPD_SDK_SOCKET",
+        default_value = "/run/anastro-op-sdk/op-sdk.sock"
     )]
-    pub state_dir: PathBuf,
+    pub sdk_socket: PathBuf,
 }
 
 pub struct Opd {
@@ -66,14 +62,7 @@ impl Opd {
         let kek = Kek::parse(&text, PURPOSE).context("onepassword/kek")?;
         let backend = match args.connect_url.as_deref().filter(|u| !u.is_empty()) {
             Some(url) => Backend::Connect(ConnectApi::new(url)),
-            None => {
-                std::fs::create_dir_all(&args.state_dir)?;
-                Backend::Cli(OpCli {
-                    program: args.op.clone(),
-                    home: args.state_dir.clone(),
-                    timeout: Duration::from_secs(30),
-                })
-            }
+            None => Backend::Sdk(OpSdk::new(args.sdk_socket.clone())),
         };
         Ok(Self { kek, backend })
     }
@@ -112,7 +101,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
     tracing::info!(
         socket = %args.socket.display(),
-        backend = if matches!(opd.backend, Backend::Connect(_)) { "connect" } else { "op" },
+        backend = if matches!(opd.backend, Backend::Connect(_)) { "connect" } else { "sdk" },
         "1Password resolver listening"
     );
     axum::serve(listener, router(opd)).await?;

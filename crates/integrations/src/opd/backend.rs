@@ -1,15 +1,19 @@
-//! How `opd` reaches 1Password: the `op` CLI in a sandboxed child process
-//! (there's no official Rust SDK), or an org's 1Password Connect server when
-//! `connect_url` is set (§19.4). Both see items as the same JSON: fields with
-//! an `id`, a `label`, a `value` and optionally a `section`.
+//! How `opd` reaches 1Password: its JavaScript SDK in `anastro-op-sdk`, a
+//! unit of its own on a Unix socket (there's no official Rust SDK, and the
+//! SDK's WebAssembly can't run where `opd` does), or an org's 1Password
+//! Connect server when `connect_url` is set (§19.4). Both answer items as the
+//! same JSON: fields with an `id`, a `label`, a `value` and optionally a
+//! `section`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
+use axum::body::Body;
+use http_body_util::BodyExt;
+use hyper::Request;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 
 use super::{ItemFields, ItemKind, ItemSummary, OpError, Reference, Resolved, Save, Vault};
 
@@ -122,7 +126,7 @@ fn vault(v: &Value) -> Option<Vault> {
     })
 }
 
-/// The item JSON both the CLI's `--template` and Connect take.
+/// The item JSON Connect takes.
 pub fn template(save: &Save) -> Value {
     let (category, mut fields) = match save.kind {
         ItemKind::ApiCredential => (
@@ -156,14 +160,14 @@ pub fn template(save: &Save) -> Value {
 }
 
 pub enum Backend {
-    Cli(OpCli),
+    Sdk(OpSdk),
     Connect(ConnectApi),
 }
 
 impl Backend {
     pub async fn vaults(&self, token: &str) -> Result<Vec<Vault>> {
         let v = match self {
-            Self::Cli(c) => c.run(token, &["vault", "list"], None).await?,
+            Self::Sdk(s) => s.call("/v1/vaults", json!({ "token": token })).await?,
             Self::Connect(c) => c.get(token, "/v1/vaults").await?,
         };
         Ok(v.as_array()
@@ -175,8 +179,8 @@ impl Backend {
 
     pub async fn items(&self, token: &str, vault: &Vault) -> Result<Vec<ItemSummary>> {
         let v = match self {
-            Self::Cli(c) => {
-                c.run(token, &["item", "list", "--vault", &vault.id], None)
+            Self::Sdk(s) => {
+                s.call("/v1/items", json!({ "token": token, "vault": vault }))
                     .await?
             }
             Self::Connect(c) => {
@@ -194,9 +198,12 @@ impl Backend {
     /// An item by ID or title.
     pub async fn item(&self, token: &str, vault: &Vault, item: &str) -> Result<Item> {
         let v = match self {
-            Self::Cli(c) => {
-                c.run(token, &["item", "get", item, "--vault", &vault.id], None)
-                    .await?
+            Self::Sdk(s) => {
+                s.call(
+                    "/v1/item",
+                    json!({ "token": token, "vault": vault, "item": item }),
+                )
+                .await?
             }
             Self::Connect(c) => {
                 let id = match self
@@ -223,13 +230,22 @@ impl Backend {
     pub async fn save(&self, token: &str, vault: &Vault, save: &Save) -> Result<Item> {
         let mut body = template(save);
         let v = match (self, &save.replace) {
-            (Self::Cli(c), None) => {
-                c.with_template(token, &["item", "create", "--vault", &vault.id], &body)
-                    .await?
-            }
-            (Self::Cli(c), Some(id)) => {
-                c.with_template(token, &["item", "edit", id, "--vault", &vault.id], &body)
-                    .await?
+            (Self::Sdk(s), _) => {
+                s.call(
+                    "/v1/save",
+                    json!({
+                        "token": token,
+                        "vault": vault,
+                        "title": save.title,
+                        "kind": save.kind,
+                        "value": save.value,
+                        "host": save.host,
+                        "tags": save.tags,
+                        "notes": save.notes,
+                        "replace": save.replace,
+                    }),
+                )
+                .await?
             }
             (Self::Connect(c), None) => {
                 body["vault"] = json!({ "id": vault.id });
@@ -256,8 +272,12 @@ impl Backend {
         Item::parse(&v)
     }
 
-    /// Values for `references`: each vault and item fetched once.
+    /// Values for `references`: through the SDK in one batch, or from
+    /// Connect with each vault and item fetched once.
     pub async fn resolve(&self, token: &str, references: &[String]) -> Result<Resolved> {
+        if let Self::Sdk(s) = self {
+            return s.resolve(token, references).await;
+        }
         let mut out = Resolved::default();
         let mut vaults: Option<Vec<Vault>> = None;
         let mut items: HashMap<(String, String), std::result::Result<Item, String>> =
@@ -318,99 +338,85 @@ pub fn find_vault<'a>(vaults: &'a [Vault], key: &str) -> Option<&'a Vault> {
         .or_else(|| vaults.iter().find(|v| v.name == key))
 }
 
-/// The `op` CLI, run once per call with nothing but the token, an empty
-/// home of its own, and a deadline.
-pub struct OpCli {
-    pub program: PathBuf,
-    /// `opd`'s private directory: `op`'s config and the templates it reads.
-    pub home: PathBuf,
+/// `anastro-op-sdk`: 1Password's JavaScript SDK on a Unix socket. A request
+/// carries its token and the helper keeps nothing between requests.
+pub struct OpSdk {
+    pub socket: PathBuf,
+    /// Past the helper's own 30-second deadline.
     pub timeout: Duration,
 }
 
-impl OpCli {
-    async fn run(&self, token: &str, args: &[&str], template: Option<&str>) -> Result<Value> {
-        let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(args);
-        if let Some(t) = template {
-            cmd.args(["--template", t]);
+impl OpSdk {
+    pub fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            timeout: Duration::from_secs(35),
         }
-        cmd.args(["--format", "json"])
-            .env_clear()
-            .env("OP_SERVICE_ACCOUNT_TOKEN", token)
-            .env("HOME", &self.home)
-            .env("OP_CONFIG_DIR", self.home.join("op"))
-            .env("OP_CACHE", "false")
-            .env("OP_INTEGRATION_NAME", "Anastro")
-            .env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let child = cmd
-            .spawn()
-            .map_err(|e| OpError::failed(format!("running {}: {e}", self.program.display())))?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+    }
+
+    async fn call(&self, path: &str, body: Value) -> Result<Value> {
+        let unreachable =
+            |e: &dyn std::fmt::Display| OpError::failed(format!("reaching anastro-op-sdk: {e}"));
+        let req = Request::post(path)
+            .header("host", "op-sdk")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request builds");
+        let exchange = async {
+            let stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| unreachable(&e))?;
+            let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| unreachable(&e))?;
+            tokio::spawn(conn);
+            let resp = send.send_request(req).await.map_err(|e| unreachable(&e))?;
+            let status = resp.status();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| unreachable(&e))?
+                .to_bytes();
+            Ok::<_, OpError>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(self.timeout, exchange)
             .await
-            .map_err(|_| OpError::failed("op timed out"))?
-            .map_err(|e| OpError::failed(format!("op: {e}")))?;
-        if !out.status.success() {
-            return Err(cli_error(&String::from_utf8_lossy(&out.stderr)));
+            .map_err(|_| OpError::failed("1Password didn't answer in time"))??;
+        if status.is_success() {
+            serde_json::from_slice(&bytes).map_err(|e| unreachable(&e))
+        } else {
+            Err(serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| OpError::failed(format!("anastro-op-sdk answered {status}"))))
         }
-        serde_json::from_slice(&out.stdout)
-            .map_err(|e| OpError::failed(format!("op printed something other than JSON: {e}")))
     }
 
-    /// With the item in a template file only `opd` can read, so the value
-    /// never appears in a process's arguments.
-    async fn with_template(&self, token: &str, args: &[&str], item: &Value) -> Result<Value> {
-        let dir = self.home.join("templates");
-        std::fs::create_dir_all(&dir).map_err(OpError::failed)?;
-        let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-        let write = async {
-            let mut f = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .await?;
-            f.write_all(item.to_string().as_bytes()).await?;
-            f.sync_all().await
-        };
-        let result = match write.await {
-            Ok(()) => self.run(token, args, path.to_str()).await,
-            Err(e) => Err(OpError::failed(format!("writing the item template: {e}"))),
-        };
-        let _ = std::fs::remove_file(&path);
-        result
-    }
-}
-
-/// What the CLI's stderr means.
-fn cli_error(stderr: &str) -> OpError {
-    let lower = stderr.to_ascii_lowercase();
-    let detail = stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("op failed")
-        .trim_start_matches("[ERROR]")
-        .trim()
-        .to_owned();
-    if lower.contains("too many requests") || lower.contains("rate limit") {
-        OpError::RateLimited { retry_after: 60 }
-    } else if lower.contains("unauthorized")
-        || lower.contains("authentication")
-        || lower.contains("invalid token")
-        || lower.contains("service account")
-    {
-        OpError::Auth { detail }
-    } else if lower.contains("isn't an item")
-        || lower.contains("isn't a vault")
-        || lower.contains("not found")
-    {
-        OpError::NotFound { detail }
-    } else {
-        OpError::Failed { detail }
+    /// The SDK resolves `op://` references itself; ones `opd` can't parse
+    /// don't reach it.
+    async fn resolve(&self, token: &str, references: &[String]) -> Result<Resolved> {
+        let mut out = Resolved::default();
+        let mut valid = Vec::new();
+        for text in references {
+            match text.parse::<Reference>() {
+                Ok(_) => valid.push(text.clone()),
+                Err(e) => {
+                    out.errors.insert(text.clone(), e);
+                }
+            }
+        }
+        if !valid.is_empty() {
+            let got: Resolved = serde_json::from_value(
+                self.call(
+                    "/v1/resolve",
+                    json!({ "token": token, "references": valid }),
+                )
+                .await?,
+            )
+            .map_err(OpError::failed)?;
+            out.values.extend(got.values);
+            out.errors.extend(got.errors);
+        }
+        Ok(out)
     }
 }
 
@@ -486,22 +492,6 @@ async fn connect_answer(resp: reqwest::Response) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cli_errors() {
-        assert!(matches!(
-            cli_error("[ERROR] 2026/01/01 (429) Too Many Requests"),
-            OpError::RateLimited { .. }
-        ));
-        assert!(matches!(
-            cli_error("[ERROR] 2026/01/01 authentication: (401) Unauthorized"),
-            OpError::Auth { .. }
-        ));
-        assert!(matches!(
-            cli_error("[ERROR] \"nope\" isn't an item in the \"v\" vault."),
-            OpError::NotFound { .. }
-        ));
-    }
 
     #[test]
     fn items_and_fields() {

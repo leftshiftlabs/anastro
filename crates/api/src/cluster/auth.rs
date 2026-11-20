@@ -54,6 +54,7 @@ async fn whoami(
             name,
             cluster_role,
             device,
+            onepassword: state.integrations.as_ref().is_some_and(|i| i.onepassword()),
         },
         Principal::ServiceAccount {
             id,

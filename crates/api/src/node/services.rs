@@ -53,6 +53,8 @@ pub const SECRETD: &str = "anastro-secretd.service";
 pub const SECRETD_SOCKET: &str = "/run/anastro-secretd/secretd.sock";
 /// The 1Password resolver (§19.4), and the socket only apid's group reaches.
 pub const OPD: &str = "anastro-opd.service";
+/// 1Password's SDK for opd: socket-activated, so machined starts the socket.
+pub const OP_SDK: &str = "anastro-op-sdk.socket";
 pub const OPD_SOCKET: &str = "/run/anastro-opd/opd.sock";
 pub const PATRONI: &str = "patroni.service";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
@@ -895,8 +897,8 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("secretd".into(), SECRETD.into()));
     }
-    // §19.4: opd gets its key as a credential only it can read, and no
-    // network but 1Password's (or the Connect server's).
+    // §19.4: opd gets its key as a credential only it can read, and reaches
+    // 1Password through its SDK's helper, or the Connect server.
     if opd {
         let mut creds = Credentials::new(OPD);
         creds.add(
@@ -913,6 +915,9 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         }
         files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("opd".into(), OPD.into()));
+        if integrations.onepassword.connect_url.is_empty() {
+            services.push(("op-sdk".into(), OP_SDK.into()));
+        }
     }
     // schedd reaches the database as apid does.
     let mut schedd_env: Vec<(&str, String)> = apid_env
@@ -1444,13 +1449,21 @@ fn worker(
                 "ANASTRO_PACKAGE_COOLDOWN_EXEMPT",
                 pf.cooldown_exempt.join(","),
             ),
-            ("ANASTRO_PACKAGE_FAIL_CLOSED", pf.fail_closed.to_string()),
+            ("ANASTRO_PACKAGE_FAIL_OPEN", pf.fail_open.to_string()),
             ("ANASTRO_NPM_UPSTREAM", pf.upstream.npm.clone()),
             ("ANASTRO_PYPI_UPSTREAM", pf.upstream.pypi.clone()),
             (
                 "ANASTRO_PYPI_FILES_UPSTREAM",
                 pf.upstream.pypi_files.clone(),
             ),
+            (
+                "ANASTRO_CRATES_INDEX_UPSTREAM",
+                pf.upstream.crates_index.clone(),
+            ),
+            ("ANASTRO_CRATES_UPSTREAM", pf.upstream.crates.clone()),
+            ("ANASTRO_GO_UPSTREAM", pf.upstream.go.clone()),
+            ("ANASTRO_RUBYGEMS_UPSTREAM", pf.upstream.rubygems.clone()),
+            ("ANASTRO_MAVEN_UPSTREAM", pf.upstream.maven.clone()),
         ];
         files.push(File {
             path: layout.run_dir.join("egress.env"),
@@ -3019,8 +3032,24 @@ mod tests {
         );
         assert!(with.services.iter().any(|(n, _)| n == "opd"));
         assert!(
+            !with.services.iter().any(|(n, _)| n == "op-sdk"),
+            "a Connect server instead of the SDK"
+        );
+        assert!(
             with.files.iter().all(|f| f.content != "onepassword-kek"),
             "opd's key reaches only opd"
+        );
+        let sdk = extra.replace("connect_url = \"https://op.example.com\"", "");
+        let sdk = plan(&cfg(r#""cp1""#, "cp1", &sdk), &layout(&dir)).unwrap();
+        assert!(
+            sdk.services
+                .iter()
+                .any(|(n, u)| n == "op-sdk" && u == OP_SDK)
+        );
+        assert!(
+            !file(&sdk, "anastro-opd.service.d/50-anastro.conf")
+                .content
+                .contains("CONNECT_URL")
         );
         std::fs::remove_dir_all(dir).ok();
     }
@@ -3404,9 +3433,12 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "egress.env").content,
-            "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_CLOSED=\"false\"\n\
+            "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_OPEN=\"false\"\n\
              ANASTRO_NPM_UPSTREAM=\"https://registry.npmjs.org/\"\nANASTRO_PYPI_UPSTREAM=\"https://pypi.org/simple/\"\n\
-             ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n"
+             ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n\
+             ANASTRO_CRATES_INDEX_UPSTREAM=\"https://index.crates.io/\"\nANASTRO_CRATES_UPSTREAM=\"https://static.crates.io/\"\n\
+             ANASTRO_GO_UPSTREAM=\"https://proxy.golang.org/\"\nANASTRO_RUBYGEMS_UPSTREAM=\"https://rubygems.org/\"\n\
+             ANASTRO_MAVEN_UPSTREAM=\"https://repo.maven.apache.org/maven2/\"\n"
         );
         assert!(!plan.services.iter().any(|(_, u)| u == DWFSD));
         // Off, or an image without the proxy: machines go straight out.

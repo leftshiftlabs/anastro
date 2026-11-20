@@ -95,7 +95,14 @@ struct Api {
     state: AppState,
     fake: Fake,
     pool: PgPool,
+    _turn: tokio::sync::SemaphorePermit<'static>,
 }
+
+/// Every #[sqlx::test]'s pool borrows from one of at most 20 connections, and
+/// starting a run holds its transaction while the start (and this fake
+/// sidecar) take more: a dozen tests at once can hold them all, each waiting
+/// on one more. A few at a time can't.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[derive(Clone)]
 enum Who {
@@ -105,6 +112,7 @@ enum Who {
 
 impl Api {
     async fn new(pool: PgPool) -> Self {
+        let _turn = TURNS.acquire().await.expect("never closed");
         let _ = rustls::crypto::ring::default_provider().install_default();
         let fake = Fake {
             pool: pool.clone(),
@@ -125,6 +133,7 @@ impl Api {
             state,
             fake,
             pool,
+            _turn,
         }
     }
 
@@ -179,12 +188,7 @@ impl Api {
             .collect()
     }
 
-    /// Events are read a little behind the newest; make them all old enough.
     async fn sweep(&self) {
-        sqlx::query("update core.events set created_at = now() - interval '1 minute'")
-            .execute(&self.pool)
-            .await
-            .unwrap();
         assistant::sweep(&self.state).await.unwrap();
     }
 
@@ -605,6 +609,52 @@ async fn events_batch_into_one_read_only_run_that_notifies(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Once its person approved that call, as the run's log records it, it may.
+    let session: Uuid =
+        sqlx::query_scalar("select session_id from pi.threads where thread_id = $1::uuid")
+            .bind(&run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for (n, record) in [
+        json!({ "kind": "anastro.approval", "data": { "id": "ap1", "tool": "thread_send",
+            "args": { "thread": ids[1], "message": "retry" }, "status": "pending" } }),
+        json!({ "kind": "anastro.approval-decision", "data": { "id": "ap1", "decision": "approved" } }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "insert into pi.entries (session_id, id, conversation_id, commit_seq, record) values ($1, $2, 1, $2, $3)",
+        )
+        .bind(session)
+        .bind(100 + n as i64)
+        .bind(record.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let send = |thread: String| {
+        let token = &token;
+        let api = &api;
+        async move {
+            api.call(
+                Method::POST,
+                &format!("/v1/assistant/threads/{thread}/messages"),
+                token,
+                Some(json!({ "message": "retry" })),
+            )
+            .await
+            .0
+        }
+    };
+    let status = send(ids[1].clone()).await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        send(ids[0].clone()).await,
+        StatusCode::FORBIDDEN,
+        "only the thread approved"
+    );
     for n in 0..3 {
         let (status, notice) = api
             .call(
@@ -1527,10 +1577,6 @@ async fn pull_request_events_reach_it_and_what_needs_its_person_is_pushed(pool: 
         json!({ "repo": "acme/api", "number": 412, "action": "submitted" }),
     )
     .await;
-    sqlx::query("update core.events set created_at = now() - interval '1 minute'")
-        .execute(&pool)
-        .await
-        .unwrap();
     assistant::consume_events(&api.state).await.unwrap();
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "select source, subject, note from assistant.inbox where source in ('github', 'watch') order by source",
@@ -1814,4 +1860,116 @@ async fn notices_name_their_memory_reviews_undo_and_an_account_pins(pool: PgPool
         .call(Method::PATCH, &path, &alice, Some(json!({ "account": "" })))
         .await;
     assert!(a["account"].is_null());
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_burst_that_comes_due_over_seconds_wakes_one_run(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project], "batch_window_secs": 30, "nudge_after_secs": 600 })),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for title in ["First", "Second", "Waits on her"] {
+        let (_, t) = api
+            .call(
+                Method::POST,
+                "/v1/threads",
+                &alice,
+                Some(json!({ "project": project, "title": title, "message": "go" })),
+            )
+            .await;
+        ids.push(t["thread"]["id"].as_str().unwrap().to_owned());
+    }
+    api.set_status(&ids[0], "idle").await;
+    api.set_status(&ids[1], "idle").await;
+    api.set_status(&ids[2], "waiting").await;
+    api.sweep().await;
+    // The first came due; the second arrived a few seconds after it.
+    for (thread, secs) in [(&ids[0], -1), (&ids[1], 5)] {
+        sqlx::query(
+            "update assistant.inbox set available_at = now() + make_interval(secs => $2) \
+             where subject = 'thread:' || $1",
+        )
+        .bind(thread)
+        .bind(f64::from(secs))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    api.sweep().await;
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 1, "one run for the burst");
+    let statuses: Vec<(String, String)> =
+        sqlx::query_as("select subject, status from assistant.inbox order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (format!("thread:{}", ids[0]), "done".into()),
+            (format!("thread:{}", ids[1]), "done".into()),
+            // Waiting on its person is held for the nudge, not pulled in.
+            (format!("thread:{}", ids[2]), "pending".into()),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn turned_on_again_it_hears_nothing_from_before(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let on = || async {
+        api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+        api.call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "projects": [project], "batch_window_secs": 0 })),
+        )
+        .await;
+    };
+    on().await;
+    let (_, t) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            &alice,
+            Some(json!({ "project": project, "title": "Before", "message": "go" })),
+        )
+        .await;
+    let before = t["thread"]["id"].as_str().unwrap().to_owned();
+    api.set_status(&before, "idle").await;
+    api.sweep().await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from assistant.inbox where subject = $1")
+            .bind(format!("thread:{before}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 1);
+    // Off and on again: a new assistant, which the consumer's look back
+    // over the last ten minutes doesn't hand what happened before it.
+    let (status, _) = api.call(Method::DELETE, &path, &alice, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    on().await;
+    api.sweep().await;
+    api.sweep().await;
+    assert_eq!(
+        count().await,
+        0,
+        "the old assistant's rows went with it, and none came back"
+    );
 }

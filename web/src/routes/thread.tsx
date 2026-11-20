@@ -41,7 +41,7 @@ import { isClearCommand, parseSideCommand } from "@/lib/composer-menu";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { onFindRequest, stepFindIndex } from "@/lib/find";
-import { runFailureText, usageLimit } from "@/lib/model-errors";
+import { modelErrorText, providerFailure, runFailureText, usageLimit } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useAgentBrowser } from "@/lib/agent-browser";
 import { useProactiveDiff } from "@/lib/proactive-diff";
@@ -631,7 +631,7 @@ export function ThreadView({
                   <SubagentsNeedYou parent={threadId} />
                   {live?.generation?.retry && (
                     <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
-                      The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
+                      {retryText(live.generation.retry.error, ago(live.generation.retry.at))}
                     </p>
                   )}
                   <QueuedMessages
@@ -772,6 +772,13 @@ function RunWokeOn({ threadId }: { threadId: string }) {
       </ul>
     </div>
   );
+}
+
+/** A model call being retried, and what it hit: the provider's trouble, or why the call failed. */
+function retryText(error: string, when: string): string {
+  const provider = providerFailure(error);
+  if (provider) return `The model provider answered ${provider.label} (not an Anastro problem), retrying ${when}`;
+  return `The model call failed, retrying ${when}: ${modelErrorText(error)}`;
 }
 
 /** Run failures you've dismissed this session, by thread and failure. */

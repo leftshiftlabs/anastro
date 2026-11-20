@@ -28,7 +28,7 @@ import {
   ArrowRightLeftIcon,
 } from "lucide-react";
 import { Link } from "@tanstack/react-router";
-import { isNoAccount, isNoServingAccount, usageLimit, usageLimitText } from "@/lib/model-errors";
+import { isNoAccount, isNoServingAccount, providerFailure, providerFailureText, usageLimit, usageLimitText } from "@/lib/model-errors";
 import {
   Fragment,
   type KeyboardEvent,
@@ -1184,6 +1184,7 @@ function ModelError({ error, at }: { error: string; at?: number }) {
   const noAccount = isNoAccount(error);
   const noServing = !noAccount && isNoServingAccount(error);
   const limit = usageLimit(error);
+  const provider = !noAccount && !noServing && !limit ? providerFailure(error) : null;
   // A usage limit is a wait, not a failure: one warning line, when to retry (T3 Code's usage limit row).
   if (limit)
     return (
@@ -1201,15 +1202,24 @@ function ModelError({ error, at }: { error: string; at?: number }) {
       <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />
       <div className="min-w-0 flex-1">
         <p className="font-medium text-destructive-foreground">
-          {noAccount ? "No model provider is linked" : noServing ? "No model account can serve this request" : "The model call failed"}
+          {noAccount
+            ? "No model provider is linked"
+            : noServing
+              ? "No model account can serve this request"
+              : provider
+                ? "The model provider had a problem"
+                : "The model call failed"}
         </p>
         <p className="text-xs break-words text-muted-foreground">
           {noAccount
             ? "This org has no linked model account, so the agent couldn't answer. Link one in Settings → Inference, then retry."
             : noServing
               ? `None of this org's model accounts can serve this request (${error}). Pick another model, or link an account for this one in Settings → Inference.`
-              : error}
+              : provider
+                ? providerFailureText(provider)
+                : error}
         </p>
+        {provider?.detail && <p className="mt-1 font-mono text-xs break-words text-muted-foreground/80">{provider.detail}</p>}
       </div>
       {(noAccount || noServing) && (
         <Link to="/settings/inference" className="shrink-0 text-xs font-medium text-foreground underline-offset-4 hover:underline">

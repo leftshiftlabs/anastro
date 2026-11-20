@@ -269,14 +269,14 @@ Where host agents fetch machines' Nix environments from. Hosts build nothing: an
 
 ## [machines.package_firewall]
 
-The package firewall (`docs/package-firewall.md`): on Linux workers, machines' web connections go through each host's egress proxy, which decrypts and checks those to the public npm and PyPI registries. Versions OSV reports as malware are left out of metadata and refused as downloads, and versions newer than `cooldown` are left out of metadata. A machine whose env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through.
+The package firewall (`docs/package-firewall.md`): on Linux workers, machines' web connections go through each host's egress proxy, which decrypts and checks those to the public npm, PyPI, crates.io, Go, RubyGems and Maven Central registries. Versions OSV reports as malware are left out of metadata and refused as downloads, and versions newer than `cooldown` are left out of metadata. `enabled` is the only way to turn it off: machines can't opt out.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` |  |
 | `cooldown` | string | `"1d"` | Versions published less than this long ago are left out of metadata, so installs pick the release before. `0s`: no cooldown. |
 | `cooldown_exempt` | array of string | `[]` | Package names the cooldown doesn't hold back. A trailing `*` matches any rest: `@myorg/*`. |
-| `fail_closed` | boolean | `false` | When OSV can't be reached: refuse what can't be checked (`503`) rather than allow it and log. |
+| `fail_open` | boolean | `false` | When OSV can't be reached: allow what can't be checked, and log it, rather than refuse it (`503`). |
 
 ## [machines.package_firewall.upstream]
 
@@ -287,6 +287,11 @@ Where the firewall fetches from: the public registries, or a commercial or self-
 | `npm` | string | `"https://registry.npmjs.org/"` |  |
 | `pypi` | string | `"https://pypi.org/simple/"` | The simple index (PEP 503). |
 | `pypi_files` | string | `"https://files.pythonhosted.org/"` | Where the index's files are. |
+| `crates_index` | string | `"https://index.crates.io/"` | crates.io's sparse index. |
+| `crates` | string | `"https://static.crates.io/"` | Where crates.io's downloads are. |
+| `go` | string | `"https://proxy.golang.org/"` | A Go module proxy. |
+| `rubygems` | string | `"https://rubygems.org/"` | RubyGems' compact index and gems. |
+| `maven` | string | `"https://repo.maven.apache.org/maven2/"` | A Maven repository's root. |
 
 ## [inference]
 

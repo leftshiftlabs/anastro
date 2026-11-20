@@ -31,6 +31,12 @@ pub struct HardwareReport {
     /// `disk:nvme`, `mem:ecc`.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The OS release the node runs (`IMAGE_VERSION`), if it's an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_version: Option<String>,
+    /// The Anastro commit the reporting service was built from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -401,4 +407,10 @@ pub struct HardwareSummary {
     pub scores: BTreeMap<String, f64>,
     #[serde(default)]
     pub benchmark_stale: bool,
+    /// The OS release the node runs, from its report.
+    #[serde(default)]
+    pub image_version: Option<String>,
+    /// The Anastro commit the node runs, from its report.
+    #[serde(default)]
+    pub git_sha: Option<String>,
 }

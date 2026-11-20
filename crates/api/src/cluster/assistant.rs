@@ -31,8 +31,6 @@ use time::OffsetDateTime;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use anastro_agents_client as agents;
-
 use super::db;
 use super::exec::IDEMPOTENCY_KEY;
 use super::threads::{self, Message};
@@ -2247,22 +2245,34 @@ async fn may_delegate(
             }
         }
     }
+    // Or its person approved this very call: the approval and their
+    // decision are in the run's log (the sidecar lists only pending ones).
     let target = subject.split_once(':').map_or("", |(_, v)| v);
-    if let Some(agents) = state.agents.as_ref()
-        && let Ok(live) = agents.client.thread_state(&run).await
-        && live.pending_approvals.iter().any(|p| {
-            p.tool == tool
-                && matches!(p.status, agents::ApprovalStatus::Approved)
-                && p.args
-                    .get(if action == "create_thread" {
-                        "project"
-                    } else {
-                        "thread"
-                    })
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v == target)
-        })
-    {
+    let key = if action == "create_thread" {
+        "project"
+    } else {
+        "thread"
+    };
+    let approved: bool = {
+        let mut conn = db(state)?.read().await?;
+        sqlx::query_scalar(
+            "select exists (select from pi.threads p \
+               join pi.entries r on r.session_id = p.session_id and r.record::jsonb ->> 'kind' = 'anastro.approval' \
+               join pi.entries d on d.session_id = p.session_id \
+                 and d.record::jsonb ->> 'kind' = 'anastro.approval-decision' \
+                 and d.record::jsonb -> 'data' ->> 'id' = r.record::jsonb -> 'data' ->> 'id' \
+               where p.thread_id = $1 and r.record::jsonb -> 'data' ->> 'tool' = $2 \
+                 and r.record::jsonb -> 'data' -> 'args' ->> $3 = $4 \
+                 and d.record::jsonb -> 'data' ->> 'decision' = 'approved')",
+        )
+        .bind(run)
+        .bind(tool)
+        .bind(key)
+        .bind(target)
+        .fetch_one(&mut *conn)
+        .await?
+    };
+    if approved {
         return Ok(run);
     }
     Err(forbidden(
@@ -2570,15 +2580,17 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
     // the last few thousand ids of the last ten minutes too: every inbox and
     // outbox row an event makes has its event in its dedupe key, so reading
     // one again changes nothing.
-    let fresh: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "select id, type, payload from core.events where id > $1 \
+    // Each with when it happened: an assistant or watch hears only of what
+    // happened after it was set up, however late it's read.
+    let fresh: Vec<(i64, String, serde_json::Value, OffsetDateTime)> = sqlx::query_as(
+        "select id, type, payload, created_at from core.events where id > $1 \
            and (type = 'thread.status_changed' or type like 'github.%') order by id limit 500",
     )
     .bind(last)
     .fetch_all(&mut *tx)
     .await?;
-    let again: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "select id, type, payload from core.events where id <= $1 and id > $1 - $2 \
+    let again: Vec<(i64, String, serde_json::Value, OffsetDateTime)> = sqlx::query_as(
+        "select id, type, payload, created_at from core.events where id <= $1 and id > $1 - $2 \
            and created_at > now() - interval '10 minutes' \
            and (type = 'thread.status_changed' or type like 'github.%') order by id",
     )
@@ -2600,11 +2612,11 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     }
     let events: Vec<_> = again.into_iter().chain(fresh).collect();
-    for (id, kind, p) in &events {
+    for (id, kind, p, at) in &events {
         if kind == "thread.status_changed" {
-            thread_event(&mut tx, *id, p).await?;
+            thread_event(&mut tx, *id, *at, p).await?;
         } else if let Some(event) = kind.strip_prefix("github.") {
-            github_event(&mut tx, *id, event, p).await?;
+            github_event(&mut tx, *id, *at, event, p).await?;
         }
     }
     sqlx::query(
@@ -2623,6 +2635,7 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
 async fn thread_event(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
     let to = p["to"].as_str().unwrap_or("");
@@ -2683,6 +2696,7 @@ async fn thread_event(
             "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
              select a.id, 'thread', $1, $2, $3, now() + case when $6 then a.nudge_after else a.batch_window end \
              from assistant.assistants a where a.user_id = $4 and $5 = any(a.projects) \
+               and a.created_at <= $7 \
              on conflict do nothing",
         )
         .bind(format!("event:{id}"))
@@ -2694,11 +2708,13 @@ async fn thread_event(
         .bind(user)
         .bind(project)
         .bind(event == "waiting")
+        .bind(happened)
         .execute(&mut *tx)
         .await?;
     fire_watches(
         tx,
         id,
+        happened,
         &format!("thread:{thread}"),
         match event {
             "done" => "finished",
@@ -2716,12 +2732,13 @@ async fn thread_event(
 async fn fire_watches(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     subject: &str,
     event: &str,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
     let fired: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "with w as (select * from assistant.watches where subject = $1 and until_at > now() \
+        "with w as (select * from assistant.watches where subject = $1 and until_at > now() and created_at <= $5 \
            and (cardinality(events) = 0 or $2 = any(events))), \
          ins as (insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, note, grant_id, urgency) \
            select w.assistant_id, 'watch', 'watch:' || w.id || ':event:' || $3, w.subject, \
@@ -2733,6 +2750,7 @@ async fn fire_watches(
     .bind(event)
     .bind(id.to_string())
     .bind(p)
+    .bind(happened)
     .fetch_all(&mut *tx)
     .await?;
     let deadlines: Vec<Uuid> = fired.iter().filter_map(|f| f.1).collect();
@@ -2755,6 +2773,7 @@ async fn fire_watches(
 async fn github_event(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     event: &str,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
@@ -2775,7 +2794,7 @@ async fn github_event(
         _ => return Ok(()),
     };
     let subject = format!("pr:{}#{number}", repo.to_ascii_lowercase());
-    fire_watches(tx, id, &subject, what, p).await?;
+    fire_watches(tx, id, happened, &subject, what, p).await?;
     sqlx::query(
         "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
          select distinct on (a.id) a.id, 'github', $1, $2, \
@@ -2784,6 +2803,7 @@ async fn github_event(
            now() + a.batch_window \
          from threads.pull_requests pr join threads.threads t on t.id = pr.thread_id \
            join assistant.assistants a on a.user_id = t.acting_as and t.project_id = any(a.projects) \
+             and a.created_at <= $7 \
          where pr.repo = $4 and pr.number = $5 and t.kind = 'thread' and t.archived_at is null \
          on conflict do nothing",
     )
@@ -2793,6 +2813,7 @@ async fn github_event(
     .bind(repo.to_ascii_lowercase())
     .bind(number)
     .bind(p["conclusion"].as_str())
+    .bind(happened)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -2877,13 +2898,24 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
             .bind(assistant)
             .fetch_one(&mut *tx)
             .await?;
+        // A burst of events comes due over a few seconds, each its window
+        // after it arrived: a run woken by one takes those due within one
+        // more window too, so it wakes once for them all. Rows that skip the
+        // window (watches, timers, `high` ones) still run on what they
+        // carry, and rows held for longer (a nudge, quiet hours, tomorrow's
+        // budget) stay held.
         let rows = sqlx::query(
-            "select id, source, subject, payload, attempts, urgency from assistant.inbox \
-             where assistant_id = $1 and status = 'pending' and available_at <= now() \
+            "select id, source, subject, payload, attempts, urgency from assistant.inbox i \
+             where assistant_id = $1 and status = 'pending' and (available_at <= now() or ( \
+               source in ('thread', 'github') and urgency = 'normal' \
+               and available_at <= now() + make_interval(secs => $3) \
+               and exists (select from assistant.inbox d where d.assistant_id = $1 and d.status = 'pending' \
+                 and d.available_at <= now() and d.source in ('thread', 'github') and d.urgency = 'normal'))) \
              order by id limit $2 for update",
         )
         .bind(assistant)
         .bind(BATCH)
+        .bind(a.batch_window_secs as f64)
         .fetch_all(&mut *tx)
         .await?;
         // Re-authorize (§3.3): the person, then each row's subject.

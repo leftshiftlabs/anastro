@@ -3051,7 +3051,7 @@
         "tags": [
           "cluster"
         ],
-        "summary": "Registered control-plane nodes and their endpoint IDs.",
+        "summary": "Registered control-plane nodes, their endpoint IDs, and the release\neach last reported running.",
         "operationId": "list_nodes",
         "responses": {
           "200": {
@@ -7129,6 +7129,67 @@
         },
         "x-roles": [
           "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/package-refusals": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "What the package firewall refused for the machine, newest first: malware\ndownloads, malware versions left out of a package's metadata, and what\ncouldn't be checked because OSV was down.",
+        "operationId": "machine_package_refusals",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Default 50, at most 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PackageRefusal"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
           "thread"
         ]
       }
@@ -24465,8 +24526,22 @@
             "type": "string",
             "description": "What identifies this hardware: CPU, memory modules and disks."
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit the reporting service was built from."
+          },
           "health": {
             "$ref": "#/components/schemas/HardwareHealth"
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release the node runs (`IMAGE_VERSION`), if it's an image."
           },
           "node": {
             "type": "string"
@@ -24506,6 +24581,13 @@
             },
             "description": "One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`."
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit the node runs, from its report."
+          },
           "gpus": {
             "type": "array",
             "items": {
@@ -24520,6 +24602,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release the node runs, from its report."
           },
           "memory": {
             "type": "string",
@@ -26804,6 +26893,20 @@
           "endpoint_id": {
             "type": "string"
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit it runs, from its last hardware report."
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release it runs, from its last hardware report."
+          },
           "name": {
             "type": "string"
           },
@@ -27313,6 +27416,52 @@
           "stdout",
           "stderr"
         ]
+      },
+      "PackageRefusal": {
+        "type": "object",
+        "description": "Something the package firewall turned away for the machine\n(`docs/package-firewall.md`), newest first.",
+        "required": [
+          "ecosystem",
+          "package",
+          "action",
+          "reason",
+          "ids",
+          "at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`refused` (a download, or the package's metadata, turned away) or\n`left_out` (a version left out of the package's metadata)."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ecosystem": {
+            "type": "string",
+            "description": "OSV's name for it: `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`,\n`Maven`."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The malware's OSV IDs."
+          },
+          "package": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`malware`, or `unchecked` (OSV couldn't be reached)."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "PgUpgradePhase": {
         "type": "string",
@@ -32305,6 +32454,13 @@
               "null"
             ]
           },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release of the node that answered, if it runs an image."
+          },
           "version": {
             "type": "string"
           }
@@ -32642,6 +32798,10 @@
               },
               "name": {
                 "type": "string"
+              },
+              "onepassword": {
+                "type": "boolean",
+                "description": "Whether 1Password is on in this cluster (`[integrations.onepassword]`,\n§19.4); off, clients hide secrets."
               }
             }
           },

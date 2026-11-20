@@ -207,6 +207,13 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "anastro" "opCli" ] ''
+      opd reaches 1Password through its SDK (services.anastro.opSdkPackage),
+      which the image ships; the 1Password CLI is no longer used.
+    '')
+  ];
+
   options.services.anastro = {
     enable = mkEnableOption "an Anastro control-plane node";
 
@@ -270,14 +277,14 @@ in
       description = "The Pi Durable sidecar (`anastro-agents`, §14.9), with the Node it runs on.";
     };
 
-    opCli = mkOption {
-      type = types.nullOr types.package;
-      default = null;
-      example = lib.literalExpression "pkgs._1password-cli";
+    opSdkPackage = mkOption {
+      type = types.package;
+      default = pkgs.callPackage ../op-sdk.nix { nodejs = cfg.agentsPackage.nodejs; };
+      defaultText = lib.literalExpression "pkgs.callPackage ./nix/op-sdk.nix { }";
       description = ''
-        The 1Password CLI `opd` runs with each org's service account token
-        (§19.4). It's unfree, so it isn't in the image unless set; without it
-        `opd` works only with a Connect server (`connect_url`).
+        `anastro-op-sdk`: 1Password's JavaScript SDK, which `opd` reads and
+        writes 1Password through with each org's service account token
+        (§19.4), unless `connect_url` names a Connect server.
       '';
     };
 
@@ -434,10 +441,13 @@ in
     ];
 
     # Patroni stops Postgres if it can't keep the watchdog fed (§6.1); dwfsd
-    # mounts workspaces with FUSE (§13.15).
+    # mounts workspaces with FUSE (§13.15); the egress proxy reads machines'
+    # QUIC handshakes from a netfilter queue, from a unit that can't load
+    # modules itself.
     boot.kernelModules = [
       "softdog"
       "fuse"
+      "nfnetlink_queue"
       "vfio-pci"
       "vfio_iommu_type1"
     ];
@@ -587,8 +597,8 @@ in
 
     # §19.4: the 1Password resolver. machined starts it with
     # [integrations.onepassword] on and gives it onepassword/kek as a
-    # credential (a drop-in it renders, with connect_url). It keeps no state
-    # but the CLI's empty home, and only apid's group reaches its socket.
+    # credential (a drop-in it renders, with connect_url). It keeps no state,
+    # and only apid's group reaches its socket.
     systemd.services.anastro-opd = {
       description = "Anastro 1Password resolver (opd)";
       after = [ "network-online.target" ];
@@ -596,10 +606,9 @@ in
       unitConfig.StartLimitIntervalSec = 0;
       environment = {
         ANASTRO_OPD_SOCKET = "/run/anastro-opd/opd.sock";
-        ANASTRO_OPD_STATE = "/var/lib/anastro-opd";
+        ANASTRO_OPD_SDK_SOCKET = "/run/anastro-op-sdk/op-sdk.sock";
         RUST_LOG = "info";
-      }
-      // lib.optionalAttrs (cfg.opCli != null) { ANASTRO_OPD_OP = "${cfg.opCli}/bin/op"; };
+      };
       serviceConfig = hardening // {
         ExecStart = "${anastrod} opd";
         User = "anastro-opd";
@@ -608,8 +617,53 @@ in
         RestartSec = 2;
         RuntimeDirectory = "anastro-opd";
         RuntimeDirectoryMode = "0750";
-        StateDirectory = "anastro-opd";
-        StateDirectoryMode = "0700";
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        UMask = "0077";
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
+      };
+    };
+
+    # §19.4: 1Password's SDK for opd, without a Connect server. machined starts
+    # the socket, which only opd's user can connect to; the first connection
+    # starts the helper. Its core is WebAssembly, which needs memory both
+    # writable and executable, so it runs apart from opd's key: a dynamic
+    # user, no state, no credentials, a service account token per request.
+    systemd.sockets.anastro-op-sdk = {
+      description = "Anastro 1Password SDK helper socket (anastro-op-sdk)";
+      listenStreams = [ "/run/anastro-op-sdk/op-sdk.sock" ];
+      socketConfig = {
+        SocketUser = "anastro-opd";
+        SocketGroup = "anastro-opd";
+        SocketMode = "0600";
+        DirectoryMode = "0755";
+      };
+    };
+    systemd.services.anastro-op-sdk = {
+      description = "Anastro 1Password SDK helper (anastro-op-sdk)";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      requires = [ "anastro-op-sdk.socket" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment = {
+        ANASTRO_VERSION = cfg.package.version or "dev";
+        NODE_ENV = "production";
+      };
+      serviceConfig = (builtins.removeAttrs hardening [ "MemoryDenyWriteExecute" ]) // {
+        ExecStart = lib.getExe cfg.opSdkPackage;
+        DynamicUser = true;
+        Restart = "always";
+        RestartSec = 2;
         LimitCORE = 0;
         MemorySwapMax = 0;
         ProtectProc = "invisible";
@@ -926,10 +980,10 @@ in
     # The machines' egress proxy and package firewall (docs/package-firewall.md),
     # beside the host agent on a worker with [machines.package_firewall] on
     # (machined starts it). Its own unit, so a host agent restart leaves
-    # machines' connections be. Root without capabilities: it reads what the
-    # host agent writes in its state directory (the machines and their CAs,
-    # root's alone) and listens on the bridge's address, which the host agent
-    # makes.
+    # machines' connections be. Root, for what the host agent writes in its
+    # state directory (the machines and their CAs, root's alone); it listens
+    # on the bridge's address, which the host agent makes. CAP_NET_ADMIN and
+    # netlink alone, for the netfilter queue of machines' QUIC handshakes.
     systemd.services.anastro-egress = {
       description = "Anastro egress proxy";
       wants = [ "network-online.target" ];
@@ -938,6 +992,7 @@ in
       environment.RUST_LOG = "info";
       serviceConfig = hardening // {
         ExecStart = "${anastrod} egress";
+        CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
         EnvironmentFile = "${runDir}/egress.env";
         Restart = "always";
         RestartSec = 2;
@@ -948,6 +1003,7 @@ in
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
+          "AF_NETLINK"
           "AF_UNIX"
         ];
         SystemCallFilter = [

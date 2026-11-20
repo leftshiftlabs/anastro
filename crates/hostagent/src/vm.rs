@@ -171,10 +171,6 @@ pub(crate) struct Record {
     pub(crate) egress_trusted: bool,
 }
 
-/// A machine whose env sets this to `off` has its registry connections
-/// passed through unchecked, like any other.
-pub const PACKAGE_FIREWALL_ENV: &str = "ANASTRO_PACKAGE_FIREWALL";
-
 /// What a saved VM was, to restore it only into what it left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
@@ -1893,7 +1889,8 @@ impl Manager {
     }
 
     /// Whether the VM about to boot trusts its CA: with the egress proxy on,
-    /// it does, and gets one if it has none.
+    /// it does, and gets one if it has none, or a new one if its CA can't
+    /// vouch for every registry (one made before a registry was added).
     pub(crate) fn trust_egress(&self, m: &Machine) -> anyhow::Result<()> {
         let on = self
             .settings
@@ -1902,6 +1899,10 @@ impl Manager {
             .is_some_and(|n| n.egress.is_some());
         let ca = match (on, m.record().egress_ca) {
             (true, None) => Some(anastro_egress::ca::generate().context("its egress CA")?),
+            (true, Some(ca)) if !anastro_egress::ca::current(&ca) => {
+                tracing::info!(machine = %m.id, "a new egress CA, for registries its old one predates");
+                Some(anastro_egress::ca::generate().context("its egress CA")?)
+            }
             (_, ca) => ca,
         };
         m.update(|r| {
@@ -1928,15 +1929,10 @@ impl Manager {
                 .iter()
                 .map(|(m, port)| {
                     let r = m.record();
-                    let off = r
-                        .spec
-                        .env
-                        .get(PACKAGE_FIREWALL_ENV)
-                        .is_some_and(|v| v.eq_ignore_ascii_case("off"));
                     anastro_egress::Machine {
                         id: m.id,
                         ip: port.ip,
-                        ca: r.egress_ca.filter(|_| r.egress_trusted && !off),
+                        ca: r.egress_ca.filter(|_| r.egress_trusted),
                     }
                 })
                 .collect();
@@ -2329,8 +2325,7 @@ pub mod tests {
     }
 
     /// With the egress proxy on, a machine boots trusting a CA of its own,
-    /// which the proxy is told of; one whose env turns the firewall off is
-    /// listed without it. Not on Linux, where plugging a machine in makes a
+    /// which the proxy is told of, whatever its env says. Not on Linux, where plugging a machine in makes a
     /// real tap.
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
@@ -2360,7 +2355,8 @@ pub mod tests {
         .await;
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let mut off = spec("off");
-        off.env.insert(PACKAGE_FIREWALL_ENV.into(), "off".into());
+        off.env
+            .insert("ANASTRO_PACKAGE_FIREWALL".into(), "off".into());
         let run = [
             desired(a, 1, DesiredState::Running, spec("on")),
             desired(b, 1, DesiredState::Running, off),
@@ -2393,7 +2389,11 @@ pub mod tests {
             serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
         let entry = |id: Uuid| told.machines.iter().find(|m| m.id == id).unwrap().clone();
         assert_eq!(entry(a).ca.as_deref(), Some(ca_a.as_str()));
-        assert_eq!(entry(b).ca, None, "the firewall is off for it");
+        assert_eq!(
+            entry(b).ca.as_deref(),
+            Some(ca_b.as_str()),
+            "a machine can't turn it off"
+        );
         assert_ne!(entry(a).ip, entry(b).ip);
     }
 
