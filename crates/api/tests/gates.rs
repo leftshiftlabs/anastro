@@ -830,6 +830,80 @@ async fn a_gated_step_asks_when_done_and_changes_run_it_again(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn concurrent_review_workers_record_one_decision(pool: PgPool) {
+    use anastro_db::boards;
+
+    let api = Api::new(pool.clone()).await;
+    let (owner, user) = person(&pool, "owner").await;
+    let project = project(&pool, &[(user, "owner")], true).await;
+    let board = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{project}/boards"),
+            Who::Person(&owner),
+            Some(json!({"name":"Concurrent review"})),
+        )
+        .await;
+    let board_id = board["board"]["id"].as_str().unwrap().parse().unwrap();
+    let made = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{project}/boards/{board_id}/cards"),
+            Who::Person(&owner),
+            Some(json!({"title":"Failed reviewer"})),
+        )
+        .await;
+    let card_id = made["card"]["id"].as_str().unwrap().parse().unwrap();
+    let (reviewer, _) = api.thread(project, user, None).await;
+    let db = api.state.db.as_ref().unwrap();
+    let snapshot = boards::gate_ask(db, card_id, "agent", Some(reviewer))
+        .await
+        .unwrap()
+        .unwrap();
+    // All control planes can read the same stopped reviewer before any one
+    // of them records its decision. Only the winning write may have effects.
+    let decide = || {
+        boards::decide(
+            db,
+            &snapshot,
+            None,
+            Some(reviewer),
+            "request_changes",
+            "The reviewer gave no verdict.",
+            "changes_requested",
+        )
+    };
+    let (a, b, c) = tokio::join!(decide(), decide(), decide());
+    assert_eq!(
+        [a.unwrap(), b.unwrap(), c.unwrap()]
+            .iter()
+            .filter(|c| c.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(boards::reviews(db, &[card_id]).await.unwrap().len(), 1);
+    assert_eq!(
+        boards::card(db, board_id, card_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .as_deref(),
+        Some("changes_requested")
+    );
+    // A delayed decision from this round cannot overwrite a new review round.
+    let next = boards::gate_ask(db, card_id, "agent", Some(reviewer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(decide().await.unwrap().is_none());
+    assert!(boards::reviews(db, &[card_id]).await.unwrap().is_empty());
+    let current = boards::card(db, board_id, card_id).await.unwrap().unwrap();
+    assert_eq!(current.review_round, next.review_round);
+    assert_eq!(current.review.as_deref(), Some("agent"));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn an_agent_reviewer_goes_first_and_its_verdict_counts(pool: PgPool) {
     let api = Api::new(pool.clone()).await;
     let (olga, olga_id) = person(&pool, "olga").await;
@@ -994,7 +1068,14 @@ async fn an_agent_reviewer_goes_first_and_its_verdict_counts(pool: PgPool) {
         .to_owned();
     api.run(&reviewer3, "running").await;
     api.run(&reviewer3, "idle").await;
-    advance_done(&api.state).await.unwrap();
+    let (a, b, c) = tokio::join!(
+        advance_done(&api.state),
+        advance_done(&api.state),
+        advance_done(&api.state)
+    );
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
     let now = api
         .ok(
             Method::GET,
@@ -1005,8 +1086,11 @@ async fn an_agent_reviewer_goes_first_and_its_verdict_counts(pool: PgPool) {
         .await;
     let c = card(&now, "Docs");
     assert_eq!(c["review"]["state"], "changes_requested");
+    assert_eq!(c["review"]["decisions"].as_array().unwrap().len(), 1);
     assert_eq!(
         c["review"]["decisions"][0]["comment"],
         "The reviewer gave no verdict."
     );
+    assert_eq!(api.calls("submit").iter().filter(|s| s["message"] ==
+        "Changes requested at Review by the agent reviewer:\n\nThe reviewer gave no verdict.").count(), 1);
 }
