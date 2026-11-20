@@ -1,7 +1,8 @@
 // Run after building anastrod, anastroctl, agents and web:
 // DATABASE_URL=... node web/e2e/workflow-smoke.ts
 // Optional live model: E2E_LIVE_PROXY and E2E_LIVE_CREDENTIAL_FILE point at
-// `anastroctl inference proxy`. Only the short synthetic task goes upstream.
+// `anastroctl inference proxy`; E2E_LIVE_MODEL names an available model.
+// Only the short synthetic task goes upstream.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -9,7 +10,10 @@ import { createServer, get } from "node:http";
 import type { AddressInfo } from "node:net";
 import stack, { anastroctl, sql } from "./stack.ts";
 
-const model = process.env.E2E_LIVE_MODEL ?? "gpt-5.5";
+if (process.env.E2E_LIVE_PROXY && !process.env.E2E_LIVE_MODEL) {
+  throw new Error("E2E_LIVE_MODEL must name a model available to the inference proxy");
+}
+const model = process.env.E2E_LIVE_MODEL ?? "workflow-test-model";
 const requests: string[] = [];
 const modes: string[] = [];
 let providerError: unknown;

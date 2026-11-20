@@ -64,12 +64,18 @@ Whole clusters on your machine: `just cluster up ha` (QEMU VMs) or `just kvm-clu
 | Linux-only Rust tests | `just linux-test` |
 | Web UI and development transport (`web/src/**/*.test.{ts,tsx}`, `web/dev-tunnel.test.mjs`) and sidecar (`agents/src/*.test.ts`) | `pnpm test` in each |
 | UI end to end (`web/e2e/`) | `just web-e2e` |
+| Board workflow execution and sidecar recovery | After the same builds as `just web-e2e`, `node web/e2e/workflow-smoke.ts` |
 | Against a real S3 store | `just s3-test` |
 | Machines on KVM (`nix/guest/`, `nix/kvm-e2e/`) | `just kvm-test`, `just kvm-e2e` |
 | NixOS VM tests (`nix/tests/`) | `just vm-test single\|ha\|iso` |
 
 CI runs the first and third rows. See [Testing](https://docs.anastro.dev/contributing/testing/)
 for what each lane covers.
+
+The workflow smoke test uses a local model fixture by default. To use a live account through
+`anastroctl inference proxy`, set `E2E_LIVE_PROXY` to its `/v1/inference` URL,
+`E2E_LIVE_CREDENTIAL_FILE` to its credential file, and `E2E_LIVE_MODEL` to an available model.
+It sends only a short synthetic stage prompt to that account.
 
 ## Commits
 
