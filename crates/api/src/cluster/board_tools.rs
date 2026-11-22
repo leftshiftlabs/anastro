@@ -729,7 +729,7 @@ async fn agent_step_done(
     };
     if cards.is_empty() {
         return Err(conflict(
-            "no board step of this thread's is under way: there's nothing to mark done",
+            "no board step of this thread's is under way: there's nothing to mark done; move its card with board_move",
         ));
     }
     Ok(Json(StepDoneResult {

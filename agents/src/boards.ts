@@ -48,7 +48,9 @@ export function boardsPrompt(state: BoardsState | undefined): string | undefined
     "draft, and board_move, board_start, board_message and board_stop to run cards, which a person may have to " +
     "approve. board_read shows what a card's thread said, and board_depend makes a card wait for others. When this thread is a card and you've finished its " +
     "column's step, call board_step_done with a short summary of what you did, or with verdict blocked and why " +
-    "when you can't finish it. Don't delete or archive anything: people do that."
+    "when you can't finish it. When this thread is a card in a column without a step, nothing moves it for you: " +
+    "board_move it yourself as the work goes, into the column for work under way when you start, and on to the " +
+    "one for review when you hand it back. Don't delete or archive anything: people do that."
   );
 }
 
