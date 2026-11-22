@@ -2,6 +2,7 @@
 // dragged between them (or moved with Move to), drafts started, and each
 // column's step. On a phone one column fills the width and they snap.
 import {
+  type CollisionDetection,
   closestCorners,
   DndContext,
   type DragEndEvent,
@@ -9,6 +10,7 @@ import {
   type DragStartEvent,
   KeyboardSensor,
   MouseSensor,
+  pointerWithin,
   TouchSensor,
   useDroppable,
   useSensor,
@@ -63,6 +65,13 @@ import { useCompact } from "@/lib/compact";
 import { useLiveUp } from "@/lib/live";
 import { shortAgo } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
+
+// What's under the pointer first: closest corners alone often picks the
+// dragged card's own slot over the tall column it's dropped on.
+const collision: CollisionDetection = (args) => {
+  const under = pointerWithin(args);
+  return under.length ? under : closestCorners(args);
+};
 
 type Path = { project: string; board: string };
 
@@ -318,7 +327,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         </Menu>
       </PageHeader>
       {compact && <ColumnTabs columns={columns.map((l) => l.column)} />}
-      <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}>
+      <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}>
         <div
           role="list"
           aria-label="Columns"
