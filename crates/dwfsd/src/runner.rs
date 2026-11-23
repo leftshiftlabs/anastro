@@ -32,6 +32,7 @@ use anastro_api_types::dwfs::{
 use anastro_dwfs_engine::crypto::{KeyKind, KeyProvider, UnwrapRequest, VolumeKeys};
 use anastro_dwfs_engine::ids::SnapshotId;
 use anastro_dwfs_engine::pack::PackSize;
+use anastro_dwfs_engine::transfer::{self, Export, Import};
 use anastro_dwfs_engine::volume::{CacheLimits, DEFAULT_COMPACT_AT};
 use anastro_dwfs_engine::{Mode, Owner, Volume, VolumeOptions, snapshot};
 use axum::http::StatusCode;
@@ -45,6 +46,8 @@ use crate::store::{self, Access, Keyd, LeaseCell, Locations, PresignedPuts, Rene
 /// How long an unmounted volume keeps its lease to finish uploading.
 pub const DRAIN: Duration = Duration::from_secs(600);
 const LOCATIONS_PER_CALL: usize = 5000;
+/// About how much of a machine's local state one call carries.
+const LOCAL_CHUNK: usize = 1 << 20;
 // 64-byte hex IDs plus JSON framing must stay below apid's 2 MiB body limit.
 const LOCATIONS_PER_LOOKUP: usize = 20_000;
 
@@ -145,6 +148,8 @@ pub struct Mounted {
     fenced: AtomicBool,
     /// Handed to another host in a live move: read-only, the lease released.
     handed_over: AtomicBool,
+    /// Its local state, on its way to a live move's target.
+    export: Mutex<Option<Export>>,
     warm_cancel: Arc<AtomicBool>,
     releasing: Mutex<Option<Instant>>,
     wake: Notify,
@@ -221,6 +226,8 @@ pub struct Runner {
     /// Unmounted, keeping their leases until their uploads are done; by
     /// branch.
     draining: Mutex<HashMap<Uuid, Arc<Mounted>>>,
+    /// Local state coming in from a live move's source, by branch.
+    imports: Mutex<HashMap<Uuid, Import>>,
     ops: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -239,6 +246,7 @@ impl Runner {
             peers: RwLock::new(None),
             mounts: Mutex::default(),
             draining: Mutex::default(),
+            imports: Mutex::default(),
             ops: Mutex::default(),
         })
     }
@@ -323,7 +331,7 @@ impl Runner {
             .expect("draining")
             .remove(&req.workspace.branch);
         let reused = match draining {
-            Some(m) if m.spec == req.workspace && m.path == path => Some(m),
+            Some(m) if !req.staged && m.spec == req.workspace && m.path == path => Some(m),
             Some(m) => {
                 self.retire(&m).await;
                 None
@@ -348,7 +356,13 @@ impl Runner {
                     .map_err(|e| RunError::upstream("AcquireLease", e))?;
                 let id = lease.id;
                 match self
-                    .open(machine, req.workspace.clone(), path.clone(), lease)
+                    .open(
+                        machine,
+                        req.workspace.clone(),
+                        path.clone(),
+                        lease,
+                        req.staged,
+                    )
                     .await
                 {
                     Ok(m) => m,
@@ -393,6 +407,7 @@ impl Runner {
         spec: WorkspaceSpec,
         path: PathBuf,
         lease: Lease,
+        staged: bool,
     ) -> Result<Arc<Mounted>, RunError> {
         if lease.org != spec.org
             || lease.workspace != spec.workspace
@@ -478,7 +493,17 @@ impl Runner {
 
         let settings = self.settings.clone();
         let (org, lineage, branch, epoch) = (lease.org, lease.lineage, spec.branch, lease.epoch);
+        self.imports.lock().expect("imports").remove(&branch);
         let (vol, owed) = tokio::task::spawn_blocking(move || {
+            if staged {
+                if transfer::install(&settings.state_dir, branch)? {
+                    tracing::info!(%branch, "resuming the local state a live move brought");
+                } else {
+                    tracing::warn!(%branch, "a live move brought no complete local state; starting from the head");
+                }
+            } else {
+                transfer::discard(&settings.state_dir, branch)?;
+            }
             let opts = |base| VolumeOptions {
                 state_dir: settings.state_dir.clone(),
                 org,
@@ -528,6 +553,7 @@ impl Runner {
             paused: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             handed_over: AtomicBool::new(false),
+            export: Mutex::new(None),
             warm_cancel: Arc::new(AtomicBool::new(false)),
             releasing: Mutex::new(None),
             wake: Notify::new(),
@@ -647,6 +673,65 @@ impl Runner {
         m.paused.store(true, Ordering::SeqCst);
         tracing::info!(%machine, branch = %m.spec.branch, head = ?m.head(), ms = t0.elapsed().as_millis() as u64, "handed over");
         Ok(done(&m))
+    }
+
+    /// The next chunk of the machine's local state for a live move's target
+    /// ([`anastro_agent_proto::dwfsd::LocalStateRequest`]); empty when
+    /// there's no more for now.
+    pub async fn export_local(
+        self: &Arc<Self>,
+        machine: Uuid,
+        restart: bool,
+        rest: bool,
+    ) -> Result<Vec<u8>, RunError> {
+        let _op = self.lock(machine).await;
+        let m = self.mounted(machine).ok_or_else(|| {
+            RunError::new(StatusCode::NOT_FOUND, format!("no mount for {machine}"))
+        })?;
+        if rest && !m.handed_over.load(Ordering::SeqCst) {
+            return Err(RunError::new(
+                StatusCode::CONFLICT,
+                "the rest of its local state goes once it's handed over",
+            ));
+        }
+        let vol = m.vol.clone();
+        let current = m.export.lock().expect("export").take();
+        let (export, chunk) = tokio::task::spawn_blocking(move || {
+            let mut e = match current {
+                Some(e) if !restart => e,
+                _ if rest => {
+                    return Err(anastro_dwfs_engine::Error::Other(
+                        "no copy of its local state is under way".into(),
+                    ));
+                }
+                _ => vol.export_local()?,
+            };
+            if rest && !e.is_finished() {
+                e.finish(&vol)?;
+            }
+            let chunk = e.next_chunk(LOCAL_CHUNK)?;
+            Ok((e, chunk))
+        })
+        .await?
+        .map_err(|e| RunError::new(StatusCode::CONFLICT, format!("{e}")))?;
+        *m.export.lock().expect("export") = Some(export);
+        Ok(chunk)
+    }
+
+    /// A chunk of a branch's local state from a live move's source; true
+    /// once all of it is in, for a `staged` mount to resume.
+    pub async fn import_local(&self, branch: Uuid, chunk: bytes::Bytes) -> Result<bool, RunError> {
+        let state_dir = self.settings.state_dir.clone();
+        let current = self.imports.lock().expect("imports").remove(&branch);
+        let (import, done) = tokio::task::spawn_blocking(move || {
+            let mut i = current.unwrap_or_else(|| Import::new(&state_dir, branch));
+            let done = i.apply(&chunk);
+            (i, done)
+        })
+        .await?;
+        let done = done?;
+        self.imports.lock().expect("imports").insert(branch, import);
+        Ok(done)
     }
 
     pub async fn checkpoint(

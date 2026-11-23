@@ -30,6 +30,7 @@ async fn a_machine_workspace_through_fuse_moves_hosts() {
     let req = |at: &str| MountRequest {
         workspace: fake.spec(),
         path: dir.path().join(at).display().to_string(),
+        staged: false,
     };
 
     let a = Runner::new(fake.clone(), fuse.clone(), settings(&dir.path().join("a")));
@@ -93,6 +94,7 @@ async fn an_unmount_doesnt_wait_on_a_copy_in_another_mount_namespace() {
     let req = MountRequest {
         workspace: fake.spec(),
         path: path.display().to_string(),
+        staged: false,
     };
     if let Err(e) = runner.mount(machine, req).await {
         eprintln!("skipping: can't mount FUSE here: {e}");

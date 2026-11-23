@@ -295,6 +295,7 @@ pub async fn mount_writable(
             MountRequest {
                 workspace: spec,
                 path: path.display().to_string(),
+                staged: false,
             },
         )
         .await

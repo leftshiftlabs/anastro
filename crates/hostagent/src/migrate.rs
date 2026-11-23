@@ -65,6 +65,9 @@ use crate::vm::{Machine, Manager};
 
 /// The `Upgrade:` protocol of a live move's stream.
 pub const UPGRADE: &str = "anastro-migrate";
+/// On the target's `101`: it takes the workspace's local state
+/// ([`Frame::Local`]); an older target doesn't, and the source sends none.
+pub const LOCAL_STATE: &str = "anastro-migrate-local-state";
 /// The target's Cloud Hypervisor listens here, in the machine's directory.
 pub const IN_SOCKET: &str = "migrate.sock";
 /// And the source's sends here.
@@ -136,6 +139,10 @@ enum Frame {
         offset: u64,
         len: u64,
     },
+    /// A chunk of the workspace's local state from the source's `dwfsd`,
+    /// for the target's, as is: its local layer and what isn't sealed yet,
+    /// copied while the machine runs and the rest in the pause (§13.7).
+    Local(Vec<u8>),
     Ctl(Ctl),
 }
 
@@ -165,6 +172,7 @@ const CH: u8 = 1;
 const DISK: u8 = 2;
 const HOLE: u8 = 3;
 const CTL: u8 = 4;
+const LOCAL: u8 = 5;
 
 async fn write_raw<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
@@ -185,6 +193,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> io::Result<
         Frame::Hole { offset, len } => {
             write_raw(w, HOLE, &[&offset.to_be_bytes(), &len.to_be_bytes()]).await
         }
+        Frame::Local(b) => write_raw(w, LOCAL, &[b]).await,
         Frame::Ctl(c) => {
             write_raw(w, CTL, &[&serde_json::to_vec(c)?]).await?;
             w.flush().await
@@ -224,6 +233,7 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Frame>
             len: u64_at(&buf, 8)?,
         },
         CTL => Frame::Ctl(serde_json::from_slice(&buf)?),
+        LOCAL => Frame::Local(buf),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown frame")),
     }))
 }
@@ -418,6 +428,12 @@ pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
 pub type Stream = Box<dyn Io>;
 
+/// The stream to the target, and whether it takes the local state.
+pub struct Dialed {
+    pub stream: Stream,
+    pub local_state: bool,
+}
+
 /// How the source reaches its target.
 pub trait Dial: Send + Sync {
     fn dial<'a>(
@@ -425,7 +441,7 @@ pub trait Dial: Send + Sync {
         out: &'a MigrateOut,
         machine: Uuid,
         hello: &'a Hello,
-    ) -> BoxFuture<'a, anyhow::Result<Stream>>;
+    ) -> BoxFuture<'a, anyhow::Result<Dialed>>;
 }
 
 /// Over the host agent's iroh endpoint (`anastro/migrate/1`).
@@ -437,7 +453,7 @@ impl Dial for Iroh {
         out: &'a MigrateOut,
         machine: Uuid,
         hello: &'a Hello,
-    ) -> BoxFuture<'a, anyhow::Result<Stream>> {
+    ) -> BoxFuture<'a, anyhow::Result<Dialed>> {
         Box::pin(async move {
             let id: EndpointId = out.to.parse().context("the target's endpoint ID")?;
             let hints = out
@@ -477,11 +493,15 @@ impl Dial for Iroh {
                     .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
                 bail!("the target refused: {status}: {detail}");
             }
+            let local_state = resp.headers().contains_key(LOCAL_STATE);
             let io = upgraded(resp).await?;
-            Ok(Box::new(Held {
-                io,
-                _client: client,
-            }) as Stream)
+            Ok(Dialed {
+                stream: Box::new(Held {
+                    io,
+                    _client: client,
+                }),
+                local_state,
+            })
         })
     }
 }
@@ -616,11 +636,12 @@ async fn send_inner(
         egress_ca: record.egress_ca.clone(),
         egress_trusted: record.egress_trusted,
     };
-    let stream = tokio::select! {
+    let dialed = tokio::select! {
         s = dialer.dial(out, m.id, &hello) => s?,
         () = called_off(cancel) => bail!("called off"),
     };
-    let (rd, mut wr) = tokio::io::split(stream);
+    let local = dialed.local_state;
+    let (rd, mut wr) = tokio::io::split(dialed.stream);
 
     // 1. The disk, while it runs.
     let t = Instant::now();
@@ -628,8 +649,16 @@ async fn send_inner(
         r = send_disk(DiskScan::new(m.disk()), &mut wr) => r?,
         () = called_off(cancel) => bail!("called off"),
     };
-    write_frame(&mut wr, &Frame::Ctl(Ctl::Precopied)).await?;
     tracing::info!(machine = %m.id, chunks = n, mib = bytes >> 20, ms = t.elapsed().as_millis() as u64, "disk copied");
+    if local {
+        let t = Instant::now();
+        let (n, bytes) = tokio::select! {
+            r = send_local(&dwfsd, m.id, false, &mut wr) => r?,
+            () = called_off(cancel) => bail!("called off"),
+        };
+        tracing::info!(machine = %m.id, chunks = n, mib = bytes >> 20, ms = t.elapsed().as_millis() as u64, "local state copied");
+    }
+    write_frame(&mut wr, &Frame::Ctl(Ctl::Precopied)).await?;
 
     // 2. Cloud Hypervisor's migration, through here.
     let sock = m.dir().join(OUT_SOCKET);
@@ -658,6 +687,7 @@ async fn send_inner(
         m,
         out,
         dwfsd,
+        local,
         disk: Some(disk),
         wr,
         answers,
@@ -695,7 +725,7 @@ async fn back<R: AsyncRead + Unpin>(
             Frame::Ctl(c) => {
                 let _ = ctl.send(c);
             }
-            Frame::Disk { .. } | Frame::Hole { .. } => {}
+            Frame::Disk { .. } | Frame::Hole { .. } | Frame::Local(_) => {}
         }
     }
     Ok(())
@@ -706,6 +736,8 @@ struct Source<'a, W> {
     m: &'a Arc<Machine>,
     out: &'a MigrateOut,
     dwfsd: crate::dwfsd::Dwfsd,
+    /// The target takes the local state.
+    local: bool,
     disk: Option<DiskScan>,
     wr: W,
     answers: mpsc::UnboundedReceiver<u16>,
@@ -821,6 +853,14 @@ impl<W: AsyncWrite + Unpin> Source<'_, W> {
             .context("handing the workspace over")?;
         *handed_over = true;
         let seal_ms = t.elapsed().as_millis() as u64;
+        let t_local = Instant::now();
+        if self.local {
+            // Without it the target starts from the head, as before.
+            if let Err(e) = send_local(&self.dwfsd, m.id, true, &mut self.wr).await {
+                tracing::warn!(machine = %m.id, error = format!("{e:#}"), "the rest of its local state didn't go");
+            }
+        }
+        let local_ms = t_local.elapsed().as_millis() as u64;
         write_frame(
             &mut self.wr,
             &Frame::Ctl(Ctl::Handover { head: handed.head }),
@@ -841,12 +881,37 @@ impl<W: AsyncWrite + Unpin> Source<'_, W> {
             disk_ms,
             disk_changes = n,
             seal_ms,
-            take_ms = t.elapsed().as_millis() as u64 - seal_ms,
+            local_ms,
+            take_ms = t.elapsed().as_millis() as u64 - seal_ms - local_ms,
             so_far_ms = since.elapsed().as_millis() as u64,
             "switched over"
         );
         let _ = self.mgr;
         Ok(())
+    }
+}
+
+/// The machine's local state from its `dwfsd`, chunk by chunk, to the
+/// target: from the start, or with `rest` what's left once it's handed
+/// over. How many chunks and bytes.
+async fn send_local<W: AsyncWrite + Unpin>(
+    dwfsd: &crate::dwfsd::Dwfsd,
+    machine: Uuid,
+    rest: bool,
+    wr: &mut W,
+) -> anyhow::Result<(usize, u64)> {
+    let (mut n, mut bytes) = (0, 0);
+    loop {
+        let chunk = dwfsd
+            .local_state(machine, !rest && n == 0, rest)
+            .await
+            .context("its local state")?;
+        if chunk.is_empty() {
+            return Ok((n, bytes));
+        }
+        write_raw(wr, LOCAL, &[&chunk]).await?;
+        n += 1;
+        bytes += chunk.len() as u64;
     }
 }
 
@@ -907,6 +972,7 @@ async fn accept(
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, UPGRADE)
+        .header(LOCAL_STATE, "1")
         .body(Body::empty())
         .expect("response")
 }
@@ -1138,6 +1204,8 @@ impl Incoming {
             }
         });
         let mut pause_ms = None;
+        // Whether the source's local state is staged here, if it sent any.
+        let mut staged: Option<bool> = None;
         let result = loop {
             tokio::select! {
                 r = &mut self.receive => break r.context("receiving")?,
@@ -1156,9 +1224,19 @@ impl Incoming {
                         let disk = disk.clone();
                         tokio::task::spawn_blocking(move || apply(&disk, Change::Hole { offset, len })).await??;
                     }
+                    Some(Frame::Local(b)) if staged != Some(false) => {
+                        staged = Some(match self.stage_local(b).await {
+                            Ok(_) => true,
+                            Err(e) => {
+                                tracing::warn!(machine = %m.id, error = format!("{e:#}"), "staging its local state; it starts from the head");
+                                false
+                            }
+                        });
+                    }
+                    Some(Frame::Local(_)) => {}
                     Some(Frame::Ctl(Ctl::Handover { head })) => {
                         let t = Instant::now();
-                        let reply = match self.take_workspace().await {
+                        let reply = match self.take_workspace(staged == Some(true)).await {
                             Ok(()) => Ctl::Ready,
                             Err(e) => Ctl::Error { message: format!("{e:#}") },
                         };
@@ -1190,15 +1268,32 @@ impl Incoming {
             .context("cloud-hypervisor didn't take it")
     }
 
-    /// The workspace, mounted at the same path, and `virtiofsd` on it.
-    async fn take_workspace(&self) -> anyhow::Result<()> {
+    /// A chunk of the workspace's local state, to this host's `dwfsd`.
+    async fn stage_local(&self, chunk: Vec<u8>) -> anyhow::Result<bool> {
+        let m = &self.m;
+        let branch = m
+            .record()
+            .spec
+            .workspace
+            .context("local state for a machine with no workspace")?
+            .branch;
+        let dwfsd = self
+            .mgr
+            .machine_dwfsd(m.id)
+            .context("this host runs no dwfsd")?;
+        Ok(dwfsd.stage_local(branch, chunk.into()).await?)
+    }
+
+    /// The workspace, mounted at the same path (with the local state the
+    /// source sent, if `staged`), and `virtiofsd` on it.
+    async fn take_workspace(&self, staged: bool) -> anyhow::Result<()> {
         let (mgr, m) = (&self.mgr, &self.m);
         let record = m.record();
         let workspace = mgr.workspace_path(m);
         if record.spec.workspace.is_none() {
             std::fs::create_dir_all(&workspace)?;
         }
-        let session = mgr.mount(m, &record, &workspace).await?;
+        let session = mgr.mount(m, &record, &workspace, staged).await?;
         m.update(|r| r.session = session)?;
         mgr.start_virtiofsd(m, &workspace).await
     }
@@ -1221,6 +1316,8 @@ mod tests {
     struct Local {
         target: Arc<Manager>,
         from: String,
+        /// The target is new enough to take the local state.
+        local_state: bool,
     }
 
     impl Dial for Local {
@@ -1229,7 +1326,7 @@ mod tests {
             _: &'a MigrateOut,
             machine: Uuid,
             hello: &'a Hello,
-        ) -> BoxFuture<'a, anyhow::Result<Stream>> {
+        ) -> BoxFuture<'a, anyhow::Result<Dialed>> {
             Box::pin(async move {
                 let mut hello = hello.clone();
                 hello.dir = self
@@ -1243,7 +1340,10 @@ mod tests {
                     .map_err(|(s, d)| anyhow::anyhow!("{s}: {d}"))?;
                 let (a, b) = tokio::io::duplex(1 << 20);
                 tokio::spawn(incoming.run(b));
-                Ok(Box::new(a) as Stream)
+                Ok(Dialed {
+                    stream: Box::new(a),
+                    local_state: self.local_state,
+                })
             })
         }
     }
@@ -1273,6 +1373,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_live_move_carries_the_running_machine_over() {
+        live_move(true).await;
+    }
+
+    /// A target from before local state moved: it starts from the head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_move_to_an_older_target_sends_no_local_state() {
+        live_move(false).await;
+    }
+
+    async fn live_move(local_state: bool) {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let image = dir.path().join("image");
         let a = host(&dir.path().join("a"), &image).await;
@@ -1280,6 +1390,7 @@ mod tests {
         a.manager.set_dialer(Arc::new(Local {
             target: b.manager.clone(),
             from: "host-a".into(),
+            local_state,
         }));
         let id = Uuid::new_v4();
         let mut with_ws = spec("box");
@@ -1346,15 +1457,28 @@ mod tests {
         let vm = format!("anastro-vm-{id}");
         assert!(!a.vmm.running(&vm), "the source's VMM is gone");
         assert!(!a.vmm.running(&format!("anastro-vfs-{id}")));
-        assert_eq!(
-            a.dwfsd.calls(),
-            [
-                format!("mount {}", with_ws.workspace.as_ref().unwrap().branch),
-                "handover release=false".into(),
-                "handover release=true".into(),
-                "unmount checkpoint=true".into(),
-            ]
-        );
+        let branch = with_ws.workspace.as_ref().unwrap().branch;
+        let local_calls = |calls: &[&str]| -> Vec<String> {
+            calls
+                .iter()
+                .filter(|_| local_state)
+                .map(|c| c.to_string())
+                .collect()
+        };
+        let expected: Vec<String> = [format!("mount {branch}"), "handover release=false".into()]
+            .into_iter()
+            .chain(local_calls(&[
+                "local-state restart=true rest=false",
+                "local-state restart=false rest=false",
+            ]))
+            .chain(["handover release=true".into()])
+            .chain(local_calls(&[
+                "local-state restart=false rest=true",
+                "local-state restart=false rest=true",
+            ]))
+            .chain(["unmount checkpoint=true".into()])
+            .collect();
+        assert_eq!(a.dwfsd.calls(), expected);
 
         // The target runs it, never booted: the same VM, its memory and disk.
         let seen = until(&b.manager, std::slice::from_ref(&incoming), |s| {
@@ -1382,13 +1506,14 @@ mod tests {
             std::fs::metadata(moved.disk()).unwrap().len(),
             std::fs::metadata(source.disk()).unwrap().len()
         );
-        assert_eq!(
-            b.dwfsd.calls(),
-            [format!(
-                "mount {}",
-                with_ws.workspace.as_ref().unwrap().branch
-            )]
-        );
+        let expected: Vec<String> = local_calls(&["stage before", "stage rest"])
+            .into_iter()
+            .chain([format!(
+                "mount {branch}{}",
+                if local_state { " staged" } else { "" }
+            )])
+            .collect();
+        assert_eq!(b.dwfsd.calls(), expected);
         assert!(
             b.vmm.running(&format!("anastro-vfs-{id}")),
             "virtiofsd shares it there"
@@ -1485,6 +1610,7 @@ mod tests {
         a.manager.set_dialer(Arc::new(Local {
             target: b.manager.clone(),
             from: "host-a".into(),
+            local_state: true,
         }));
         let id = Uuid::new_v4();
         let mut with_ws = spec("box");
@@ -1624,6 +1750,7 @@ mod tests {
         a.manager.set_dialer(Arc::new(Local {
             target: b.manager.clone(),
             from: "someone-else".into(),
+            local_state: true,
         }));
         let id = Uuid::new_v4();
         let mut with_ws = spec("box");
@@ -1784,6 +1911,9 @@ mod tests {
         write_frame(&mut a, &Frame::Hole { offset: 9, len: 10 })
             .await
             .unwrap();
+        write_frame(&mut a, &Frame::Local(b"local".to_vec()))
+            .await
+            .unwrap();
         write_frame(
             &mut a,
             &Frame::Ctl(Ctl::Handover {
@@ -1801,6 +1931,10 @@ mod tests {
         assert!(matches!(
             read_frame(&mut b).await.unwrap(),
             Some(Frame::Hole { offset: 9, len: 10 })
+        ));
+        assert!(matches!(
+            read_frame(&mut b).await.unwrap(),
+            Some(Frame::Local(l)) if l == b"local"
         ));
         assert!(matches!(
             read_frame(&mut b).await.unwrap(),

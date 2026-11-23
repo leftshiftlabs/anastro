@@ -1055,12 +1055,14 @@ impl Manager {
     }
 
     /// `dwfsd` mounts the machine's workspace at `path` before `virtiofsd`
-    /// shares it (§13.15); the mount's session.
+    /// shares it (§13.15); the mount's session. `staged`: a live move's
+    /// target, resuming the local state the source sent.
     pub(crate) async fn mount(
         &self,
         m: &Machine,
         record: &Record,
         path: &Path,
+        staged: bool,
     ) -> anyhow::Result<Option<Uuid>> {
         let Some(ws) = &record.spec.workspace else {
             return Ok(None);
@@ -1071,6 +1073,7 @@ impl Manager {
         let req = MountRequest {
             workspace: ws.clone(),
             path: path.display().to_string(),
+            staged,
         };
         let mount = dwfsd
             .mount(m.id, &req)
@@ -1304,7 +1307,7 @@ impl Manager {
         if record.spec.workspace.is_none() {
             std::fs::create_dir_all(&workspace)?;
         }
-        let session = self.mount(m, record, &workspace).await?;
+        let session = self.mount(m, record, &workspace, false).await?;
         let owner = self.prepare_dir(m)?;
         let disk = m.disk();
         ensure_disk(&disk, record.spec.disk_bytes).await?;
@@ -1405,7 +1408,7 @@ impl Manager {
         tart.connect(m.id, &m.dir, &self.supervisor).await?;
         self.guest_answers(m, GUEST_READY).await?;
         let session = self
-            .mount(m, record, Path::new(crate::tart::WORKSPACE))
+            .mount(m, record, Path::new(crate::tart::WORKSPACE), false)
             .await?;
         m.update(|r| {
             r.session = session;
@@ -1767,6 +1770,7 @@ impl Manager {
                             &MountRequest {
                                 workspace,
                                 path: crate::tart::WORKSPACE.into(),
+                                staged: false,
                             },
                         )
                         .await?;

@@ -174,6 +174,7 @@ fn req(fake: &Fake, dir: &std::path::Path) -> MountRequest {
     MountRequest {
         workspace: fake.spec(),
         path: dir.join("mnt").display().to_string(),
+        staged: false,
     }
 }
 
@@ -558,4 +559,139 @@ async fn a_stalled_renewal_stops_writes_at_pause_after() {
     })
     .await;
     runner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_move_brings_the_local_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let host_a = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let host_b = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("b")),
+    );
+    let machine = Uuid::new_v4();
+    host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
+    let vol = host_a.volume(machine).unwrap();
+    let (nm, dep) = tokio::task::spawn_blocking({
+        let vol = vol.clone();
+        move || -> anastro_dwfs_engine::Result<_> {
+            let nm = vol.create(ROOT_INO, b"node_modules", Kind::Dir, 0o755)?.ino;
+            let dep = vol.create(nm, b"dep.js", Kind::File, 0o644)?.ino;
+            vol.write(dep, 0, b"module.exports = 1")?;
+            Ok((nm, dep))
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let branch = fake.branch;
+
+    // The rest of it isn't asked for before the handover.
+    assert_eq!(
+        host_a
+            .export_local(machine, false, true)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::CONFLICT
+    );
+    host_a.handover(machine, false).await.unwrap();
+    let mut restart = true;
+    loop {
+        let chunk = host_a.export_local(machine, restart, false).await.unwrap();
+        restart = false;
+        if chunk.is_empty() {
+            break;
+        }
+        assert!(!host_b.import_local(branch, chunk.into()).await.unwrap());
+    }
+    tokio::task::spawn_blocking({
+        let vol = vol.clone();
+        move || -> anastro_dwfs_engine::Result<()> {
+            vol.write(dep, 0, b"module.exports = 2")?;
+            let late = vol.create(nm, b"late.js", Kind::File, 0o644)?.ino;
+            vol.write(late, 0, b"written after the copy").map(drop)
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    host_a.handover(machine, true).await.unwrap();
+    let mut complete = false;
+    loop {
+        let chunk = host_a.export_local(machine, false, true).await.unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        complete = host_b.import_local(branch, chunk.into()).await.unwrap();
+    }
+    assert!(complete);
+
+    let mut staged = req(&fake, &dir.path().join("b"));
+    staged.staged = true;
+    host_b.mount(machine, staged).await.unwrap();
+    let vb = host_b.volume(machine).unwrap();
+    let (dep_b, late) = tokio::task::spawn_blocking(move || -> anastro_dwfs_engine::Result<_> {
+        let nm_b = vb.lookup(ROOT_INO, b"node_modules")?.ino;
+        let dep_b = vb.lookup(nm_b, b"dep.js")?.ino;
+        let late = vb.lookup(nm_b, b"late.js")?.ino;
+        Ok(((dep_b, vb.read(dep_b, 0, 64)?), vb.read(late, 0, 64)?))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        dep_b,
+        (dep, b"module.exports = 2".to_vec()),
+        "the same inode, as written last"
+    );
+    assert_eq!(late, b"written after the copy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_not_from_a_move_drops_what_was_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let host_a = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let host_b = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("b")),
+    );
+    let machine = Uuid::new_v4();
+    host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
+    write(host_a.volume(machine).unwrap(), "a.txt", b"shared").await;
+    let chunk = host_a.export_local(machine, true, false).await.unwrap();
+    host_b
+        .import_local(fake.branch, chunk.into())
+        .await
+        .unwrap();
+    host_a.unmount(machine, true).await.unwrap();
+    until("the lease to be released", || fake.released()).await;
+
+    host_b
+        .mount(machine, req(&fake, &dir.path().join("b")))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(host_b.volume(machine).unwrap(), "a.txt").await,
+        b"shared"
+    );
+    assert!(
+        !dir.path()
+            .join("b/staged")
+            .join(fake.branch.to_string())
+            .exists()
+    );
 }

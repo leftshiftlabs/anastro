@@ -272,6 +272,7 @@ async fn workspace(pool: PgPool, handoff: bool) {
     let req = |name: &str| MountRequest {
         workspace: spec.clone(),
         path: dir.path().join(name).join("mnt").display().to_string(),
+        staged: false,
     };
 
     let machine = Uuid::new_v4();

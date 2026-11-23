@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use anastro_agent_proto::Checkpointed;
 use anastro_agent_proto::dwfsd::{
-    CheckpointMount, DiffRequest, HandedOver, Handover, Mount, MountRequest, ReadRequest,
+    CheckpointMount, DiffRequest, HandedOver, Handover, LOCAL_STATE, LocalStaged,
+    LocalStateRequest, Mount, MountRequest, ReadRequest,
 };
 use anastro_api_types::machines::{FsDiff, FsEntry};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -24,6 +25,12 @@ pub fn router(runner: Arc<Runner>) -> Router {
         .route("/v1/mounts/{machine}", get(one).put(mount).delete(unmount))
         .route("/v1/mounts/{machine}/checkpoint", post(checkpoint))
         .route("/v1/mounts/{machine}/handover", post(handover))
+        .route("/v1/mounts/{machine}/local-state", post(local_state))
+        .route(
+            &format!("{LOCAL_STATE}/{{branch}}"),
+            // A chunk's last record can list every data file.
+            put(stage_local).layer(DefaultBodyLimit::max(64 << 20)),
+        )
         .route("/v1/diff", post(diff))
         .route("/v1/read", post(read))
         .with_state(runner)
@@ -103,6 +110,24 @@ async fn handover(
     Json(req): Json<Handover>,
 ) -> Result<Json<HandedOver>, RunError> {
     r.handover(machine, req.release).await.map(Json)
+}
+
+async fn local_state(
+    State(r): State<Arc<Runner>>,
+    Path(machine): Path<Uuid>,
+    Json(req): Json<LocalStateRequest>,
+) -> Result<Response, RunError> {
+    let chunk = r.export_local(machine, req.restart, req.rest).await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], chunk).into_response())
+}
+
+async fn stage_local(
+    State(r): State<Arc<Runner>>,
+    Path(branch): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<LocalStaged>, RunError> {
+    let complete = r.import_local(branch, body).await?;
+    Ok(Json(LocalStaged { complete }))
 }
 
 #[derive(Deserialize)]

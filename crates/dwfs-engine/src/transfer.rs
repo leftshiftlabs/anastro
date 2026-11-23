@@ -295,6 +295,10 @@ impl Export {
         Ok(out)
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     /// Whether [`Self::finish`] ran and everything after it went.
     pub fn is_done(&self) -> bool {
         self.finished && self.items.is_empty()

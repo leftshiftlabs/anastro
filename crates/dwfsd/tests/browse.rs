@@ -58,6 +58,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
     let req = MountRequest {
         workspace: fake.spec(),
         path: dir.path().join("mnt").display().to_string(),
+        staged: false,
     };
     host.mount(machine, req).await.unwrap();
     let vol = host.volume(machine).unwrap();

@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use anastro_agent_proto::Checkpointed;
 use anastro_agent_proto::dwfsd::{
-    CheckpointMount, DiffRequest, HandedOver, Handover, Mount, MountRequest, ReadRequest,
+    CheckpointMount, DiffRequest, HandedOver, Handover, LOCAL_STATE, LocalStaged,
+    LocalStateRequest, Mount, MountRequest, ReadRequest,
 };
 use anyhow::Context;
 use bytes::Bytes;
@@ -51,6 +52,16 @@ impl Dwfsd {
         path: &str,
         json: Option<Vec<u8>>,
     ) -> Result<(StatusCode, Bytes), Refused> {
+        let body = json.map(|j| ("application/json", Bytes::from(j)));
+        self.send(method, path, body).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(&'static str, Bytes)>,
+    ) -> Result<(StatusCode, Bytes), Refused> {
         let unreachable = |e: anyhow::Error| Refused {
             status: None,
             detail: format!("{e:#}"),
@@ -67,11 +78,11 @@ impl Dwfsd {
             .method(method)
             .uri(path)
             .header(hyper::header::HOST, "dwfsd");
-        if json.is_some() {
-            req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+        if let Some((content_type, _)) = &body {
+            req = req.header(hyper::header::CONTENT_TYPE, *content_type);
         }
         let req = req
-            .body(Full::new(Bytes::from(json.unwrap_or_default())))
+            .body(Full::new(body.map(|b| b.1).unwrap_or_default()))
             .map_err(|e| unreachable(e.into()))?;
         let resp = sender
             .send_request(req)
@@ -176,6 +187,39 @@ impl Dwfsd {
         Self::parse(&b)
     }
 
+    /// The next chunk of the machine's local state for a live move's target
+    /// (empty: no more for now): from the start with `restart`, the rest
+    /// once handed over with `rest`.
+    pub async fn local_state(
+        &self,
+        machine: Uuid,
+        restart: bool,
+        rest: bool,
+    ) -> Result<Bytes, Refused> {
+        let body = serde_json::to_vec(&LocalStateRequest { restart, rest }).expect("serializes");
+        let (_, b) = self
+            .call(
+                Method::POST,
+                &format!("/v1/mounts/{machine}/local-state"),
+                Some(body),
+            )
+            .await?;
+        Ok(b)
+    }
+
+    /// Stage a chunk of a branch's local state from a live move's source;
+    /// true once all of it is in.
+    pub async fn stage_local(&self, branch: Uuid, chunk: Bytes) -> Result<bool, Refused> {
+        let (_, b) = self
+            .send(
+                Method::PUT,
+                &format!("{LOCAL_STATE}/{branch}"),
+                Some(("application/octet-stream", chunk)),
+            )
+            .await?;
+        Self::parse::<LocalStaged>(&b).map(|s| s.complete)
+    }
+
     /// Unmount (checkpointing first, with `checkpoint`); `dwfsd` lets the
     /// lease go once its uploads are done.
     pub async fn unmount(
@@ -206,11 +250,13 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     use anastro_agent_proto::Checkpointed;
-    use anastro_agent_proto::dwfsd::{CheckpointMount, Mount, MountRequest};
+    use anastro_agent_proto::dwfsd::{
+        CheckpointMount, LOCAL_STATE, LocalStaged, LocalStateRequest, Mount, MountRequest,
+    };
     use axum::extract::{Path as UrlPath, Query, State};
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};
-    use axum::routing::{get, post};
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use uuid::Uuid;
 
@@ -220,7 +266,13 @@ pub mod fake {
         pub calls: Mutex<Vec<String>>,
         pub checkpoints: Mutex<u32>,
         pub fail_handover: std::sync::atomic::AtomicBool,
+        local: Mutex<HashMap<Uuid, Local>>,
     }
+
+    /// A machine's local state still to send, and whether its rest was
+    /// asked for.
+    #[derive(Default)]
+    struct Local(std::collections::VecDeque<&'static [u8]>, bool);
 
     impl Fake {
         pub fn calls(&self) -> Vec<String> {
@@ -256,6 +308,8 @@ pub mod fake {
             .route("/v1/mounts/{m}", get(one).put(mount).delete(unmount))
             .route("/v1/mounts/{m}/checkpoint", post(checkpoint))
             .route("/v1/mounts/{m}/handover", post(handover))
+            .route("/v1/mounts/{m}/local-state", post(local_state))
+            .route(&format!("{LOCAL_STATE}/{{b}}"), put(stage_local))
             .route("/v1/diff", post(diff))
             .with_state(fake.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -285,10 +339,11 @@ pub mod fake {
         UrlPath(m): UrlPath<Uuid>,
         Json(req): Json<MountRequest>,
     ) -> Json<Mount> {
-        f.calls
-            .lock()
-            .unwrap()
-            .push(format!("mount {}", req.workspace.branch));
+        f.calls.lock().unwrap().push(format!(
+            "mount {}{}",
+            req.workspace.branch,
+            if req.staged { " staged" } else { "" }
+        ));
         let mut mounts = f.mounts.lock().unwrap();
         let entry = mounts.entry(m).or_insert_with(|| {
             (
@@ -336,6 +391,38 @@ pub mod fake {
             ms: 1,
         })
         .into_response()
+    }
+
+    /// A chunk before the handover, and one after.
+    async fn local_state(
+        State(f): State<Arc<Fake>>,
+        UrlPath(m): UrlPath<Uuid>,
+        Json(req): Json<LocalStateRequest>,
+    ) -> Vec<u8> {
+        f.calls.lock().unwrap().push(format!(
+            "local-state restart={} rest={}",
+            req.restart, req.rest
+        ));
+        let mut local = f.local.lock().unwrap();
+        let Local(left, rest) = local.entry(m).or_default();
+        if req.restart {
+            *left = [&b"before"[..]].into();
+        }
+        if req.rest && !*rest {
+            left.push_back(b"rest");
+            *rest = true;
+        }
+        left.pop_front().unwrap_or_default().to_vec()
+    }
+
+    async fn stage_local(State(f): State<Arc<Fake>>, body: axum::body::Bytes) -> Json<LocalStaged> {
+        f.calls
+            .lock()
+            .unwrap()
+            .push(format!("stage {}", String::from_utf8_lossy(&body)));
+        Json(LocalStaged {
+            complete: &body[..] == b"rest",
+        })
     }
 
     async fn checkpoint(

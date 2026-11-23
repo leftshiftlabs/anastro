@@ -28,6 +28,10 @@ pub struct MountRequest {
     pub workspace: WorkspaceSpec,
     /// `<workspaces>/<machine>`, which `virtiofsd` shares into the guest.
     pub path: String,
+    /// A live move's target: resume the branch's local state as the source
+    /// left it, staged with [`LOCAL_STATE`] chunks, if all of it came.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,30 @@ pub struct HandedOver {
     pub head: Option<String>,
     /// How long it took.
     pub ms: u64,
+}
+
+/// `POST /v1/mounts/{machine}/local-state`: the next chunk of the
+/// machine's local state (its journal and data files: the local layer and
+/// what isn't sealed yet), for a live move's target, as bytes; empty when
+/// there's no more for now. With `restart`, from the start, recording what
+/// changes from then on; with `rest`, once handed over ([`Handover`]), what
+/// changed since and then the end. The target passes each chunk, in order,
+/// to its `dwfsd` as `PUT /v1/local-state/{branch}`, answered by
+/// [`LocalStaged`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalStateRequest {
+    #[serde(default)]
+    pub restart: bool,
+    #[serde(default)]
+    pub rest: bool,
+}
+
+pub const LOCAL_STATE: &str = "/v1/local-state";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalStaged {
+    /// The end came: a mount with `staged` resumes it.
+    pub complete: bool,
 }
 
 /// `POST /v1/mounts/{machine}/checkpoint`, after the guest's `syncfs`:
