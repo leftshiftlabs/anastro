@@ -116,14 +116,34 @@ pub fn connector(session: Arc<Session>) -> Connect {
     Arc::new(move || {
         let session = session.clone();
         Box::pin(async move {
-            let mut last = None;
-            for node in session.nodes(&[])? {
-                match session.client(&node, API_ALPN).await {
+            // Dial every node at once, so one that's down or slow doesn't use
+            // up the time the others had to answer.
+            let session = &session;
+            let mut dials: futures::stream::FuturesUnordered<_> = session
+                .nodes(&[])?
+                .into_iter()
+                .map(|node| async move {
+                    session.client(&node, API_ALPN).await.map_err(|e| {
+                        let e = format!("{e:#}");
+                        if e.starts_with(&format!("{}:", node.name)) {
+                            e
+                        } else {
+                            format!("{}: {e}", node.name)
+                        }
+                    })
+                })
+                .collect();
+            let mut failed = Vec::new();
+            while let Some(dial) = futures::StreamExt::next(&mut dials).await {
+                match dial {
                     Ok(c) => return Ok(c),
-                    Err(e) => last = Some(e.context(node.name)),
+                    Err(e) => failed.push(e),
                 }
             }
-            Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+            if failed.is_empty() {
+                bail!("context has no nodes");
+            }
+            bail!("{}", failed.join("; "))
         })
     })
 }

@@ -17,8 +17,10 @@ events share one reconnect, and a process-loss event still requests a reload
 if foreground recovery is already running. Ordinary window focus changes do
 not reconnect, so native file pickers and camera permission dialogs can return
 to the page that opened them.
-Foreground recovery retries a dropped connection up to four times while the
-phone's network wakes up, with a fresh session on each attempt.
+Launches and foreground recovery retry a dropped connection up to four times
+while the phone's network wakes up, with a fresh session on each attempt. Each
+attempt dials every control plane at once, so a node that's down or slow
+doesn't delay the others.
 
 The device suite checks repeated background returns, a cold launch, thread
 long-press actions and the model chooser. Install the app and enroll the phone

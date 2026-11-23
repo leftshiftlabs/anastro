@@ -151,7 +151,7 @@ impl Cluster {
         }
         let ready = self
             .clone()
-            .connect_with_attempts(app.clone(), 4, retained.clone())
+            .connect_retaining(app.clone(), retained.clone())
             .await;
         let reload_page = recovery.finish();
         if !ready || retained.is_none() {
@@ -293,13 +293,12 @@ impl Cluster {
 
     /// Connect to the context in use, then sign the window in.
     pub async fn connect(self: Arc<Self>, app: AppHandle) {
-        self.connect_with_attempts(app, 1, None).await;
+        self.connect_retaining(app, None).await;
     }
 
-    async fn connect_with_attempts(
+    async fn connect_retaining(
         self: Arc<Self>,
         app: AppHandle,
-        attempts: usize,
         retained: Option<Arc<Proxy>>,
     ) -> bool {
         let attempt = {
@@ -317,7 +316,7 @@ impl Cluster {
         }
         crate::tray::update(&app);
         let context = self.context();
-        let result = retry_connection(attempts, std::time::Duration::from_millis(500), || async {
+        let result = retry_connection(4, std::time::Duration::from_millis(500), || async {
             let session = Arc::new(
                 Session::open(&self.client_file, context.as_deref(), crate::identity()?).await?,
             );
@@ -375,9 +374,6 @@ impl Cluster {
     }
 }
 
-/// A phone's VPN and QUIC paths can still be waking up on the first request.
-/// Recreate the session after a dropped handshake instead of requiring the
-/// user to leave and reopen the app. Cold launches retain a single attempt.
 /// Tell the cluster what this device is now (its OS after an update, say), so
 /// its device list names it. Best effort: an older cluster has no such call.
 fn report_device_info(session: Arc<Session>) {
@@ -394,6 +390,9 @@ fn report_device_info(session: Arc<Session>) {
     });
 }
 
+/// A phone's VPN and QUIC paths can still be waking up on the first request,
+/// on a launch as much as on a return to the app. Recreate the session after a
+/// dropped handshake instead of requiring the user to tap Try again.
 async fn retry_connection<T, F, Fut>(
     attempts: usize,
     delay: std::time::Duration,
@@ -403,9 +402,6 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    if attempts == 1 {
-        return connect().await;
-    }
     for attempt in 0..attempts {
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), connect())
             .await
