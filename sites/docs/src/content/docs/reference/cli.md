@@ -3025,7 +3025,7 @@ anastroctl inference account add [OPTIONS] <KIND>
 
 | Argument | Description |
 | --- | --- |
-| `<KIND>` | Possible values: - codex:     A ChatGPT plan, through the Codex backend (codex-oauth) - openai:    An OpenAI API key (openai-api-key) - anthropic: An Anthropic API key (anthropic-api-key) - claude:    A Claude subscription through Claude Code. Paste a token from `claude setup-token`. |
+| `<KIND>` | Possible values: - codex:       A ChatGPT plan, through the Codex backend (codex-oauth) - openai:      An OpenAI API key (openai-api-key) - anthropic:   An Anthropic API key (anthropic-api-key) - claude:      A Claude subscription through Claude Code. Paste a token from `claude setup-token` - antigravity: A Google account's Antigravity plan, through Antigravity's own agent: sign in at the Google link, then paste the code Antigravity's page shows. |
 
 | Option | Description |
 | --- | --- |

@@ -16,6 +16,7 @@ and machines get short-lived tokens for the gateway instead.
 |---|---|---|
 | ChatGPT (Codex) | `codex` | A ChatGPT plan, signed in the way the Codex CLI signs in: a link and a one-time code |
 | Claude Code subscription | `claude` | A Claude plan through the official Claude Code runtime, using a token from `claude setup-token` |
+| Antigravity | `antigravity` | A Google account's Antigravity plan through Antigravity's own agent: a Google sign-in, then a code to paste back |
 | OpenAI API key | `openai` | An OpenAI key, or a key for another OpenAI-compatible API at its base URL |
 | Anthropic API key | `anthropic` | An Anthropic key for Claude models, or a key for an Anthropic-compatible API |
 
@@ -29,6 +30,12 @@ personal use. In a personal org that's what it is; in a shared org, everyone in 
 that plan, which is the org's decision to make.
 :::
 
+Antigravity requests run through `agy`, Google's official Antigravity agent, which ships with the agents sidecar.
+T3 Code runs the same agent, with the same Google sign-in. Each thread keeps one Antigravity session, and the
+agent works through Anastro's tools and approvals. Anastro refuses the agent's own file, terminal and browser
+tools, because they would run on the control plane instead of your machine. Google decides which models your
+plan offers and their limits. Some plans add Claude and GPT models to Gemini. See [Antigravity's plans](https://antigravity.google/docs/plans).
+
 ## Link an account
 
 Org owners and admins link accounts. In the web UI, open **Settings → Inference** and add one:
@@ -38,6 +45,10 @@ Org owners and admins link accounts. In the web UI, open **Settings → Inferenc
   sign-in in ChatGPT's **Settings → Security** (a workspace admin may have to allow it).
 - **OpenAI API key** and **Anthropic API key** take the key, and an optional **Base URL** for a
   compatible API (`https://` only).
+- **Antigravity** shows a Google sign-in link. Open it on any device and sign in with the Google account to
+  use. Antigravity's page then shows a code. Paste it, or the page's whole address, into the dialog within
+  15 minutes. The code works once, for that sign-in only. If Google says the account has no eligible plan,
+  check its [Antigravity plan](https://antigravity.google/docs/plans).
 - **Claude Code subscription** takes the token printed by `claude setup-token` after you sign in
   on your computer. The cluster stores it encrypted and uses it only with Claude Code. Generate
   another token and re-authenticate the account when it expires. The cluster needs the agents
@@ -48,6 +59,7 @@ From the CLI, which works the same over SSH:
 ```sh
 anastroctl inference account add codex --label "Team Pro"
 anastroctl inference account add claude --label "My Claude" # prompts for the setup token
+anastroctl inference account add antigravity               # prints the Google link, then asks for the code
 anastroctl inference account add anthropic                 # reads the key from stdin or a prompt
 anastroctl inference account add openai --base-url https://llm.example.com/v1 --label "Internal"
 ```
