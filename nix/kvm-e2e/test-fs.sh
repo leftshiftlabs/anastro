@@ -87,13 +87,13 @@ step "a boot runs the [[rebuild]] hook and starts the [[service]] (§13.5)"
 ctl machine resume m1
 wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 | grep -q '^state  *running'"
 run ctl machine exec m1 --no-commit 'cat /workspace/node_modules/built; wc -l < /root/rebuilds'
-expect "$(printf 'v1\n1')" "$out" "the hook's output, before the first command"
+expect "$(printf 'v1\n1')" "$out" "the hook's output, before the first command ($err)"
 wait_for 60 "the beat service" service_runs m1
 
 step "the next boot on the branch skips the hook: its lockfile hasn't changed"
 cycle m1
 run ctl machine exec m1 --no-commit 'cat /workspace/node_modules/built; wc -l < /root/rebuilds'
-expect "$(printf 'v1\n1')" "$out" "the hook didn't run again"
+expect "$(printf 'v1\n1')" "$out" "the hook didn't run again ($err)"
 wait_for 60 "the beat service, started again" service_runs m1
 
 step "a restore runs the hook on the new branch's fresh local layer, and restarts the service (§14.7)"

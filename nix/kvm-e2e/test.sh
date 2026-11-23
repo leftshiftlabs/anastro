@@ -301,8 +301,9 @@ repo=/var/lib/operator/repo
 on sh -c "rm -rf $repo && cp -R /anastro-e2e/repo $repo"
 on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo/nodes/node1.toml"
 on grep -q '^dns ' "$repo/nodes/node1.toml" || fail "couldn't add DNS to node1's config"
-run ctl machine exec m1 --no-commit 'echo own-disk > /root/disk-reboot; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/reboot-log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
-expect 0 "$code" "starting the counter: $err"
+# A command that runs on (a process it left behind would die with it), until
+# it's killed.
+on sh -c "anastroctl --anastroconfig $client machine exec m1 --no-commit 'echo own-disk > /root/disk-reboot; echo \$\$ > /root/counter.pid; exec 3>>/workspace/reboot-log; i=0; while :; do i=\$((i+1)); echo \$i > /root/counter; echo \$i >&3; sleep 0.2; done' >/dev/null 2>&1" &
 wait_for 20 "the counter" ctl machine exec m1 --no-commit 'test -s /root/counter'
 run ctl machine exec m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; cat /root/counter'
 guest_boot=$(sed -n 1p <<<"$out") count0=$(sed -n 2p <<<"$out")
@@ -312,7 +313,8 @@ node1_boot=$(on cat /proc/sys/kernel/random/boot_id)
 on tar -C /var/lib/operator -cf - repo | on2 sh -c 'mkdir -p /var/lib/operator && tar -C /var/lib/operator -xf -'
 only=/var/lib/operator/only/client.toml
 on2 sh -c "mkdir -p /var/lib/operator/only && printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"172.31.213.10:7444\"] }]\n' > $only"
-run on2 anastroctl --anastroconfig "$only" --operator-key /anastro-e2e/operator.key -C "$repo" cluster apply -n node1 --reboot
+on2 install -m 600 /anastro-e2e/operator.key /var/lib/operator/operator.key
+run on2 anastroctl --anastroconfig "$only" --operator-key /var/lib/operator/operator.key -C "$repo" cluster apply -n node1 --reboot
 echo "$out"
 expect 0 "$code" "apply -n node1 --reboot: $err"
 for line in "saved across the reboot" "back up"; do
@@ -490,7 +492,7 @@ m3=$(machine_field m3 id)
 ws3=$(machine_field m3 workspace)
 contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m3")" "m3's workspace on node2"
 [ -z "$(fstype "/var/lib/anastro-vms/workspaces/$m3")" ] || fail "m3's workspace is mounted on node1"
-expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws3' and mode = 'rw'")" "the workspace's grant"
+expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws3' and mode = 'rw' and revoked_at is null")" "the workspace's grant"
 expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws3' and released_at is null")" "the workspace's lease"
 run ctl machine exec m3 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts'
 expect virtiofs "$out" "/workspace in m3"
@@ -524,6 +526,24 @@ run ctl machine exec m4 'mkdir -p /workspace/src && echo committed-on-node2 > /w
 expect 0 "$code" "a committed write on node2"
 run ctl machine exec m4 --no-commit 'echo uncommitted-on-node2 > /workspace/src/b && echo on-the-disk > /root/disk'
 expect 0 "$code" "an uncommitted write on node2"
+# What would notice a reboot, from m4's next boot on (§13.5): a counter that
+# counts into a file on the machine's own disk and appends to a file it holds
+# open on the workspace, five times a second, and a process holding a file in
+# the local layer (node_modules/ by default, never in a snapshot) open.
+toml=$(base64 <<'EOF' | tr -d '\n'
+format = 1
+
+[[service]]
+name = "counter"
+run  = 'echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'
+
+[[service]]
+name = "holder"
+run  = 'mkdir -p /workspace/node_modules && echo local-layer > /workspace/node_modules/dep.js && exec 4</workspace/node_modules/dep.js && echo $$ > /root/holder.pid && exec sleep infinity'
+EOF
+)
+run ctl machine exec m4 "echo $toml | base64 -d > /workspace/.dwfs.toml"
+expect 0 "$code" "writing m4's .dwfs.toml: $err"
 epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
 run ctl machine move m4 node1 --graceful
 echo "$out"
@@ -537,7 +557,7 @@ contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace 
 host1=$(on cat /var/lib/anastro-hostagent/iroh.id)
 expect "$host1" "$(sql "select runner from dwfs.leases where workspace_id = '$ws4' and released_at is null")" "the lease, node1's now"
 [ "$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")" -gt "$epoch" ] || fail "the lease's epoch didn't move on"
-expect "$host1" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw'")" "the grant, node1's now"
+expect "$host1" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw' and revoked_at is null")" "the grant, node1's now"
 # Its own disk stayed behind with node2, which drops it.
 run ctl machine exec m4 'cat /root/disk'
 [ "$code" -ne 0 ] || fail "m4's disk came along: $out"
@@ -546,13 +566,12 @@ expect 0 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 aft
 [ -z "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node2"
 expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the move"
 
-# What would notice a reboot: a process in a group of its own (not the
-# call's) counts into a file on the machine's own disk, and appends to a file
-# it holds open on the workspace, five times a second.
+# m4's [[service]]s, started at its boot on node1, run on through it.
 step "live move: m4 runs on from node1 to node2, its processes, open files, own disk and address with it (§9.6)"
-run ctl machine exec m4 --no-commit 'echo own-disk > /root/disk-live; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
-expect 0 "$code" "starting the counter: $err"
-wait_for 20 "the counter" ctl machine exec m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
+run ctl machine exec m4 --no-commit 'echo own-disk > /root/disk-live'
+expect 0 "$code" "writing m4's own disk: $err"
+wait_for 60 "the counter" ctl machine exec m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
+wait_for 60 "the local layer's holder" ctl machine exec m4 --no-commit 'test -s /root/holder.pid && test -e /proc/$(cat /root/holder.pid)/fd/4'
 # `probe <machine>`: its boot ID, whether the counter's process lives, its
 # count, what it last appended on the workspace, and its uptime.
 probe() {
@@ -610,6 +629,8 @@ probe m4
 expect "$mac" "$(ctl machine exec m4 --no-commit 'cat /sys/class/net/eth0/address')" "m4's MAC after the live move"
 run ctl machine exec m4 --no-commit 'cat /root/disk-live /workspace/src/a /workspace/src/b'
 expect "$(printf 'own-disk\ncommitted-on-node2\nuncommitted-on-node2')" "$out" "m4's own disk and workspace after the live move"
+run ctl machine exec m4 --no-commit 'cat /workspace/node_modules/dep.js /proc/$(cat /root/holder.pid)/fd/4'
+expect "$(printf 'local-layer\nlocal-layer')" "$out" "m4's local layer, and a file held open in it, after the live move: $err"
 if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
   run ctl machine exec m4 --no-commit 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
   expect 0 "$code" "egress from node2 after the live move"
@@ -617,7 +638,7 @@ fi
 contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace on node2"
 expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws4' and released_at is null")" "the lease, node2's now"
 [ "$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")" -gt "$epoch" ] || fail "the lease's epoch didn't move on in the live move"
-expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw'")" "the grant, node2's now"
+expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw' and revoked_at is null")" "the grant, node2's now"
 wait_for 60 "node1 dropping m4" sh -c "! docker exec $c test -e /var/lib/anastro-vms/machines/$m4"
 expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the live move"
 expect 1 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 after the live move"
