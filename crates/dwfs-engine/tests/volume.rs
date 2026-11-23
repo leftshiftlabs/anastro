@@ -969,6 +969,44 @@ fn unlinked_open_files_stay_readable_and_are_never_sealed() {
 }
 
 #[test]
+fn a_restart_after_sealing_an_unlinked_open_file_mounts() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("a", branch, 1, None);
+    let f = v.create(ROOT_INO, b"tmp", Kind::File, 0o644).unwrap().ino;
+    v.write(f, 0, b"dirty when unlinked").unwrap();
+    v.open(f).unwrap();
+    v.unlink(ROOT_INO, b"tmp").unwrap();
+    let s = v.checkpoint().unwrap().snapshot_id;
+    std::mem::forget(v);
+
+    let v = env.rw("a", branch, 2, Some(s));
+    assert_eq!(errno(v.getattr(f)), Errno::NoEnt, "gone with its process");
+    assert_eq!(errno(v.lookup(ROOT_INO, b"tmp")), Errno::NoEnt);
+
+    // And a crash with no seal since the unlink.
+    let g = v.create(ROOT_INO, b"tmp2", Kind::File, 0o644).unwrap().ino;
+    v.write(g, 0, b"never sealed").unwrap();
+    v.open(g).unwrap();
+    v.unlink(ROOT_INO, b"tmp2").unwrap();
+    let kept = v.create(ROOT_INO, b"kept", Kind::File, 0o644).unwrap().ino;
+    v.write(kept, 0, b"synced").unwrap();
+    v.fsync(kept).unwrap();
+    std::mem::forget(v);
+
+    let v = env.rw("a", branch, 3, Some(s));
+    assert_eq!(errno(v.getattr(g)), Errno::NoEnt);
+    assert_eq!(read_all(&v, resolve(&v, b"kept").unwrap()), b"synced");
+    let h = v.create(ROOT_INO, b"new", Kind::File, 0o644).unwrap().ino;
+    v.write(h, 0, b"fresh").unwrap();
+    assert_eq!(
+        read_all(&v, h),
+        b"fresh",
+        "no stale data under a reused inode"
+    );
+}
+
+#[test]
 fn restart_replays_the_journal_and_time_travel_branches() {
     let env = Env::new();
     let branch = Uuid::new_v4();

@@ -2118,9 +2118,13 @@ impl State {
         }
         self.validate_replay_paths(c)?;
         for (&ino, blocks) in &self.dirty {
-            let inode = self
-                .inode(c, ino)
-                .map_err(|error| Error::corrupt(format!("dirty inode {ino}: {error}")))?;
+            // An unlinked-but-open file's inode is ephemeral, never
+            // journaled, but its dirty blocks were: the mount drops them.
+            let inode = match self.inode(c, ino) {
+                Ok(inode) => inode,
+                Err(Error::Fs(Errno::NoEnt)) => continue,
+                Err(error) => return Err(Error::corrupt(format!("dirty inode {ino}: {error}"))),
+            };
             if inode.kind != Kind::File {
                 return Err(Error::corrupt("dirty blocks belong to a non-file inode"));
             }
