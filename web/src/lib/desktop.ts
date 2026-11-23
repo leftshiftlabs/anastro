@@ -42,6 +42,10 @@ export const desktop = internals
         window.addEventListener("anastro:reconnected", refresh);
         return () => window.removeEventListener("anastro:reconnected", refresh);
       },
+      /** Where the UI is, for the app to open there next time. */
+      rememberPath(path: string) {
+        void internals.invoke("remember_path", { path }).catch(() => {});
+      },
       /** Calls `go` with each page a link or notification opens, now and as they come. */
       onLink(go: (path: string) => void): () => void {
         const take = () =>

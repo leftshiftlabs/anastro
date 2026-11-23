@@ -10,7 +10,8 @@ first with `pnpm --filter @anastro/web build`.
 overrides. The old `ui-override/` directory is no longer loaded automatically.
 
 After returning from another app, the app restores its loopback listeners and
-cluster connection while keeping the current page, open controls and browser
+keeps its cluster connection if that still answers within two seconds;
+otherwise it reconnects. Either way it keeps the current page, open controls and browser
 session. It refreshes the page's data after reconnecting. WebKit process loss
 also reloads the page and signs the web view in again. Concurrent recovery
 events share one reconnect, and a process-loss event still requests a reload
@@ -23,6 +24,22 @@ attempt dials every control plane at once, so a node that's down or slow
 doesn't delay the others. When none answers, the app takes the nodes' current
 addresses from the cluster's signed well-known document for the next attempt,
 so a phone paired before the relays moved still finds them.
+
+A launch opens where the UI was last time, in the same cluster, unless a link
+or notification opened the app. The launch screen, the start page and the UI
+share one background color and the centered mark, and the UI fades in as it
+renders, so starting up doesn't flash. The start page says what it's doing
+only when connecting takes more than a moment.
+
+The phone writes iroh's log of its cluster connection to
+`Library/Caches/anastro.log` in the app's container, new on each launch and
+capped at 20 MB. Copy it off a connected phone with:
+
+```sh
+xcrun devicectl device copy from --device <udid> --domain-type appDataContainer \
+  --domain-identifier com.leftshift.anastro \
+  --source Library/Caches/anastro.log --destination anastro.log
+```
 
 The device suite checks repeated background returns, a cold launch, thread
 long-press actions and the model chooser. Install the app and enroll the phone

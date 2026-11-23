@@ -65,6 +65,8 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 # Scan code, on the start page (ui/index.html).
 tauri-plugin-barcode-scanner = "2"
+# The connection's own log (iroh's), in the app's caches (src/lib.rs).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

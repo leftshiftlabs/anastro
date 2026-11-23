@@ -25,6 +25,11 @@ export function DesktopLinks() {
   const router = useRouter();
   const queries = useQueryClient();
   useEffect(() => desktop?.onLink((path) => router.history.push(path)), [router]);
+  useEffect(() => {
+    const app = desktop;
+    if (!app) return;
+    return router.subscribe("onResolved", ({ toLocation }) => app.rememberPath(toLocation.href));
+  }, [router]);
   useEffect(() => desktop?.onReconnect(() => { void queries.invalidateQueries(); }), [queries]);
   useEffect(() => {
     const app = desktop;

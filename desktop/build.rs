@@ -8,6 +8,7 @@ fn main() {
         "status",
         "retry",
         "take_link",
+        "remember_path",
         "notify",
         "set_waiting",
         "set_background",

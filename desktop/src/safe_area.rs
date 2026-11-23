@@ -17,6 +17,17 @@ pub fn install(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         if parent.is_null() {
             return;
         }
+        // The launch screen's color, light or dark, until the first page
+        // supplies its own: no system white or black between them.
+        let launch = objc2_foundation::NSString::from_str("LaunchBackground");
+        let color: *mut AnyObject = msg_send![objc2::class!(UIColor), colorNamed: &*launch];
+        if !color.is_null() {
+            let mut view = parent;
+            while !view.is_null() {
+                let _: () = msg_send![view, setBackgroundColor: color];
+                view = msg_send![view, superview];
+            }
+        }
         // Constraining the whole web view to safeAreaLayoutGuide leaves native
         // bands that sheets and backdrops cannot paint or animate into.
         let _: () = msg_send![webview, setTranslatesAutoresizingMaskIntoConstraints: false];

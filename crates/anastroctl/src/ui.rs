@@ -427,6 +427,18 @@ impl Proxy {
         };
     }
 
+    /// Whether the cluster connection in use still answers within `wait`: a
+    /// phone back in the foreground keeps one that does.
+    pub async fn answers(&self, wait: std::time::Duration) -> bool {
+        let Some(client) = self.upstream.lock().await.client.clone() else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(wait, client.get("/v1/auth/whoami")).await,
+            Ok(Ok(resp)) if resp.status().is_success()
+        )
+    }
+
     fn header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
         headers.get(name).and_then(|v| v.to_str().ok())
     }

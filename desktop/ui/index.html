@@ -45,6 +45,14 @@
       p { margin: 0; color: var(--muted); }
       .connecting svg { animation: breathe 1.6s ease-in-out infinite; }
       @keyframes breathe { 50% { opacity: 0.45; } }
+      /* Connecting: the launch screen's mark, centered just as it was, with
+         words only once it takes a moment. */
+      main.connecting, main.ready { position: relative; }
+      main.connecting svg, main.ready svg { display: block; margin: 0 auto; }
+      main.connecting :is(.words, .row), main.ready :is(.words, .row) { position: absolute; left: 0; right: 0; }
+      main.connecting .words, main.ready .words { top: 100%; animation: fade-in 300ms ease-out 1.2s both; }
+      main.connecting .row, main.ready .row { top: calc(100% + 76px); }
+      @keyframes fade-in { from { opacity: 0; } }
       pre {
         margin: 16px 0 0;
         padding: 10px 12px;
@@ -143,8 +151,10 @@
         <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#b59de8" stroke-width="5.2" />
         <path d="M15.6 28C20 25 28 25 32.4 28" stroke="currentColor" stroke-width="5.8" />
       </svg>
-      <h1 id="title">Connecting…</h1>
-      <p id="detail"></p>
+      <div class="words">
+        <h1 id="title">Connecting…</h1>
+        <p id="detail"></p>
+      </div>
       <pre id="error" hidden></pre>
       <p id="hint" hidden></p>
       <div class="row">

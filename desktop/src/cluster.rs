@@ -149,10 +149,16 @@ impl Cluster {
             crate::show_start_page(&app);
             return;
         }
-        let ready = self
-            .clone()
-            .connect_retaining(app.clone(), retained.clone())
-            .await;
+        // A connection that still answers stays: rebuilding it risks a
+        // working session for one that may not reach the relays yet.
+        let ready = match &retained {
+            Some(proxy) if proxy.answers(std::time::Duration::from_secs(2)).await => true,
+            _ => {
+                self.clone()
+                    .connect_retaining(app.clone(), retained.clone())
+                    .await
+            }
+        };
         let reload_page = recovery.finish();
         if !ready || retained.is_none() {
             return;

@@ -85,6 +85,7 @@ pub fn run() {
             status,
             retry,
             take_link,
+            remember_path,
             notify,
             set_waiting,
             set_background,
@@ -152,6 +153,8 @@ pub fn run() {
 fn setup(app: &AppHandle) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application(&app.config().identifier);
+    #[cfg(target_os = "ios")]
+    start_log(app);
 
     let client_file = client_file(app)?;
     let saved_context = context_file(app)?;
@@ -171,6 +174,7 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .remote(format!("{}/*", cluster.origin()))
             .window("main")
             .permission("allow-take-link")
+            .permission("allow-remember-path")
             .permission("allow-notify")
             .permission("allow-set-waiting")
             .permission("allow-set-background")
@@ -195,6 +199,10 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
     app.manage(cluster.clone());
     app.manage(SignIn::default());
 
+    // Back where the UI was last time; a link opened with the app wins.
+    if let Some(path) = last_path(app, cluster.context().as_deref()) {
+        cluster.put_link(path);
+    }
     window(app, &cluster)?;
     #[cfg(desktop)]
     tray::create(app)?;
@@ -216,6 +224,49 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
 
     tauri::async_runtime::spawn(cluster.connect(app.clone()));
     Ok(())
+}
+
+/// iroh's account of the cluster connection, in Library/Caches/anastro.log:
+/// what a phone that can't connect was doing. Each launch starts it afresh,
+/// and it stops growing at 20 MB.
+#[cfg(target_os = "ios")]
+fn start_log(app: &AppHandle) {
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{filter::LevelFilter, filter::Targets, fmt};
+
+    struct Capped(std::fs::File, usize);
+    impl std::io::Write for Capped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.1 < 20 << 20 {
+                self.1 += buf.len();
+                self.0.write_all(buf)?;
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    let Ok(dir) = app.path().app_cache_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::File::create(dir.join("anastro.log")) else {
+        return;
+    };
+    let targets = Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target("iroh", LevelFilter::DEBUG)
+        .with_target("iroh_relay", LevelFilter::DEBUG);
+    let _ = tracing_subscriber::registry()
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(Capped(file, 0)))
+                .with_filter(targets),
+        )
+        .try_init();
 }
 
 /// Who the app connects as: on a phone, the key it keeps in the Keychain;
@@ -639,6 +690,34 @@ fn retry(app: AppHandle) {
 #[tauri::command]
 fn take_link(app: AppHandle) -> Option<String> {
     cluster(&app).take_link()
+}
+
+/// Where the UI is now, in the context in use, for the next launch to open.
+#[tauri::command]
+fn remember_path(app: AppHandle, path: String) {
+    if !path.starts_with('/') || path.starts_with("/.anastroctl/") || path.len() > 2048 {
+        return;
+    }
+    let Some(context) = cluster(&app).context() else {
+        return;
+    };
+    if let Ok(file) = last_path_file(&app) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, format!("{context}\n{path}"));
+    }
+}
+
+fn last_path_file(app: &AppHandle) -> anyhow::Result<PathBuf> {
+    Ok(app.path().app_data_dir()?.join("last-path"))
+}
+
+/// The path [`remember_path`] kept for `context`.
+fn last_path(app: &AppHandle, context: Option<&str>) -> Option<String> {
+    let saved = std::fs::read_to_string(last_path_file(app).ok()?).ok()?;
+    let (from, path) = saved.split_once('\n')?;
+    (Some(from) == context && path.starts_with('/')).then(|| path.to_owned())
 }
 
 #[tauri::command]

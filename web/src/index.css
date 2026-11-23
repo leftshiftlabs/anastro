@@ -399,6 +399,18 @@
   border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
 }
 
+/* The UI fades in over its background as it first renders, from the app's start page. */
+@keyframes app-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #root > * {
+    animation: app-in 220ms ease-out;
+  }
+}
+
 /* The browser panel's loading bar: a stripe across under its toolbar. */
 @keyframes browser-loading {
   from {
