@@ -13,9 +13,11 @@
 //! the first one sees what they rebuilt; a hook that fails is logged and
 //! runs again at the next boot.
 //!
-//! Then each `[[service]]` starts in the background, outside any command's
-//! process group, logging to `/var/log/anastro/<name>.log` in the guest, and
-//! its `ready` check is waited on (logged, not enforced). A boot starts
+//! Then each `[[service]]` starts in the background as a session of its own
+//! in the guest agent, which keeps it after the call that started it ends
+//! (a command's leftover processes die with it), logging to
+//! `/var/log/anastro/<name>.log` in the guest, and its `ready` check is
+//! waited on (logged, not enforced). A boot starts
 //! nothing that was running before it, so this is the restart the spec
 //! asks for on resume, move and rollback.
 
@@ -182,6 +184,8 @@ pub struct Ran {
 pub trait Shell: Send + Sync {
     fn run<'a>(&'a self, command: &'a str, timeout: Duration)
     -> BoxFuture<'a, anyhow::Result<Ran>>;
+    /// Start `command` and leave it running, for as long as it runs.
+    fn start<'a>(&'a self, command: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
 }
 
 /// The guest agent's `exec`, with the machine's environment (its spec's,
@@ -238,6 +242,41 @@ impl Shell for GuestShell {
                 }
             };
             tokio::time::timeout(timeout + Duration::from_secs(30), run)
+                .await
+                .context("timed out")?
+        })
+    }
+
+    /// A session the guest keeps, so it outlives this call. A guest without
+    /// sessions predates process containment, and a command's background
+    /// job outlives it there.
+    fn start<'a>(&'a self, command: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            if !guest::sessions(&self.vsock).await {
+                let bg = format!("nohup bash -c {} >/dev/null 2>&1 </dev/null &", quote(command));
+                return match self.run(&bg, Duration::from_secs(30)).await? {
+                    Ran { code: Some(0), .. } => Ok(()),
+                    Ran { code, output } => anyhow::bail!("exited {code:?}: {}", tail(&output)),
+                };
+            }
+            let start = async {
+                let mut stream = guest::connect(&self.vsock).await?;
+                let req = ExecRequest {
+                    command: command.into(),
+                    env: self.env.clone(),
+                    cwd: None,
+                    timeout_secs: None,
+                    session: Some(format!("service-{}", uuid::Uuid::new_v4())),
+                };
+                guest::send_request(&mut stream, &GuestRequest::Exec(req)).await?;
+                match guest::recv::<_, GuestEvent>(&mut stream).await? {
+                    Some(GuestEvent::Attached { .. }) => Ok(()),
+                    Some(GuestEvent::Exec(anastro_agent_proto::ExecEvent::Error { message }))
+                    | Some(GuestEvent::Error { message }) => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("the guest agent answered {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), start)
                 .await
                 .context("timed out")?
         })
@@ -419,22 +458,13 @@ async fn run_inner(
         };
         let log = format!("{log_dir}/{}.log", file_name(&s.name));
         let start = format!(
-            "mkdir -p {log_dir} && nohup bash -c {} >>{log} 2>&1 </dev/null &",
+            "mkdir -p {log_dir} && exec bash -c {} >>{log} 2>&1 </dev/null",
             quote(&service_supervisor(&s.run))
         );
-        match shell.run(&start, Duration::from_secs(30)).await {
-            Ok(Ran { code: Some(0), .. }) => {
+        match shell.start(&start).await {
+            Ok(()) => {
                 tracing::info!(service = s.name, log, "started a [[service]]");
                 report.started.push(s.name.clone());
-            }
-            Ok(Ran { code, output }) => {
-                tracing::error!(
-                    service = s.name,
-                    ?code,
-                    output = tail(&output),
-                    "starting a [[service]]"
-                );
-                continue;
             }
             Err(e) => {
                 tracing::error!(
@@ -655,6 +685,11 @@ run = "npm ci"
                 })
             })
         }
+
+        fn start<'a>(&'a self, command: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+            self.0.lock().unwrap().push(format!("start {command}"));
+            Box::pin(async { Ok(()) })
+        }
     }
 
     #[tokio::test]
@@ -702,7 +737,7 @@ env  = "X"
         assert_eq!(r.ready, ["web"]);
         let ran = shell.0.lock().unwrap().clone();
         assert_eq!(ran[0], "npm ci");
-        assert!(ran[2].contains("nohup bash -c"));
+        assert!(ran[2].starts_with("start "), "{}", ran[2]);
         assert!(ran[2].contains("npm run dev -- --port 3000"));
         assert!(ran[2].contains("/var/log/anastro/web.log"));
         assert!(ran[3].contains("/dev/tcp/127.0.0.1/3000"), "{}", ran[3]);
