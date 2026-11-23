@@ -171,7 +171,8 @@ Postgres and etcd membership. Fleet offers the same actions, and requires the no
 | Processes, memory, open files | Kept: the machine pauses briefly, at most `max_pause` |
 | A running command, terminals | Kept: they carry on from the new host |
 | The machine's address, inbound traffic | Kept |
-| The workspace | Kept |
+| The workspace | Kept, with the paths kept out of snapshots (`node_modules/`, `target/`, …) |
+| Workspace files deleted while still open | Lost: the process holding one gets errors reading it after the move |
 | The machine's own outbound TCP connections | Reset. Clients that retry (git, package managers) carry on |
 
 Machines move only between hosts with the same CPU model, features and architecture (a **migration
