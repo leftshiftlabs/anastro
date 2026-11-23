@@ -24,6 +24,8 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CircleDotIcon,
   EllipsisIcon,
   ExternalLinkIcon,
@@ -42,7 +44,7 @@ import {
   XIcon,
   ZapIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
 import { WorkflowEventsEditor, emptyEvents, type WorkflowEvents } from "@/components/workflow-events";
@@ -328,14 +330,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
       </PageHeader>
       {compact && <ColumnTabs columns={columns.map((l) => l.column)} />}
       <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}>
-        <div
-          role="list"
-          aria-label="Columns"
-          className={cn(
-            "flex min-h-0 flex-1 overflow-x-auto",
-            compact ? "snap-x snap-mandatory gap-0" : "gap-3 p-4",
-          )}
-        >
+        <ColumnStrip compact={compact}>
           {columns.map(({ column, cards }, i) => (
             <Lane
               key={column.id}
@@ -367,7 +362,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
               </Button>
             </div>
           )}
-        </div>
+        </ColumnStrip>
         <DragOverlay>{dragged ? <CardBody card={dragged} column={columns.find((l) => l.column.id === dragged.column)?.column} now={now} lifted /> : null}</DragOverlay>
       </DndContext>
       <CardDialog
@@ -419,6 +414,55 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         onConfirm={() => remove.mutate()}
       />
     </>
+  );
+}
+
+/** The row of columns. On a wide screen, an edge with columns past it fades and gets a button that scrolls one column over. */
+function ColumnStrip({ compact, children }: { compact: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  const update = () => {
+    const el = ref.current;
+    if (!el || compact) return;
+    const start = el.scrollLeft > 1;
+    const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setEdges((e) => (e.start === start && e.end === end ? e : { start, end }));
+  };
+  useEffect(update);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
+  const by = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * 300, behavior: "smooth" });
+  const fade = !compact && (edges.start || edges.end)
+    ? `linear-gradient(to right, ${edges.start ? "transparent, black 3rem" : "black"}, ${edges.end ? "black calc(100% - 3rem), transparent" : "black"})`
+    : undefined;
+  return (
+    <div className="relative flex min-h-0 flex-1">
+      <div
+        ref={ref}
+        role="list"
+        aria-label="Columns"
+        onScroll={update}
+        style={{ maskImage: fade, WebkitMaskImage: fade }}
+        className={cn("flex min-h-0 min-w-0 flex-1 overflow-x-auto", compact ? "snap-x snap-mandatory gap-0" : "gap-3 p-4")}
+      >
+        {children}
+      </div>
+      {!compact && edges.start && (
+        <Button size="icon-sm" variant="outline" aria-label="Scroll to earlier columns" className="absolute top-1/2 left-2 -translate-y-1/2 rounded-full shadow-sm" onClick={() => by(-1)}>
+          <ChevronLeftIcon />
+        </Button>
+      )}
+      {!compact && edges.end && (
+        <Button size="icon-sm" variant="outline" aria-label="Scroll to later columns" className="absolute top-1/2 right-2 -translate-y-1/2 rounded-full shadow-sm" onClick={() => by(1)}>
+          <ChevronRightIcon />
+        </Button>
+      )}
+    </div>
   );
 }
 
