@@ -321,7 +321,22 @@ impl Cluster {
                 Session::open(&self.client_file, context.as_deref(), crate::identity()?).await?,
             );
             let connect = ui::connector(session.clone());
-            let client = connect().await?;
+            let client = match connect().await {
+                Ok(client) => client,
+                Err(e) => {
+                    // The nodes may have moved since this device paired: take
+                    // the cluster's signed addresses for the next attempt.
+                    let refreshed =
+                        anastroctl_lib::wellknown::refresh(&self.client_file, session.context())
+                            .await;
+                    return Err(match refreshed {
+                        Err(w) => {
+                            e.context(format!("and the cluster's well-known document: {w:#}"))
+                        }
+                        Ok(_) => e,
+                    });
+                }
+            };
             let user = ui::user(&client).await?;
             if retained.is_none() {
                 report_device_info(session.clone());

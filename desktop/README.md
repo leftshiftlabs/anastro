@@ -20,7 +20,9 @@ to the page that opened them.
 Launches and foreground recovery retry a dropped connection up to four times
 while the phone's network wakes up, with a fresh session on each attempt. Each
 attempt dials every control plane at once, so a node that's down or slow
-doesn't delay the others.
+doesn't delay the others. When none answers, the app takes the nodes' current
+addresses from the cluster's signed well-known document for the next attempt,
+so a phone paired before the relays moved still finds them.
 
 The device suite checks repeated background returns, a cold launch, thread
 long-press actions and the model chooser. Install the app and enroll the phone
