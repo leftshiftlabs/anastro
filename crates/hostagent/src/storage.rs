@@ -714,6 +714,12 @@ fn enter_locked_mount_namespace(mounts: &[(&Path, MountSecurityFlags)]) -> anyho
                 .take()
                 .unwrap_or_else(|| anyhow::anyhow!("failed to pin {}", path.display()))
         })?;
+        // Shared here, each is a slave in the less-privileged copy: what is
+        // mounted under it later (dwfsd's workspaces) appears there too, and
+        // nothing mounted there comes back.
+        let target = format!("/proc/{}/fd/{}", std::process::id(), pinned.fd.as_raw_fd());
+        rustix::mount::mount_change(target, rustix::mount::MountPropagationFlags::SHARED)
+            .with_context(|| format!("sharing {} before namespace copy", path.display()))?;
         pinned_mounts.push((*path, *required, pinned));
     }
 
@@ -1691,6 +1697,86 @@ done
             .status()
             .unwrap()
             .success()
+    }
+
+    /// dwfsd mounts each workspace under the locked mount after the host
+    /// agent has entered its copy; the host agent reads them there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn privileged_later_mounts_reach_the_locked_namespace_and_none_leave_it() {
+        const CHILD: &str = "ANASTRO_MOUNT_PROPAGATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            if !running_as_root() {
+                eprintln!("skipping privileged mount propagation test: root is required");
+                return;
+            }
+            let output = std::process::Command::new("unshare")
+                .args(["--mount", "--propagation", "private"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::privileged_later_mounts_reach_the_locked_namespace_and_none_leave_it",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("starting the disposable mount namespace");
+            assert!(
+                output.status.success(),
+                "namespace child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::os::fd::AsRawFd;
+        if let Ok(entries) = std::fs::read_dir("/run/docker/netns") {
+            for entry in entries.flatten() {
+                let _ = std::process::Command::new("umount")
+                    .arg("--lazy")
+                    .arg(entry.path())
+                    .status();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let vms = temp.path().join("vms");
+        std::fs::create_dir(&vms).unwrap();
+        mount(&["-t", "tmpfs", "-o", "nodev,nosuid,noexec", "tmpfs"], &vms);
+        for d in ["later", "inside"] {
+            std::fs::create_dir(vms.join(d)).unwrap();
+        }
+        let original = std::fs::File::open("/proc/thread-self/ns/mnt").unwrap();
+        let original_path = format!("/proc/{}/fd/{}", std::process::id(), original.as_raw_fd());
+
+        enter_locked_mount_namespace(&[(&vms, MountSecurityFlags::REQUIRED)]).unwrap();
+
+        // Mounted where dwfsd runs, after the copy.
+        let status = std::process::Command::new("nsenter")
+            .arg(format!("--mount={original_path}"))
+            .args(["mount", "-t", "tmpfs", "tmpfs"])
+            .arg(vms.join("later"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mounting in the original namespace");
+        let seen = std::process::Command::new("mountpoint")
+            .arg("-q")
+            .arg(vms.join("later"))
+            .status()
+            .unwrap();
+        assert!(seen.success(), "the later mount isn't in the locked namespace");
+
+        // Mounted in the copy: the original never sees it.
+        mount(&["-t", "tmpfs", "tmpfs"], &vms.join("inside"));
+        let status = std::process::Command::new("nsenter")
+            .arg(format!("--mount={original_path}"))
+            .arg("mountpoint")
+            .arg("-q")
+            .arg(vms.join("inside"))
+            .status()
+            .unwrap();
+        assert!(!status.success(), "a mount in the locked namespace leaked out");
     }
 
     #[cfg(target_os = "linux")]
