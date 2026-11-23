@@ -189,7 +189,12 @@ export async function claudeMessages(body: ClaudeRequest, token: string, signal:
     },
     cancel() { cancelled = true; abort(); },
   });
-  if (body.stream === true) return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  return messagesResponse(stream, body.stream === true, "Claude Code returned no message");
+}
+
+/** The stream as it is when the caller streams; otherwise the assembled Messages response, or its error. */
+export async function messagesResponse(stream: ReadableStream<Uint8Array>, streamed: boolean, empty: string): Promise<Response> {
+  if (streamed) return new Response(stream, { headers: { "content-type": "text/event-stream" } });
   // Non-stream callers use the same native generation and receive the assembled message.
   const text = await new Response(stream).text();
   const events = text.split("\n\n").flatMap((part) => {
@@ -199,7 +204,7 @@ export async function claudeMessages(body: ClaudeRequest, token: string, signal:
   const error = events.find((e) => e.type === "error");
   if (error) return Response.json(error, { status: error.error.type === "authentication_error" ? 401 : error.error.type === "rate_limit_error" ? 429 : 502 });
   const message = events.find((e) => e.type === "message_start")?.message;
-  if (!message) return Response.json({ error: { message: "Claude Code returned no message" } }, { status: 502 });
+  if (!message) return Response.json({ error: { message: empty } }, { status: 502 });
   message.content = [];
   for (const event of events) {
     if (event.type === "content_block_start") message.content[event.index] = event.content_block;

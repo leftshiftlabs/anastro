@@ -170,6 +170,9 @@ pub enum Kind {
     Anthropic,
     /// A Claude subscription through Claude Code. Paste a token from `claude setup-token`.
     Claude,
+    /// A Google account's Antigravity plan, through Antigravity's own agent:
+    /// sign in at the Google link, then paste the code Antigravity's page shows.
+    Antigravity,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -184,6 +187,7 @@ impl Kind {
             Self::Openai => "openai-api-key",
             Self::Anthropic => "anthropic-api-key",
             Self::Claude => "claude-code",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -208,7 +212,7 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
             budget,
         } => {
             let api_key = match kind {
-                Kind::Codex | Kind::Claude => None,
+                Kind::Codex | Kind::Claude | Kind::Antigravity => None,
                 _ => Some(crate::secrets::read_value("API key")?),
             };
             let claude_token = if matches!(kind, Kind::Claude) {
@@ -270,7 +274,7 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
                     None,
                 )
                 .await?;
-            let body = if account.kind == "codex-oauth" {
+            let body = if account.kind == "codex-oauth" || account.kind == "antigravity" {
                 json!({})
             } else if account.kind == "claude-code" {
                 json!({ "claude_token": crate::secrets::read_value("Claude subscription token (claude setup-token)")? })
@@ -465,12 +469,29 @@ async fn finish(session: &Session, out: LinkOutcome) -> anyhow::Result<()> {
         }
         LinkOutcome::Pending { login } => login,
     };
-    println!(
-        "Open {} on any signed-in device and enter {}\n(expires {})",
-        login.verification_uri,
-        login.user_code,
-        login.expires_at.format(&Rfc3339)?
-    );
+    if login.kind == "antigravity" {
+        println!(
+            "Open this link on any device and sign in with Google:\n\n  {}\n\nAntigravity's page then shows a code. (expires {})",
+            login.verification_uri,
+            login.expires_at.format(&Rfc3339)?
+        );
+        let code = crate::secrets::read_value("Code from Antigravity's page (or its address)")?;
+        let _: InferenceLogin = session
+            .call(
+                None,
+                Method::POST,
+                &format!("/v1/inference/logins/{}/code", login.id),
+                Some(&json!({ "code": code.trim() })),
+            )
+            .await?;
+    } else {
+        println!(
+            "Open {} on any signed-in device and enter {}\n(expires {})",
+            login.verification_uri,
+            login.user_code,
+            login.expires_at.format(&Rfc3339)?
+        );
+    }
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let state: InferenceLogin = session

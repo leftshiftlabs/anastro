@@ -21,7 +21,7 @@ pub enum AccountStatus {
 pub struct InferenceAccount {
     pub id: Uuid,
     pub org: Uuid,
-    /// `codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`.
+    /// `codex-oauth`, `openai-api-key`, `anthropic-api-key`, `claude-code` or `antigravity`.
     pub kind: String,
     pub label: String,
     pub status: AccountStatus,
@@ -56,7 +56,9 @@ pub struct InferenceAccount {
 
 /// `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
 /// starts a device-code login unless `codex_auth` imports one; `claude-code`
-/// takes `claude_token` from `claude setup-token`.
+/// takes `claude_token` from `claude setup-token`; `antigravity` starts a
+/// Google sign-in through Antigravity's own CLI, finished with
+/// `POST /v1/inference/logins/{id}/code`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct LinkAccount {
     /// Org ID or name; default: your personal org, or your only one.
@@ -124,12 +126,21 @@ pub struct InferenceLogin {
     pub kind: String,
     pub label: String,
     pub status: LoginStatus,
+    /// Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed.
     pub verification_uri: String,
+    /// The code to enter there; empty for `antigravity`, whose page shows a code to paste back.
     pub user_code: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// `POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after
+/// the Google sign-in, or that page's whole address.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct LoginCode {
+    pub code: String,
 }
 
 /// What linking or re-authenticating did.

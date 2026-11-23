@@ -97,7 +97,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "orgs", title: "Your orgs", to: "/settings/org", terms: ["organization", "new org", "create org", "switch", "team", "workspace"] },
   { id: "org-name", title: "Org name", to: "/settings/org", terms: ["organization", "rename", "delete org"] },
   { id: "members", title: "Members", to: "/settings/members", terms: ["invite", "roles", "people"] },
-  { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "claude", "subscription", "setup-token", "api key", "models"] },
+  { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "claude", "antigravity", "gemini", "google", "subscription", "setup-token", "api key", "models"] },
   { id: "mcp", title: "Connectors", to: "/settings/mcp", terms: ["mcp", "mcp servers", "tools", "integrations"] },
   { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
   { id: "board-notices-review", title: "Board notifications", to: "/settings/notifications", terms: ["boards", "review", "gate", "trigger", "source", "blocked"] },

@@ -589,7 +589,9 @@ fn dialect_of(a: &Account) -> Dialect {
         AccountKind::CodexOauth => Dialect::Responses,
         AccountKind::OpenaiApiKey if a.base_url.is_none() => Dialect::Responses,
         AccountKind::OpenaiApiKey => Dialect::ChatCompletions,
-        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => Dialect::Messages,
+        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode | AccountKind::Antigravity => {
+            Dialect::Messages
+        }
     }
 }
 
@@ -597,6 +599,7 @@ fn dialect_of(a: &Account) -> Dialect {
 /// first: the account usable, within its budget, and the credential fresh. A
 /// Codex 401 refreshes the login and retries once; a limit marks the account
 /// `limited` (§17.3).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send(
     inf: &Inference,
     db: &Db,
@@ -605,6 +608,8 @@ pub(super) async fn send(
     body: Value,
     forwarded: &[(String, String)],
     session: &str,
+    // The thread whose own agent loop this is: Antigravity keeps its native session going for it.
+    thread: Option<&str>,
 ) -> Result<(reqwest::Response, Prepared), Refused> {
     let now = OffsetDateTime::now_utc();
     match account.status.as_str() {
@@ -637,8 +642,36 @@ pub(super) async fn send(
     let (mut version, mut cred) = inf.credential(db, account).await?;
     let mut retried = false;
     loop {
-        let (resp, prepared) = if let Credential::ClaudeCode { token } = &*cred {
-            let sidecar = inf.claude.as_ref().ok_or_else(|| {
+        let (resp, prepared) = if let Credential::Antigravity { token } = &*cred {
+            let sidecar = inf.agents.as_ref().ok_or_else(|| {
+                Refused::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream",
+                    "Antigravity needs the agents sidecar",
+                )
+            })?;
+            let resp = sidecar
+                .antigravity_messages(token, account.id, thread, &body)
+                .await
+                .map_err(|_| {
+                    Refused::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "upstream",
+                        "the Antigravity runtime is unavailable",
+                    )
+                })?;
+            (
+                resp,
+                Prepared {
+                    url: "antigravity".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    model: body["model"].as_str().unwrap_or_default().to_owned(),
+                    client_stream: body["stream"] == true,
+                },
+            )
+        } else if let Credential::ClaudeCode { token } = &*cred {
+            let sidecar = inf.agents.as_ref().ok_or_else(|| {
                 Refused::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "upstream",
@@ -903,7 +936,21 @@ async fn serve(
         }
         _ => None,
     };
-    let (resp, prepared) = match send(inf, db, &account, dialect, body, &forwarded, &session).await
+    let own = caller
+        .thread
+        .filter(|t| caller.principal == format!("thread:{t}"))
+        .map(|t| t.to_string());
+    let (resp, prepared) = match send(
+        inf,
+        db,
+        &account,
+        dialect,
+        body,
+        &forwarded,
+        &session,
+        own.as_deref(),
+    )
+    .await
     {
         Ok(sent) => sent,
         Err(refused) => {
@@ -1131,7 +1178,7 @@ pub(crate) async fn sample_with(
         }),
     };
     let session = on.thread.unwrap_or_else(Uuid::now_v7).to_string();
-    let (resp, prepared) = send(inf, db, &account, s.dialect, body, &[], &session).await?;
+    let (resp, prepared) = send(inf, db, &account, s.dialect, body, &[], &session, None).await?;
     let status = resp.status();
     let codex = kind_of(&account) == AccountKind::CodexOauth;
     let mut recorder = Recorder {
@@ -1292,6 +1339,9 @@ async fn models_of(
     if kind == AccountKind::CodexOauth {
         return Ok(codex_models(inf, db, account).await);
     }
+    if kind == AccountKind::Antigravity {
+        return antigravity_models(inf, db, account).await;
+    }
     if kind == AccountKind::ClaudeCode {
         return Ok(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
             .into_iter()
@@ -1305,6 +1355,55 @@ async fn models_of(
         .flatten()
         .filter_map(|m| m["id"].as_str())
         .map(|id| (id.to_owned(), models::capabilities(kind, id)))
+        .collect())
+}
+
+/// An Antigravity account's models as its own agent lists them (the sidecar keeps
+/// the list a while): each with the thinking levels it offers, highest the default.
+async fn antigravity_models(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Result<Vec<(String, Capabilities)>, String> {
+    let sidecar = inf
+        .agents
+        .as_ref()
+        .ok_or("Antigravity needs the agents sidecar")?;
+    let (_, cred) = inf
+        .credential(db, account)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let Credential::Antigravity { token } = &*cred else {
+        return Err("not an Antigravity credential".into());
+    };
+    let v = sidecar
+        .antigravity_models(token, account.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let efforts: Vec<anastro_inference::Effort> = m["efforts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| anastro_inference::Effort::parse(e.as_str()?))
+                .collect();
+            Some((
+                m["id"].as_str()?.to_owned(),
+                Capabilities {
+                    context_window: m["context_window"].as_u64(),
+                    default_effort: m["default_effort"]
+                        .as_str()
+                        .and_then(anastro_inference::Effort::parse)
+                        .or_else(|| efforts.last().copied()),
+                    efforts,
+                    ..Default::default()
+                },
+            ))
+        })
         .collect())
 }
 

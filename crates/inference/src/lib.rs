@@ -32,14 +32,17 @@ pub enum AccountKind {
     AnthropicApiKey,
     #[serde(rename = "claude-code")]
     ClaudeCode,
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 impl AccountKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::CodexOauth,
         Self::OpenaiApiKey,
         Self::AnthropicApiKey,
         Self::ClaudeCode,
+        Self::Antigravity,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -48,6 +51,7 @@ impl AccountKind {
             Self::OpenaiApiKey => "openai-api-key",
             Self::AnthropicApiKey => "anthropic-api-key",
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -61,14 +65,20 @@ impl AccountKind {
                     Self::OpenaiApiKey,
                     Dialect::Responses | Dialect::ChatCompletions
                 )
-                | (Self::AnthropicApiKey | Self::ClaudeCode, Dialect::Messages)
+                | (
+                    Self::AnthropicApiKey | Self::ClaudeCode | Self::Antigravity,
+                    Dialect::Messages
+                )
         )
     }
 
     /// Accounts of this kind are subscriptions, never rotated across to get
     /// around a limit (§17.3).
     pub fn subscription(self) -> bool {
-        matches!(self, Self::CodexOauth | Self::ClaudeCode)
+        matches!(
+            self,
+            Self::CodexOauth | Self::ClaudeCode | Self::Antigravity
+        )
     }
 }
 
@@ -86,7 +96,7 @@ impl FromStr for AccountKind {
             .find(|k| k.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown account kind {s:?}: codex-oauth, openai-api-key, anthropic-api-key or claude-code"
+                    "unknown account kind {s:?}: codex-oauth, openai-api-key, anthropic-api-key, claude-code or antigravity"
                 )
             })
     }

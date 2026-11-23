@@ -4686,6 +4686,78 @@
         ]
       }
     },
+    "/v1/inference/logins/{id}/code": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "The code Antigravity's page showed after the Google sign-in (or that page's\naddress), for a pending `antigravity` login. Only who started it may.",
+        "operationId": "enter_inference_login_code",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginCode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Handed to the sign-in; poll the login",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceLogin"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/inference/messages": {
       "post": {
         "tags": [
@@ -25030,7 +25102,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`."
+            "description": "`codex-oauth`, `openai-api-key`, `anthropic-api-key`, `claude-code` or `antigravity`."
           },
           "label": {
             "type": "string"
@@ -25134,10 +25206,12 @@
             "$ref": "#/components/schemas/LoginStatus"
           },
           "user_code": {
-            "type": "string"
+            "type": "string",
+            "description": "The code to enter there; empty for `antigravity`, whose page shows a code to paste back."
           },
           "verification_uri": {
-            "type": "string"
+            "type": "string",
+            "description": "Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed."
           }
         }
       },
@@ -25470,7 +25544,7 @@
       },
       "LinkAccount": {
         "type": "object",
-        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one; `claude-code`\ntakes `claude_token` from `claude setup-token`.",
+        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one; `claude-code`\ntakes `claude_token` from `claude setup-token`; `antigravity` starts a\nGoogle sign-in through Antigravity's own CLI, finished with\n`POST /v1/inference/logins/{id}/code`.",
         "required": [
           "kind"
         ],
@@ -25617,6 +25691,18 @@
             "type": "string"
           },
           "state": {
+            "type": "string"
+          }
+        }
+      },
+      "LoginCode": {
+        "type": "object",
+        "description": "`POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after\nthe Google sign-in, or that page's whole address.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
             "type": "string"
           }
         }

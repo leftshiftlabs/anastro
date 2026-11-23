@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { serve } from "@hono/node-server";
 import { Agent } from "undici";
 import { anastrod } from "./anastrod/client";
+import { Antigravity } from "./antigravity";
 import { openSocket } from "./browser";
 import { createApp } from "./app";
 import { Commands } from "./commands";
@@ -55,7 +56,8 @@ const commands = new Commands(sql, host);
 await commands.start();
 host.startRecovery();
 
-const server = serve({ port, hostname: listen, fetch: createApp(host, commands, credential).fetch }, (info) =>
+const antigravity = new Antigravity();
+const server = serve({ port, hostname: listen, fetch: createApp(host, commands, credential, antigravity).fetch }, (info) =>
   console.log(`anastro-agents listening on http://${listen}:${info.port}`),
 ) as Server;
 
@@ -66,6 +68,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     setTimeout(() => server.closeAllConnections(), 5_000).unref();
     await closed;
     await commands.stop();
+    await antigravity.stop();
     // Release the leases: another node takes the threads over at once rather than after they expire.
     await host.stop();
     await sql.end({ timeout: 5 });

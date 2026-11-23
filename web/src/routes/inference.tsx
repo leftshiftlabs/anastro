@@ -453,7 +453,8 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
   };
   const submit = useMutation({
     mutationFn: async (kind: AccountKind) => {
-      const apiKey = kind === "codex-oauth" || kind === "claude-code" ? undefined : key.trim();
+      const signIn = kind === "codex-oauth" || kind === "antigravity";
+      const apiKey = signIn || kind === "claude-code" ? undefined : key.trim();
       const claudeToken = kind === "claude-code" ? key.trim() : undefined;
       if (reauth)
         return call(
@@ -467,7 +468,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
             label: label.trim() || undefined,
             api_key: apiKey,
             claude_token: claudeToken,
-            base_url: kind !== "codex-oauth" && kind !== "claude-code" && baseUrl.trim() ? baseUrl.trim() : undefined,
+            base_url: !signIn && kind !== "claude-code" && baseUrl.trim() ? baseUrl.trim() : undefined,
           },
         }),
       );
@@ -520,7 +521,20 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
             }}
           >
             <DialogPanel>
-              {kind === "codex-oauth" ? (
+              {kind === "antigravity" ? (
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    {reauth
+                      ? "You'll get a new Google sign-in link. The account keeps its ID, and threads using it carry on."
+                      : "You'll get a Google sign-in link. Antigravity's page then shows a code to paste back here. Requests run through Antigravity's own agent and use your plan's limits."}
+                  </p>
+                  {!reauth && (
+                    <Field label="Label" hint="Shown in the model picker.">
+                      <Input aria-label="Label" placeholder="My Antigravity" value={label} onChange={(e) => setLabel(e.target.value)} />
+                    </Field>
+                  )}
+                </>
+              ) : kind === "codex-oauth" ? (
                 <>
                   <p className="text-sm text-muted-foreground">
                     {reauth
@@ -590,14 +604,23 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
               <Button variant="ghost" onClick={onClose}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={submit.isPending || (kind !== "codex-oauth" && !key.trim())}>
+              <Button type="submit" disabled={submit.isPending || (kind !== "codex-oauth" && kind !== "antigravity" && !key.trim())}>
                 {submit.isPending && <Spinner />}
-                {kind === "codex-oauth" ? "Get a code" : reauth ? kind === "claude-code" ? "Replace token" : "Replace key" : "Link account"}
+                {kind === "antigravity" ? "Get a link" : kind === "codex-oauth" ? "Get a code" : reauth ? kind === "claude-code" ? "Replace token" : "Replace key" : "Link account"}
               </Button>
             </DialogFooter>
           </form>
         )}
-        {step.at === "code" && (
+        {step.at === "code" && step.login.kind === "antigravity" && (
+          <GoogleSignIn
+            login={step.login}
+            onLinked={() => linked(step.login.label)}
+            again={() => submit.mutate("antigravity")}
+            busy={submit.isPending}
+            onClose={onClose}
+          />
+        )}
+        {step.at === "code" && step.login.kind !== "antigravity" && (
           <DeviceCode
             login={step.login}
             onLinked={() => linked(step.login.label)}
@@ -729,6 +752,127 @@ function DeviceCode({
         )}
       </DialogFooter>
     </>
+  );
+}
+
+/**
+ * Antigravity's sign-in: its Google link, then the code Antigravity's page shows, pasted back here and handed to the
+ * waiting `agy --login`; polled until it links, expires or fails.
+ */
+function GoogleSignIn({
+  login: started,
+  onLinked,
+  again,
+  busy,
+  onClose,
+}: {
+  login: InferenceLogin;
+  onLinked(): void;
+  again(): void;
+  busy: boolean;
+  onClose(): void;
+}) {
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+  const login = useQuery({
+    ...inferenceLoginQuery(started.id),
+    initialData: started,
+    staleTime: LOGIN_POLL_MS,
+    refetchInterval: (q) => (sent && q.state.data?.status === "pending" ? LOGIN_POLL_MS : false),
+    refetchIntervalInBackground: true,
+  });
+  const enter = useMutation({
+    mutationFn: () => call(api.POST("/v1/inference/logins/{id}/code", { params: { path: { id: started.id } }, body: { code: code.trim() } })),
+    onSuccess: () => setSent(true),
+  });
+  const l = login.data;
+  const done = useRef(onLinked);
+  done.current = onLinked;
+  useEffect(() => {
+    if (l.status === "linked") done.current();
+  }, [l.status]);
+  return (
+    <form
+      className="flex min-h-0 flex-col"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (code.trim()) enter.mutate();
+      }}
+    >
+      <DialogPanel>
+        {l.status === "pending" && (
+          <>
+            <ol className="space-y-4 text-sm">
+              <li className="space-y-2">
+                <p>1. Open this link on any device and sign in with the Google account to use:</p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    render={<a href={l.verification_uri} target="_blank" rel="noreferrer" />}
+                    className="min-w-0 flex-1 justify-start"
+                  >
+                    <ExternalLink /> <span className="truncate">{l.verification_uri}</span>
+                  </Button>
+                  <CopyButton text={l.verification_uri} label="Copy link" />
+                </div>
+              </li>
+              <li className="space-y-2">
+                <p>2. Antigravity's page then shows a code. Paste it, or the page's whole address:</p>
+                <Input
+                  aria-label="Code from Antigravity"
+                  type="password"
+                  autoComplete="off"
+                  font="mono"
+                  placeholder="Code"
+                  value={code}
+                  disabled={sent}
+                  onChange={(e) => setCode(e.target.value)}
+                />
+              </li>
+            </ol>
+            {sent ? (
+              <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
+                <Spinner size="sm" /> Signing in to Antigravity…
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                The link expires at {new Date(l.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Paste the code only
+                here; it works once, and only for this sign-in.
+              </p>
+            )}
+            <ErrorAlert error={enter.error} />
+          </>
+        )}
+        {l.status === "linked" && (
+          <p className="flex items-center gap-2 text-sm" role="status">
+            <CircleCheck className="size-4 text-success" /> Linked.
+          </p>
+        )}
+        {(l.status === "expired" || l.status === "failed") && (
+          <Alert variant={l.status === "expired" ? "warning" : "error"} controlAlignment="first-line">
+            <CircleAlert />
+            <AlertTitle>{l.status === "expired" ? "The sign-in expired before its code was entered" : "Signing in failed"}</AlertTitle>
+            <AlertDescription>{l.detail ?? "Antigravity refused the sign-in."}</AlertDescription>
+          </Alert>
+        )}
+      </DialogPanel>
+      <DialogFooter variant="bare">
+        <Button variant="ghost" onClick={onClose}>
+          {l.status === "pending" ? "Finish later" : "Close"}
+        </Button>
+        {l.status === "pending" && !sent && (
+          <Button type="submit" disabled={!code.trim() || enter.isPending}>
+            {enter.isPending && <Spinner />} Sign in
+          </Button>
+        )}
+        {(l.status === "expired" || l.status === "failed") && (
+          <Button onClick={again} disabled={busy}>
+            {busy && <Spinner />} Get a new link
+          </Button>
+        )}
+      </DialogFooter>
+    </form>
   );
 }
 

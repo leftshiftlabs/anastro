@@ -6,6 +6,7 @@ import type { MiddlewareHandler } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { Approval } from "./approvals";
 import type { Question } from "./questions";
+import { Antigravity, AntigravityError } from "./antigravity";
 import { ClaudeRequest, claudeMessages } from "./claude";
 import { run, type Commands } from "./commands";
 import { HeldElsewhere, HostError, type Host, type HostEvent, type ThreadState } from "./host";
@@ -533,7 +534,7 @@ function credentialMatches(header: string | undefined, credential: string) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export function createApp(host?: Host, commands?: Commands, credential?: string) {
+export function createApp(host?: Host, commands?: Commands, credential?: string, antigravity = new Antigravity()) {
   const app = new OpenAPIHono({
     defaultHook: (result) => {
       if (!result.success) return problem(400, result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
@@ -565,6 +566,38 @@ export function createApp(host?: Host, commands?: Commands, credential?: string)
     const body = ClaudeRequest.safeParse(await c.req.json());
     if (!body.success) return problem(400, "invalid Claude Code Messages request");
     return claudeMessages(body.data, token, c.req.raw.signal);
+  });
+  app.use("/antigravity/*", authenticate);
+  const agyProblem = (e: unknown) => e instanceof AntigravityError
+    ? problem(e.type === "invalid_request_error" ? 400 : e.type === "authentication_error" ? 401 : 503, e.message)
+    : problem(503, e instanceof Error ? e.message : String(e));
+  const agyAccount = (c: { req: { header(name: string): string | undefined } }) => {
+    const credential = c.req.header("anastro-antigravity-credential");
+    const account = c.req.header("anastro-antigravity-account");
+    return credential && account && /^[0-9a-f-]{36}$/.test(account) ? { credential, account } : undefined;
+  };
+  app.post("/antigravity/messages", async (c) => {
+    const who = agyAccount(c);
+    if (!who) return problem(400, "missing Antigravity account or credential");
+    const body = ClaudeRequest.safeParse(await c.req.json());
+    if (!body.success) return problem(400, "invalid Antigravity Messages request");
+    const session = c.req.header("anastro-antigravity-session");
+    return antigravity.messages(body.data, who.account, who.credential, session, c.req.raw.signal);
+  });
+  app.post("/antigravity/models", async (c) => {
+    const who = agyAccount(c);
+    if (!who) return problem(400, "missing Antigravity account or credential");
+    return antigravity.models(who.account, who.credential).then((m) => c.json(m), agyProblem);
+  });
+  app.post("/antigravity/logins", async (c) => antigravity.login().then((l) => c.json(l), agyProblem));
+  app.post("/antigravity/logins/:id", async (c) => {
+    const { code } = await c.req.json().catch(() => ({}));
+    if (typeof code !== "string") return problem(400, "missing code");
+    return antigravity.loginCode(c.req.param("id"), code).then((l) => c.json(l), agyProblem);
+  });
+  app.delete("/antigravity/logins/:id", async (c) => {
+    await antigravity.cancelLogin(c.req.param("id"));
+    return c.body(null, 204);
   });
   const dispatch = commands ?? { dispatch: (c: Parameters<typeof run>[1]) => run(host, c) };
 

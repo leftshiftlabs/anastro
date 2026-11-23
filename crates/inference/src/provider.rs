@@ -38,9 +38,17 @@ impl Dialect {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Credential {
-    ApiKey { key: String },
+    ApiKey {
+        key: String,
+    },
     Codex(CodexTokens),
-    ClaudeCode { token: String },
+    ClaudeCode {
+        token: String,
+    },
+    /// The sign-in file Antigravity's own `agy --login` wrote.
+    Antigravity {
+        token: String,
+    },
 }
 
 impl std::fmt::Debug for Credential {
@@ -49,6 +57,7 @@ impl std::fmt::Debug for Credential {
             Self::ApiKey { .. } => f.write_str("ApiKey(..)"),
             Self::Codex(t) => t.fmt(f),
             Self::ClaudeCode { .. } => f.write_str("ClaudeCode(..)"),
+            Self::Antigravity { .. } => f.write_str("Antigravity(..)"),
         }
     }
 }
@@ -288,7 +297,7 @@ pub fn models_request(
 /// (`anastroctl inference account test`).
 pub fn test_request(kind: AccountKind, model: &str) -> (Dialect, Value) {
     match kind {
-        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => (
+        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode | AccountKind::Antigravity => (
             Dialect::Messages,
             json!({ "model": model, "max_tokens": 1, "stream": true,
                     "messages": [{ "role": "user", "content": "ping" }] }),
@@ -308,6 +317,7 @@ pub fn default_test_model(kind: AccountKind, codex: &CodexConfig) -> String {
         AccountKind::CodexOauth => codex.models.first().cloned().unwrap_or_default(),
         AccountKind::OpenaiApiKey => "gpt-5-mini".into(),
         AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => "claude-haiku-4-5".into(),
+        AccountKind::Antigravity => "gemini-3.8-flash".into(),
     }
 }
 

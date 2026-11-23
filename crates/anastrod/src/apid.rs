@@ -282,7 +282,7 @@ fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::I
         );
     }
     if let Some(url) = &args.agents_url {
-        inf = inf.with_claude(anastro_agents_client::Client::new(
+        inf = inf.with_agents(anastro_agents_client::Client::new(
             url,
             args.agents_token.as_deref().expect("required by clap"),
         ));

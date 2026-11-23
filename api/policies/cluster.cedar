@@ -458,6 +458,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"enroll_device", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("enter_inference_login_code:authenticated")
+permit (principal, action == Action::"enter_inference_login_code", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("flag_assistant_review:authenticated")
 permit (principal, action == Action::"flag_assistant_review", resource)
 when { principal is User || principal is ServiceAccount };

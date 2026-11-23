@@ -448,11 +448,14 @@ pub struct Login {
     pub detail: Option<String>,
     pub started_by: Option<Uuid>,
     pub expires_at: OffsetDateTime,
+    /// Where to sign in, when it isn't the kind's fixed page (Antigravity's Google link).
+    pub verification_uri: Option<String>,
 }
 
 macro_rules! login {
     () => {
-        "id, org_id, account_id, kind, label, user_code, status, detail, started_by, expires_at"
+        "id, org_id, account_id, kind, label, user_code, status, detail, started_by, expires_at, \
+         verification_uri"
     };
 }
 
@@ -466,11 +469,12 @@ pub async fn create_login(
     user_code: &str,
     started_by: Uuid,
     expires_at: OffsetDateTime,
+    verification_uri: Option<&str>,
 ) -> Result<Login, sqlx::Error> {
     let mut conn = db.write().await?;
     sqlx::query_as(concat!(
         "insert into inference.logins (id, org_id, account_id, kind, label, user_code, started_by, \
-         expires_at) values ($1, $2, $3, $4, $5, $6, $7, $8) returning ",
+         expires_at, verification_uri) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning ",
         login!(),
         ""
     ))
@@ -482,6 +486,7 @@ pub async fn create_login(
     .bind(user_code)
     .bind(started_by)
     .bind(expires_at)
+    .bind(verification_uri)
     .fetch_one(&mut *conn)
     .await
 }
@@ -493,7 +498,7 @@ pub async fn get_login(db: &Db, id: Uuid) -> Result<Option<Login>, sqlx::Error> 
     sqlx::query_as(
         "select id, org_id, account_id, kind, label, user_code, \
          case when status = 'pending' and expires_at <= now() then 'expired' else status end as status, \
-         detail, started_by, expires_at from inference.logins where id = $1",
+         detail, started_by, expires_at, verification_uri from inference.logins where id = $1",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -519,6 +524,32 @@ pub async fn finish_login(
     .execute(&mut *conn)
     .await
     .map(drop)
+}
+
+/// Leave the code a user pasted for a pending login, for the node holding it.
+pub async fn set_login_code(db: &Db, id: Uuid, code: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let r = sqlx::query(
+        "update inference.logins set code = $2 \
+         where id = $1 and status = 'pending' and expires_at > now()",
+    )
+    .bind(id)
+    .bind(code)
+    .execute(&mut *conn)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Take a login's pasted code, once: it's cleared as it's read.
+pub async fn take_login_code(db: &Db, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_scalar(
+        "with c as (select id, code from inference.logins where id = $1 and code is not null for update) \
+         update inference.logins l set code = null from c where l.id = c.id returning c.code",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]

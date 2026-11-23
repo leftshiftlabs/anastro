@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anastro_api_types::Problem;
 use anastro_api_types::inference::{
     CreateToken, GatewayToken, InferenceAccount, InferenceLogin, IssuedToken, LinkAccount,
-    LinkOutcome, LoginStatus, Reauth, TestAccount, TestResult, UpdateAccount,
+    LinkOutcome, LoginCode, LoginStatus, Reauth, TestAccount, TestResult, UpdateAccount,
 };
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Login, NewAccount, Profile};
@@ -37,6 +37,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(test_account))
         .routes(routes!(set_default_account))
         .routes(routes!(get_login))
+        .routes(routes!(login_code))
         .routes(routes!(list_tokens, create_token))
         .routes(routes!(revoke_token))
 }
@@ -178,6 +179,7 @@ fn default_label(kind: AccountKind) -> &'static str {
         AccountKind::OpenaiApiKey => "OpenAI",
         AccountKind::AnthropicApiKey => "Anthropic",
         AccountKind::ClaudeCode => "Claude Code",
+        AccountKind::Antigravity => "Antigravity",
     }
 }
 
@@ -252,8 +254,22 @@ async fn link_account(
         linked_by: Some(user),
     };
     let (profile, base_url, cred) = match kind {
+        AccountKind::Antigravity => {
+            if req.api_key.is_some()
+                || req.base_url.is_some()
+                || req.codex_auth.is_some()
+                || req.claude_token.is_some()
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "antigravity accounts sign in with Google; they take no credentials",
+                ));
+            }
+            let login = start_antigravity_login(&inf, &db, org, None, &label, user).await?;
+            return Ok((StatusCode::ACCEPTED, Json(LinkOutcome::Pending { login })));
+        }
         AccountKind::ClaudeCode => {
-            if inf.claude.is_none() {
+            if inf.agents.is_none() {
                 return Err(ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Claude Code needs the agents sidecar",
@@ -320,7 +336,9 @@ fn login_view(inf: &Inference, l: Login) -> InferenceLogin {
             "failed" => LoginStatus::Failed,
             _ => LoginStatus::Pending,
         },
-        verification_uri: inf.codex.verification_uri(),
+        verification_uri: l
+            .verification_uri
+            .unwrap_or_else(|| inf.codex.verification_uri()),
         user_code: l.user_code,
         expires_at: l.expires_at,
         detail: l.detail,
@@ -351,6 +369,7 @@ async fn start_login(
         &code.user_code,
         user,
         expires_at,
+        None,
     )
     .await?;
     tokio::spawn(poll_login(inf.clone(), db.clone(), login.clone(), code));
@@ -395,8 +414,23 @@ async fn link_login(
     login: &Login,
     tokens: CodexTokens,
 ) -> Result<(), sqlx::Error> {
-    let profile = profile_of(&tokens);
-    let cred = Credential::Codex(tokens);
+    link_credential(
+        inf,
+        db,
+        login,
+        profile_of(&tokens),
+        Credential::Codex(tokens),
+    )
+    .await
+}
+
+async fn link_credential(
+    inf: &Inference,
+    db: &Db,
+    login: &Login,
+    profile: Profile,
+    cred: Credential,
+) -> Result<(), sqlx::Error> {
     let org = login.org_id;
     let account = match login.account_id {
         Some(id) => store::reauth_account(db, id, profile, login.started_by, |v| {
@@ -425,7 +459,7 @@ async fn link_login(
     };
     match account {
         Some(id) => {
-            tracing::info!(login = %login.id, account = %id, "linked a ChatGPT login");
+            tracing::info!(login = %login.id, account = %id, kind = %login.kind, "linked a login");
             store::finish_login(db, login.id, "linked", None, Some(id)).await
         }
         None => {
@@ -439,6 +473,175 @@ async fn link_login(
             .await
         }
     }
+}
+
+/// How long an Antigravity sign-in waits for its code.
+const ANTIGRAVITY_LOGIN_TTL: time::Duration = time::Duration::minutes(15);
+
+/// Start Antigravity's own sign-in (`agy --login`) in this node's agents sidecar
+/// (§17.2). Its Google link goes to the user; the code Antigravity's page then
+/// shows comes back through `POST /v1/inference/logins/{id}/code` on any node,
+/// and this node hands it to the waiting process.
+async fn start_antigravity_login(
+    inf: &Arc<Inference>,
+    db: &Db,
+    org: Uuid,
+    account: Option<Uuid>,
+    label: &str,
+    user: Uuid,
+) -> Result<InferenceLogin, ApiError> {
+    let sidecar = inf.agents.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Antigravity needs the agents sidecar",
+        )
+    })?;
+    let started = sidecar
+        .antigravity_login()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let (Some(handle), Some(url)) = (started["id"].as_str(), started["url"].as_str()) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the agents sidecar started no Antigravity sign-in",
+        ));
+    };
+    let expires_at = OffsetDateTime::now_utc() + ANTIGRAVITY_LOGIN_TTL;
+    let login = store::create_login(
+        db,
+        org,
+        account,
+        AccountKind::Antigravity.as_str(),
+        label,
+        "",
+        user,
+        expires_at,
+        Some(url),
+    )
+    .await?;
+    tokio::spawn(wait_antigravity_login(
+        inf.clone(),
+        db.clone(),
+        sidecar,
+        login.clone(),
+        handle.to_owned(),
+    ));
+    Ok(login_view(inf, login))
+}
+
+async fn wait_antigravity_login(
+    inf: Arc<Inference>,
+    db: Db,
+    sidecar: anastro_agents_client::Client,
+    login: Login,
+    handle: String,
+) {
+    let outcome = loop {
+        if OffsetDateTime::now_utc() >= login.expires_at {
+            let _ = sidecar.antigravity_login_cancel(&handle).await;
+            break Err((
+                "expired",
+                "the code from Antigravity's page wasn't entered in time".to_owned(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let code = match store::take_login_code(&db, login.id).await {
+            Ok(Some(code)) => code,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(login = %login.id, error = %e, "reading an Antigravity sign-in");
+                continue;
+            }
+        };
+        match sidecar.antigravity_login_code(&handle, &code).await {
+            Ok(v) => match v["credential"].as_str() {
+                Some(token) => {
+                    break Ok((
+                        Profile {
+                            plan: v["plan"].as_str().map(str::to_owned),
+                            email: v["email"].as_str().map(str::to_owned),
+                            ..Default::default()
+                        },
+                        Credential::Antigravity {
+                            token: token.to_owned(),
+                        },
+                    ));
+                }
+                None => break Err(("failed", "Antigravity returned no sign-in".to_owned())),
+            },
+            Err(anastro_agents_client::Error::Status {
+                problem: Some(p), ..
+            }) => {
+                break Err((
+                    "failed",
+                    p.detail
+                        .unwrap_or_else(|| "Antigravity couldn't sign in".into()),
+                ));
+            }
+            Err(e) => break Err(("failed", e.to_string())),
+        }
+    };
+    let result = match outcome {
+        Ok((profile, cred)) => link_credential(&inf, &db, &login, profile, cred).await,
+        Err((status, detail)) => store::finish_login(&db, login.id, status, Some(&detail), None)
+            .await
+            .map(drop),
+    };
+    if let Err(e) = result {
+        tracing::error!(login = %login.id, error = %e, "finishing an Antigravity sign-in");
+    }
+}
+
+/// The code Antigravity's page showed after the Google sign-in (or that page's
+/// address), for a pending `antigravity` login. Only who started it may.
+#[utoipa::path(
+    post,
+    path = "/v1/inference/logins/{id}/code",
+    tag = "inference",
+    operation_id = "enter_inference_login_code",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    request_body = LoginCode,
+    responses(
+        (status = 202, description = "Handed to the sign-in; poll the login", body = InferenceLogin),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, body = Problem),
+    )
+)]
+async fn login_code(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<LoginCode>,
+) -> Result<(StatusCode, Json<InferenceLogin>), ApiError> {
+    let (inf, db) = shared(&state)?;
+    let user = user_of(&principal)?;
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "no such login");
+    let login = store::get_login(&db, id).await?.ok_or_else(missing)?;
+    if login.started_by != Some(user) {
+        return Err(missing());
+    }
+    if login.kind != AccountKind::Antigravity.as_str() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only Antigravity sign-ins take a code",
+        ));
+    }
+    let code = req.code.trim();
+    if code.is_empty() || code.len() > 4096 || !code.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "paste the code from Antigravity's page, or that page's whole address",
+        ));
+    }
+    if !store::set_login_code(&db, id, code).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this sign-in has finished or expired; start again",
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(login_view(&inf, login))))
 }
 
 /// A device-code login's progress.
@@ -589,6 +792,12 @@ async fn reauth_account(
     let user = user_of(&principal)?;
     let account = managed(&db, user, id).await?;
     let (profile, cred) = match kind_of(&account) {
+        AccountKind::Antigravity => {
+            let login =
+                start_antigravity_login(&inf, &db, account.org_id, Some(id), &account.label, user)
+                    .await?;
+            return Ok((StatusCode::ACCEPTED, Json(LinkOutcome::Pending { login })));
+        }
         AccountKind::ClaudeCode => (
             Profile::default(),
             claude_credential(req.claude_token.as_deref())?,
@@ -688,30 +897,30 @@ async fn test_account(
     let (dialect, body) = provider::test_request(kind, &model);
     let started = std::time::Instant::now();
     let session = Uuid::now_v7().to_string();
-    let detail = match super::gateway::send(&inf, &db, &account, dialect, body, &[], &session).await
-    {
-        Err(r) => Some(r.detail),
-        Ok((resp, _)) if !resp.status().is_success() => {
-            let status = resp.status();
-            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-            Some(format!(
-                "provider answered {status}: {}",
-                body["error"]["message"].as_str().unwrap_or("no detail")
-            ))
-        }
-        Ok((resp, _)) => {
-            let mut meter = Meter::new(dialect, false);
-            let mut stream = resp.bytes_stream();
-            while let Some(Ok(chunk)) = stream.next().await {
-                meter.feed(&chunk);
+    let detail =
+        match super::gateway::send(&inf, &db, &account, dialect, body, &[], &session, None).await {
+            Err(r) => Some(r.detail),
+            Ok((resp, _)) if !resp.status().is_success() => {
+                let status = resp.status();
+                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                Some(format!(
+                    "provider answered {status}: {}",
+                    body["error"]["message"].as_str().unwrap_or("no detail")
+                ))
             }
-            match (meter.completed, meter.error) {
-                (true, _) => None,
-                (false, Some(e)) => Some(e),
-                (false, None) => Some("the stream ended before the response completed".into()),
+            Ok((resp, _)) => {
+                let mut meter = Meter::new(dialect, false);
+                let mut stream = resp.bytes_stream();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    meter.feed(&chunk);
+                }
+                match (meter.completed, meter.error) {
+                    (true, _) => None,
+                    (false, Some(e)) => Some(e),
+                    (false, None) => Some("the stream ended before the response completed".into()),
+                }
             }
-        }
-    };
+        };
     let account = store::get_account(&db, id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such inference account"))?;

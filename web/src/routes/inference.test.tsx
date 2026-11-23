@@ -270,6 +270,43 @@ test("links a Claude subscription using a masked setup token", async () => {
   expect(api.find("POST", "/v1/inference/accounts")[0].body).toEqual({ kind: "claude-code", org: "o2", label: "My Claude", claude_token: "sk-ant-oat01-test-subscription" });
 });
 
+test("links an Antigravity plan by its Google sign-in and the code pasted back", async () => {
+  inAcme();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const google = "https://accounts.google.com/o/oauth2/auth?client_id=x&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s";
+  const pending = login({ kind: "antigravity", label: "My Antigravity", verification_uri: google, user_code: "" });
+  let status: InferenceLogin["status"] = "pending";
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts": () =>
+      new Response(JSON.stringify({ state: "pending", login: pending }), { status: 202, headers: { "content-type": "application/json" } }),
+    "POST /v1/inference/logins/:id/code": () => {
+      status = "linked";
+      return new Response(JSON.stringify(pending), { status: 202, headers: { "content-type": "application/json" } });
+    },
+    "GET /v1/inference/logins/:id": () => ({ ...pending, status, account: "a9" }),
+  });
+  renderApp("/settings/inference");
+  fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Antigravity/ }));
+  expect(screen.queryByLabelText("API key")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "My Antigravity" } });
+  fireEvent.click(screen.getByRole("button", { name: "Get a link" }));
+  const link = await screen.findByRole("link", { name: new RegExp("accounts.google.com") });
+  expect(link).toHaveAttribute("href", google);
+  expect(api.find("POST", "/v1/inference/accounts")[0].body).toEqual({ kind: "antigravity", org: "o2", label: "My Antigravity" });
+  const code = screen.getByLabelText("Code from Antigravity");
+  expect(code).toHaveAttribute("type", "password");
+  expect(screen.getByRole("button", { name: "Sign in" })).toBeDisabled();
+  fireEvent.change(code, { target: { value: " 4/0Abc-def " } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  await waitFor(() => expect(api.find("POST", "/v1/inference/logins/l1/code")[0]?.body).toEqual({ code: "4/0Abc-def" }));
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  expect(await screen.findByText(/My Antigravity is linked/)).toBeInTheDocument();
+});
+
 test("a phone can reach Claude subscription setup from the settings menu", async () => {
   vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
     matches: query === "(max-width: 767px)" || query === "(max-width: 980px)",

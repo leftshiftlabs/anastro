@@ -24,6 +24,7 @@ use uuid::Uuid;
 const ANTHROPIC_KEY: &str = "sk-ant-test-0123456789";
 const OPENAI_KEY: &str = "sk-openai-test-0123456789";
 const CLAUDE_TOKEN: &str = "sk-ant-oat01-test-subscription-0123456789";
+const AGY_REFRESH: &str = "agy-refresh-token-0123456789";
 const SIDECAR_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 /// What the fake provider saw and how it behaves.
@@ -147,6 +148,78 @@ async fn claude(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> 
     } else {
         Json(json!({"type":"message","model":v["model"],"content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":12,"output_tokens":3}})).into_response()
     }
+}
+
+fn agy_credential() -> String {
+    json!({ "token": { "access_token": "at", "refresh_token": AGY_REFRESH }, "id_token_email": "g@example.com" })
+        .to_string()
+}
+
+async fn antigravity_messages(
+    State(fake): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    assert_eq!(
+        header(&headers, "authorization"),
+        format!("Bearer {SIDECAR_TOKEN}")
+    );
+    assert!(header(&headers, "anastro-antigravity-credential").contains(AGY_REFRESH));
+    let v = record(&fake, "/antigravity/messages", &headers, &body).await;
+    if v["stream"] == true {
+        events(&[
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_read_input_tokens":5,"output_tokens":4}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])
+    } else {
+        Json(json!({"type":"message","model":v["model"],"content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":20,"output_tokens":4}})).into_response()
+    }
+}
+
+async fn antigravity_models(
+    State(fake): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    assert!(header(&headers, "anastro-antigravity-credential").contains(AGY_REFRESH));
+    record(&fake, "/antigravity/models", &headers, &body).await;
+    Json(json!({ "plan": "Google AI Pro", "models": [
+        { "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "efforts": ["low", "high"] },
+        { "id": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)", "efforts": [] },
+    ] }))
+    .into_response()
+}
+
+async fn antigravity_login(
+    State(fake): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    record(&fake, "/antigravity/logins", &headers, &body).await;
+    Json(json!({ "id": "h1", "url": "https://accounts.google.com/o/oauth2/auth?client_id=c&state=s" })).into_response()
+}
+
+async fn antigravity_login_code(
+    State(fake): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let v = record(&fake, "/antigravity/logins/h1", &headers, &body).await;
+    if v["code"] != "good-code" {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "title": "Unauthorized", "status": 401, "detail": "couldn't log in: Malformed auth code." })),
+        )
+            .into_response();
+    }
+    Json(json!({ "credential": agy_credential(), "plan": "Google AI Pro", "email": "g@example.com" })).into_response()
 }
 
 use axum::Json;
@@ -295,6 +368,10 @@ async fn fake_provider() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/messages", post(anthropic))
         .route("/claude/messages", post(claude))
+        .route("/antigravity/messages", post(antigravity_messages))
+        .route("/antigravity/models", post(antigravity_models))
+        .route("/antigravity/logins", post(antigravity_login))
+        .route("/antigravity/logins/{id}", post(antigravity_login_code))
         .route("/v1/responses", post(openai_responses))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/models", get(openai_models))
@@ -332,7 +409,7 @@ impl Cluster {
             .map(|_| {
                 Arc::new(
                     Inference::new(kek.clone(), signer.clone())
-                        .with_claude(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
+                        .with_agents(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
                         .with_codex(codex.clone())
                         .with_http_base_urls(true),
                 )
@@ -724,6 +801,191 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+async fn login_settles(c: &Cluster, key: EndpointId, id: &str) -> Value {
+    for _ in 0..50 {
+        let (status, login) = c
+            .call(
+                Method::GET,
+                &format!("/v1/inference/logins/{id}"),
+                Some(key),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{login}");
+        if login["status"] != "pending" {
+            return login;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("the login stayed pending");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn antigravity_signs_in_through_the_sidecar_and_runs_there(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 2).await;
+    let owner = user(&pool, "agy-owner").await;
+    let other = user(&pool, "agy-admin").await;
+    org(&pool, "agy-org", &[(&owner, "owner"), (&other, "admin")]).await;
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({"org":"agy-org","kind":"antigravity","api_key":"k"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A wrong code fails the sign-in with what Antigravity said.
+    let (status, started) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({"org":"agy-org","kind":"antigravity","label":"My Antigravity"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let login = &started["login"];
+    assert_eq!(
+        login["verification_uri"],
+        "https://accounts.google.com/o/oauth2/auth?client_id=c&state=s"
+    );
+    assert_eq!(login["user_code"], "");
+    let id = login["id"].as_str().unwrap();
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/logins/{id}/code"),
+            Some(other.key),
+            Some(json!({"code":"good-code"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "only who started it enters the code"
+    );
+    let (status, _, _) = c
+        .call_on(
+            1,
+            Method::POST,
+            &format!("/v1/inference/logins/{id}/code"),
+            Some(owner.key),
+            &[],
+            Some(json!({"code":"wrong"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let failed = login_settles(&c, owner.key, id).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["detail"], "couldn't log in: Malformed auth code.");
+
+    // The code can arrive at any node; the one holding the sign-in takes it.
+    let (_, started) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({"org":"agy-org","kind":"antigravity","label":"My Antigravity"})),
+        )
+        .await;
+    let id = started["login"]["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = c
+        .call_on(
+            1,
+            Method::POST,
+            &format!("/v1/inference/logins/{id}/code"),
+            Some(owner.key),
+            &[],
+            Some(json!({"code":" good-code "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let linked = login_settles(&c, owner.key, &id).await;
+    assert_eq!(linked["status"], "linked", "{linked}");
+    let account = linked["account"].as_str().unwrap().to_owned();
+    let (code,): (Option<String>,) =
+        sqlx::query_as("select code from inference.logins where id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(code, None, "the code is cleared once taken");
+    let (status, shown) = c
+        .call(
+            Method::GET,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["kind"], "antigravity");
+    assert_eq!(shown["plan"], "Google AI Pro");
+    assert_eq!(shown["email"], "g@example.com");
+    let (ciphertext,): (Vec<u8>,) =
+        sqlx::query_as("select ciphertext from inference.credentials where account_id = $1")
+            .bind(account.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !ciphertext
+            .windows(AGY_REFRESH.len())
+            .any(|w| w == AGY_REFRESH.as_bytes())
+    );
+
+    let (status, models) = c
+        .call(
+            Method::GET,
+            "/v1/inference/models?org=agy-org",
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    let flash = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["account_kind"] == "antigravity" && m["id"] == "gemini-3.8-flash")
+        .expect("listed");
+    assert_eq!(flash["capabilities"]["efforts"], json!(["low", "high"]));
+    assert_eq!(flash["capabilities"]["default_effort"], "high");
+
+    let (status, headers, response) = c.call_on(0, Method::POST, "/v1/inference/messages", Some(owner.key), &[("anastro-org", "agy-org"), ("anastro-account", &account)],
+        Some(json!({"model":"gemini-3.8-flash","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"ping"}]}))).await;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    assert_eq!(header(&headers, "content-type"), "text/event-stream");
+    assert!(
+        sse_events(&response)
+            .iter()
+            .any(|e| e.event == "message_stop")
+    );
+    let calls = c.upstream("/antigravity/messages");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(header(&calls[0].0, "anastro-antigravity-account"), account);
+    assert_eq!(
+        header(&calls[0].0, "anastro-antigravity-session"),
+        "",
+        "a personal call has no thread session"
+    );
+    let usage = c.usage(1).await;
+    assert_eq!((usage[0].1, usage[0].2, usage[0].3.as_str()), (25, 4, "ok"));
+
+    let (status, again) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{account}/reauth"),
+            Some(owner.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["login"]["account"], account);
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

@@ -1,5 +1,6 @@
-// T3 Code's provider icons (MIT; see THIRD_PARTY_NOTICES.md): Icons.tsx's OpenAI and ClaudeAI marks, by account kind.
-import type { SVGProps } from "react";
+// T3 Code's provider icons (MIT; see THIRD_PARTY_NOTICES.md): Icons.tsx's OpenAI and ClaudeAI marks, and its
+// marketing site's Antigravity mark, by account kind.
+import { useId, type SVGProps } from "react";
 import { cn } from "@/lib/utils";
 
 function OpenAI({ className, ...props }: SVGProps<SVGSVGElement>) {
@@ -22,8 +23,28 @@ function ClaudeAI({ className, ...props }: SVGProps<SVGSVGElement>) {
   );
 }
 
+function Antigravity({ className, ...props }: SVGProps<SVGSVGElement>) {
+  const id = useId();
+  return (
+    <svg {...props} viewBox="0 0 24 24" className={className}>
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#3186ff" />
+          <stop offset="0.5" stopColor="#4fa0ff" />
+          <stop offset="1" stopColor="#ff4641" />
+        </linearGradient>
+      </defs>
+      <path
+        fill={`url(#${id})`}
+        d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"
+      />
+    </svg>
+  );
+}
+
 /** An inference account's mark: OpenAI's for Codex and OpenAI keys, Claude's for Anthropic's, else its label's initial. */
 export function ProviderIcon({ kind, label, className }: { kind: string; label: string; className?: string }) {
+  if (kind === "antigravity") return <Antigravity aria-hidden className={cn("size-4 shrink-0", className)} />;
   if (kind.startsWith("anthropic") || kind === "claude-code") return <ClaudeAI aria-hidden className={cn("size-4 shrink-0", className)} />;
   if (kind.startsWith("codex") || kind.startsWith("openai"))
     return <OpenAI aria-hidden className={cn("size-4 shrink-0 text-black dark:text-white", className)} />;

@@ -43,6 +43,83 @@ impl Client {
             .await?)
     }
 
+    /// Run a Messages generation through Antigravity's own agent (`agy acp`).
+    /// `credential` is the sign-in `agy --login` wrote, as one line of JSON;
+    /// `session` names a thread, whose native session carries on between requests.
+    pub async fn antigravity_messages(
+        &self,
+        credential: &str,
+        account: uuid::Uuid,
+        session: Option<&str>,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, Error> {
+        let mut req = self
+            .http
+            .post(format!("{}/antigravity/messages", self.base))
+            .bearer_auth(&self.token)
+            .header("anastro-antigravity-credential", credential)
+            .header("anastro-antigravity-account", account.to_string());
+        if let Some(session) = session {
+            req = req.header("anastro-antigravity-session", session);
+        }
+        Ok(req.json(body).send().await?)
+    }
+
+    /// The models an Antigravity account offers, as its agent lists them:
+    /// `{"plan": .., "models": [{"id", "name", "efforts": [..]}]}`.
+    pub async fn antigravity_models(
+        &self,
+        credential: &str,
+        account: uuid::Uuid,
+    ) -> Result<serde_json::Value, Error> {
+        let res = self
+            .http
+            .post(format!("{}/antigravity/models", self.base))
+            .bearer_auth(&self.token)
+            .header("anastro-antigravity-credential", credential)
+            .header("anastro-antigravity-account", account.to_string())
+            .send()
+            .await?;
+        Ok(check(res).await?.json().await?)
+    }
+
+    /// Start `agy --login` on this node: `{"id", "url"}`, the Google link to open.
+    pub async fn antigravity_login(&self) -> Result<serde_json::Value, Error> {
+        let res = self
+            .http
+            .post(format!("{}/antigravity/logins", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        Ok(check(res).await?.json().await?)
+    }
+
+    /// Give a login the code Antigravity's page showed: `{"credential", "plan"}` once it signs in.
+    pub async fn antigravity_login_code(
+        &self,
+        id: &str,
+        code: &str,
+    ) -> Result<serde_json::Value, Error> {
+        let res = self
+            .http
+            .post(format!("{}/antigravity/logins/{id}", self.base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await?;
+        Ok(check(res).await?.json().await?)
+    }
+
+    pub async fn antigravity_login_cancel(&self, id: &str) -> Result<(), Error> {
+        let res = self
+            .http
+            .delete(format!("{}/antigravity/logins/{id}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        check(res).await.map(drop)
+    }
+
     /// `base` is the sidecar's URL, `http://127.0.0.1:7445` by default.
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
         let token = token.into();

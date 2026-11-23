@@ -867,11 +867,12 @@ pub struct Inference {
 }
 
 /// The account kinds the gateway serves (§17.1).
-pub const INFERENCE_KINDS: [&str; 4] = [
+pub const INFERENCE_KINDS: [&str; 5] = [
     "codex-oauth",
     "openai-api-key",
     "anthropic-api-key",
     "claude-code",
+    "antigravity",
 ];
 
 impl Inference {

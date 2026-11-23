@@ -1,7 +1,7 @@
 // Inference accounts as the UI shows them (§17.1–§17.2).
 import type { AccountStatus, InferenceAccount, UsageEntry } from "@/api/types";
 
-export type AccountKind = "codex-oauth" | "openai-api-key" | "anthropic-api-key" | "claude-code";
+export type AccountKind = "codex-oauth" | "openai-api-key" | "anthropic-api-key" | "claude-code" | "antigravity";
 
 export const kinds: { kind: AccountKind; name: string; description: string }[] = [
   {
@@ -13,6 +13,11 @@ export const kinds: { kind: AccountKind; name: string; description: string }[] =
     kind: "claude-code",
     name: "Claude Code subscription",
     description: "Use your Claude Pro or Max plan through Claude Code with a token from claude setup-token.",
+  },
+  {
+    kind: "antigravity",
+    name: "Antigravity",
+    description: "Use a Google account's Antigravity plan through Antigravity's own agent: sign in with Google, then paste back a code.",
   },
   {
     kind: "openai-api-key",

@@ -1426,6 +1426,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inference/logins/{id}/code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The code Antigravity's page showed after the Google sign-in (or that page's
+         *     address), for a pending `antigravity` login. Only who started it may.
+         */
+        post: operations["enter_inference_login_code"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/messages": {
         parameters: {
             query?: never;
@@ -6938,7 +6958,7 @@ export interface components {
             email?: string | null;
             /** Format: uuid */
             id: string;
-            /** @description `codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`. */
+            /** @description `codex-oauth`, `openai-api-key`, `anthropic-api-key`, `claude-code` or `antigravity`. */
             kind: string;
             label: string;
             /** Format: date-time */
@@ -6977,7 +6997,9 @@ export interface components {
             /** Format: uuid */
             org: string;
             status: components["schemas"]["LoginStatus"];
+            /** @description The code to enter there; empty for `antigravity`, whose page shows a code to paste back. */
             user_code: string;
+            /** @description Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed. */
             verification_uri: string;
         };
         InstallUrl: {
@@ -7098,7 +7120,9 @@ export interface components {
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
          *     starts a device-code login unless `codex_auth` imports one; `claude-code`
-         *     takes `claude_token` from `claude setup-token`.
+         *     takes `claude_token` from `claude setup-token`; `antigravity` starts a
+         *     Google sign-in through Antigravity's own CLI, finished with
+         *     `POST /v1/inference/logins/{id}/code`.
          */
         LinkAccount: {
             api_key?: string | null;
@@ -7147,6 +7171,13 @@ export interface components {
         LinkUser: {
             code: string;
             state: string;
+        };
+        /**
+         * @description `POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after
+         *     the Google sign-in, or that page's whole address.
+         */
+        LoginCode: {
+            code: string;
         };
         /** @enum {string} */
         LoginStatus: "pending" | "linked" | "expired" | "failed";
@@ -13026,6 +13057,56 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    enter_inference_login_code: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginCode"];
+            };
+        };
+        responses: {
+            /** @description Handed to the sign-in; poll the login */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceLogin"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
