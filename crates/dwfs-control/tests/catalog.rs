@@ -914,6 +914,101 @@ async fn leases_epochs_and_the_head_cas(pool: PgPool) {
     assert_eq!(a2.epoch, 4);
 }
 
+/// A seal from an earlier epoch, committed under `lease`.
+async fn commit_sealed_at(
+    db: &Db,
+    store: &MemoryStore,
+    lease: &catalog::Lease,
+    sealed_at: i64,
+    parent: Option<&dwfs_control::ids::SnapshotId>,
+    added: u32,
+) -> Result<CommitOutcome, Error> {
+    let (id, bytes) = snapshot_object(parent, sealed_at, &[oid(added)], &[], &[]);
+    let key = dwfs_control::ids::snapshot_key(lease.org, &id);
+    store.insert_at(&key, bytes, long_ago());
+    let mut conn = db.write().await.unwrap();
+    catalog::commit_snapshot(
+        &mut conn,
+        &lease.runner,
+        &catalog::Commit {
+            lease: lease.id,
+            expected_parent: parent.cloned(),
+            epoch: lease.epoch,
+            snapshot: id,
+            manifest_key: key,
+            format_version: "1.0".into(),
+        },
+        store,
+        None,
+    )
+    .await
+    .map(|r| r.outcome)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_runner_commits_its_own_seals_from_an_earlier_lease(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a", "b"]).await;
+    let a1 = acquire(&db, "a", ws.branch).await.unwrap();
+    let (s1, out) = commit(&db, &store, &a1, None, &[oid(1)], &[]).await;
+    assert_eq!(out, CommitOutcome::Ok);
+
+    // Sealed at epoch 1 with the control plane down; the runner comes back
+    // under a new lease of its own.
+    let a2 = acquire(&db, "a", ws.branch).await.unwrap();
+    assert_eq!(a2.epoch, 2);
+    assert_eq!(
+        commit_sealed_at(&db, &store, &a2, 1, Some(&s1), 2).await.unwrap(),
+        CommitOutcome::Ok
+    );
+    let head = {
+        let mut conn = db.write().await.unwrap();
+        let head = catalog::get_branch(&mut conn, ws.branch).await.unwrap().head.unwrap();
+        assert_eq!(catalog::get_snapshot(&mut conn, &head).await.unwrap().epoch, 1);
+        head
+    };
+    // And uploads it under that lease, after the head it started from.
+    portable(&db, &store, &a2, &s1).await;
+    portable(&db, &store, &a2, &head).await;
+
+    // Not across a fence.
+    catalog::fence_branch(&mut db.write().await.unwrap(), ws.branch)
+        .await
+        .unwrap();
+    let a4 = acquire(&db, "a", ws.branch).await.unwrap();
+    assert_eq!(a4.epoch, 4);
+    assert!(matches!(
+        commit_sealed_at(&db, &store, &a4, 2, Some(&head), 3).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Nor across another runner's lease.
+    catalog::release_lease(&mut db.write().await.unwrap(), "a", a4.id)
+        .await
+        .unwrap();
+    let b = acquire(&db, "b", ws.branch).await.unwrap();
+    catalog::release_lease(&mut db.write().await.unwrap(), "b", b.id)
+        .await
+        .unwrap();
+    let a6 = acquire(&db, "a", ws.branch).await.unwrap();
+    assert_eq!(a6.epoch, 6);
+    assert!(matches!(
+        commit_sealed_at(&db, &store, &a6, 4, Some(&head), 4).await,
+        Err(Error::Invalid(_))
+    ));
+    // Nor from a later epoch than the lease's.
+    assert!(matches!(
+        commit_sealed_at(&db, &store, &a6, 7, Some(&head), 5).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        commit_sealed_at(&db, &store, &a6, 6, Some(&head), 6).await.unwrap(),
+        CommitOutcome::Ok
+    );
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn forced_moves_resume_at_the_last_portable_snapshot(pool: PgPool) {
     let db = Db::from(pool);

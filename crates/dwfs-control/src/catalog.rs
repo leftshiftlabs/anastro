@@ -1131,6 +1131,30 @@ async fn verify_snapshot_object(
     Ok((object, size))
 }
 
+/// Whether `runner` held every RW lease on the branch from epoch `from`
+/// through `to`: its seals from an earlier lease of its own (a crash, or a
+/// reboot with its control plane down) are still its to commit. A fence, or
+/// any other runner's lease, in between makes them another writer's past.
+async fn held_throughout(
+    conn: &mut PgConnection,
+    branch: Uuid,
+    runner: &str,
+    from: i64,
+    to: i64,
+) -> Result<bool> {
+    let (own, other): (i64, i64) = sqlx::query_as(
+        "select count(distinct epoch) filter (where runner = $4), count(*) filter (where runner <> $4) \
+           from dwfs.leases where branch_id = $1 and mode = 'rw' and epoch between $2 and $3",
+    )
+    .bind(branch)
+    .bind(from)
+    .bind(to)
+    .bind(runner)
+    .fetch_one(conn)
+    .await?;
+    Ok(other == 0 && own == to - from + 1)
+}
+
 /// `CommitSnapshot` (§13.7, §13.9): the head CAS, in one transaction with the
 /// lease check and the checkpoint link.
 ///
@@ -1162,8 +1186,11 @@ pub async fn commit_snapshot(
     let (verified, verified_size) =
         verify_snapshot_object(store, &c.manifest_key, &c.snapshot).await?;
     let unchanged_checkpoint = c.expected_parent.as_ref() == Some(&c.snapshot);
+    let epoch_ok = verified.header.epoch == c.epoch
+        || (verified.header.epoch < c.epoch
+            && held_throughout(conn, branch, runner, verified.header.epoch, c.epoch).await?);
     if (!unchanged_checkpoint && verified.header.parent != c.expected_parent)
-        || verified.header.epoch != c.epoch
+        || !epoch_ok
         || verified.header.format_version != c.format_version
     {
         return Err(Error::Invalid(
@@ -1219,7 +1246,7 @@ pub async fn commit_snapshot(
             ));
         }
         if existing.parent.as_deref() != verified.header.parent.as_ref().map(SnapshotId::as_str)
-            || existing.epoch != c.epoch
+            || existing.epoch != verified.header.epoch
             || existing.format_version != c.format_version
             || existing.manifest_key != c.manifest_key
             || existing
@@ -1297,7 +1324,7 @@ pub async fn commit_snapshot(
             .bind(l.workspace)
             .bind(branch)
             .bind(verified.header.parent.as_ref().map(SnapshotId::as_str))
-            .bind(c.epoch)
+            .bind(verified.header.epoch)
             .bind(&c.format_version)
             .bind(&c.manifest_key)
             .bind(verified_size)
@@ -1573,6 +1600,11 @@ async fn validate_portable_owner(
         ));
     }
     if snapshot.epoch == lease.epoch {
+        return Ok(());
+    }
+    if let Some(branch) = lease.branch
+        && held_throughout(conn, branch, &lease.runner, snapshot.epoch, lease.epoch).await?
+    {
         return Ok(());
     }
 
