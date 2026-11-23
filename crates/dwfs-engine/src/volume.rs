@@ -2546,6 +2546,10 @@ impl Volume {
         self.state.read().base
     }
 
+    pub(crate) fn data_files(&self) -> Result<&DataFiles> {
+        self.c.data()
+    }
+
     pub fn epoch(&self) -> u64 {
         self.state.read().epoch
     }

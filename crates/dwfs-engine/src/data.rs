@@ -3,7 +3,7 @@
 //! disk (§13.6). Which blocks of a data file hold data is recorded in the
 //! journal; anything else in it is ignored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use crate::error::Result;
-use crate::model::Ino;
+use crate::model::{BLOCK_SIZE, Ino};
 
 const MUTATION_FENCE: &str = ".mutation-failed";
 
@@ -35,6 +35,17 @@ pub(crate) struct DataFiles {
     /// is never held while opening or syncing a file, so writers can record
     /// new dirtiness without waiting for disk I/O.
     syncing: Mutex<()>,
+    /// What changed since [`Self::track`], while a live move copies the
+    /// files (`crate::transfer`).
+    changes: Mutex<Option<HashMap<Ino, Changed>>>,
+}
+
+/// How a data file changed while tracked: blocks written, and the shortest
+/// it was cut to (0 for a removal).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Changed {
+    pub cut: Option<u64>,
+    pub blocks: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +101,41 @@ impl DataFiles {
             unsynced: Mutex::new(HashSet::new()),
             removal_watches: Mutex::new(HashMap::new()),
             syncing: Mutex::new(()),
+            changes: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Starts recording changes afresh.
+    pub(crate) fn track(&self) {
+        *self.changes.lock() = Some(HashMap::new());
+    }
+
+    /// The changes since [`Self::track`], which stops recording them.
+    pub(crate) fn take_changes(&self) -> Option<HashMap<Ino, Changed>> {
+        self.changes.lock().take()
+    }
+
+    fn changed(&self, ino: Ino, f: impl FnOnce(&mut Changed)) {
+        if let Some(c) = self.changes.lock().as_mut() {
+            f(c.entry(ino).or_default());
+        }
+    }
+
+    fn changed_range(&self, ino: Ino, off: u64, len: u64) {
+        if len > 0 {
+            self.changed(ino, |c| {
+                c.blocks
+                    .extend(off / BLOCK_SIZE..=(off + len - 1) / BLOCK_SIZE)
+            });
+        }
+    }
+
+    fn changed_cut(&self, ino: Ino, len: u64) {
+        self.changed(ino, |c| c.cut = Some(c.cut.map_or(len, |l| l.min(len))));
     }
 
     fn path(&self, ino: Ino) -> PathBuf {
@@ -159,6 +204,7 @@ impl DataFiles {
             return Ok(());
         }
         let f = self.file(ino, true)?.unwrap();
+        self.changed_range(ino, off, data.len() as u64);
         self.mutate(ino, || write_all_at(&f, data, off))
     }
 
@@ -175,6 +221,7 @@ impl DataFiles {
         if let Some(f) = self.file(ino, false)?
             && f.metadata()?.len() > len
         {
+            self.changed_cut(ino, len);
             self.mutate(ino, || set_len(&f, len))?;
         }
         Ok(())
@@ -193,6 +240,7 @@ impl DataFiles {
         let f = self.file(ino, true)?.unwrap();
         self.unsynced.lock().insert(ino);
         for (off, bytes) in ranges {
+            self.changed_range(ino, *off, bytes.len() as u64);
             restore_all_at(&f, bytes, *off)?;
         }
         self.unsynced.lock().insert(ino);
@@ -295,6 +343,7 @@ impl DataFiles {
                 return Ok(RemovalOutcome::Stale);
             }
             Ok(_) => {
+                self.changed_cut(removal.ino, 0);
                 remove_file(&path)?;
                 self.open.lock().remove(&removal.ino);
                 self.unsynced.lock().remove(&removal.ino);

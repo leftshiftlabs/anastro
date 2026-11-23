@@ -14,6 +14,7 @@
 //!   workspaces object store (§12).
 //! - [`workspace`]: `.dwfs.toml` and layer rules (§13.5).
 //! - [`browse`]: snapshots read by path, and diffs between them (§13.11).
+//! - [`transfer`]: a branch's local state, carried in a live move (§13.7).
 
 pub mod browse;
 pub mod crypto;
@@ -29,6 +30,7 @@ pub mod remote;
 pub mod seal;
 pub mod snapshot;
 pub mod store;
+pub mod transfer;
 pub mod tree;
 pub mod volume;
 pub mod workspace;
