@@ -1871,6 +1871,7 @@ anastroctl project [OPTIONS] <COMMAND>
 | [`create`](#anastroctl-project-create) | Create a project, which you own. |
 | [`rename`](#anastroctl-project-rename) | Rename a project. |
 | [`delete`](#anastroctl-project-delete) | Delete a project. |
+| [`revoke-tokens`](#anastroctl-project-revoke-tokens) | Make every token about a project issued so far stop working: its threads' and machines' (running ones get new ones) and gateway tokens made for it. Owners only. |
 | [`set`](#anastroctl-project-set) | A project's settings; with flags, change them. |
 | [`member`](#anastroctl-project-member) | A project's members. |
 | [`repo`](#anastroctl-project-repo) | The GitHub repositories a project uses. |
@@ -1944,6 +1945,18 @@ anastroctl project delete [OPTIONS] <PROJECT>
 | Option | Description |
 | --- | --- |
 | `--yes` | Yes, delete it. |
+
+## anastroctl project revoke-tokens
+
+Make every token about a project issued so far stop working: its threads' and machines' (running ones get new ones) and gateway tokens made for it. Owners only.
+
+```sh
+anastroctl project revoke-tokens [OPTIONS] <PROJECT>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PROJECT>` |  |
 
 ## anastroctl project set
 
@@ -2917,6 +2930,7 @@ anastroctl account [OPTIONS] <COMMAND>
 | --- | --- |
 | [`device`](#anastroctl-account-device) | Your devices, and this one's identity. |
 | [`key`](#anastroctl-account-key) | API keys for scripts and CI: yours, or a service account's. |
+| [`revoke-tokens`](#anastroctl-account-revoke-tokens) | Make every API key and token of yours issued so far stop working: your keys, personal inference tokens, and thread and machine tokens acting as you (running ones get new ones). Devices stay signed in. |
 
 ## anastroctl account device
 
@@ -3078,6 +3092,18 @@ anastroctl account key revoke [OPTIONS] <ID>
 | --- | --- |
 | `--service-account <SERVICE_ACCOUNT>` | A service account's keys rather than yours, by name. |
 | `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
+
+## anastroctl account revoke-tokens
+
+Make every API key and token of yours issued so far stop working: your keys, personal inference tokens, and thread and machine tokens acting as you (running ones get new ones). Devices stay signed in.
+
+```sh
+anastroctl account revoke-tokens [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--yes` | Yes, revoke them. |
 
 ## anastroctl inference
 

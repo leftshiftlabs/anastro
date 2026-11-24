@@ -112,8 +112,9 @@ anastroctl users set-role alice cluster:admin   # or cluster:operator, cluster:v
 ```
 
 A disabled user keeps their history, memberships, devices and keys, but none of them authenticates:
-open connections close and their threads pause. Enabling them brings their devices and keys back;
-their paused threads wait for someone to resume them. You can't disable yourself, and the cluster
+open connections close and their threads pause. Enabling them brings their devices back, but not
+the API keys and tokens they had: they make new keys. Their paused threads wait for someone to
+resume them. You can't disable yourself, and the cluster
 always keeps one enabled cluster admin. Disabling, enabling and role changes are sensitive: they work
 only from a device.
 

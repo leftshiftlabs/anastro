@@ -215,13 +215,17 @@ async fn disabled_users_stop_authenticating_at_once(pool: PgPool) {
         StatusCode::NOT_FOUND
     );
 
-    // Enabled again, he's back, key and all.
+    // Enabled again, his devices are back, but not the key he had before
+    // (§18.4): he makes new ones.
     let (status, enabled) = api.post(alice, "/v1/cluster/users/bob/enable").await;
     assert_eq!(status, StatusCode::OK, "{enabled}");
     assert_eq!(enabled["disabled_at"], Value::Null);
     assert_eq!(api.name(bob).await.as_deref(), Some("bob"));
-    assert_eq!(api.name(bob_key).await.as_deref(), Some("bob"));
     assert!(enrolled(&db, bob).await);
+    assert_eq!(api.name(bob_key).await, None);
+    assert!(!enrolled(&db, bob_key).await);
+    let new_key = api.key(bob).await;
+    assert_eq!(api.name(new_key).await.as_deref(), Some("bob"));
     assert_eq!(api.events(alice, "user.enabled").await.len(), 1);
 }
 
