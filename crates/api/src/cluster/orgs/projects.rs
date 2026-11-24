@@ -260,8 +260,8 @@ async fn update_project_settings(
     get_project(State(state), Extension(resource)).await
 }
 
-/// Delete a project and its memberships. Refused while anything else
-/// (machines, threads, ...) still belongs to it.
+/// Delete a project with its threads, boards and memberships. Refused while
+/// it has machines that aren't destroyed.
 #[utoipa::path(
     delete,
     path = "/v1/projects/{project}",
@@ -289,7 +289,7 @@ async fn delete_project(
         }
         Delete::InUse => Err(ApiError::new(
             StatusCode::CONFLICT,
-            "the project still has resources; remove them first",
+            "the project still has machines; destroy them first",
         )),
     }
 }

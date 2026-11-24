@@ -755,6 +755,19 @@ pub async fn delete_project(db: &Db, project: Uuid, by: &str) -> Result<Delete, 
     let Some((org, name)) = row else {
         return Ok(Delete::NotFound);
     };
+    // Destroyed machines stay as history and would hold the project forever;
+    // the ones not yet destroyed still refuse it.
+    sqlx::query(
+        "delete from dwfs.workstation_mounts w using machines.machines m \
+         where w.machine_id = m.id and m.project_id = $1 and m.state = 'destroyed'",
+    )
+    .bind(project)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("delete from machines.machines where project_id = $1 and state = 'destroyed'")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
     match sqlx::query("delete from auth.projects where id = $1")
         .bind(project)
         .execute(&mut *tx)

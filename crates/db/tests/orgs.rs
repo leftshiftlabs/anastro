@@ -361,3 +361,62 @@ async fn migration_backfills_personal_orgs(pool: PgPool) {
     assert!(names.contains(&"old-admin".to_owned()));
     assert!(names.iter().any(|n| n.starts_with("acme-")), "{names:?}");
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn destroyed_machines_dont_hold_a_project(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let by = "user:test";
+    let org = orgs::find_org(&db, "alice").await.unwrap().unwrap().id;
+    let Created::Created(project) = orgs::create_project(&db, org, "mdm", None, Some(alice), by)
+        .await
+        .unwrap()
+    else {
+        panic!("not created");
+    };
+    sqlx::query(
+        "insert into machines.machines (id, project_id, name, owner_id, creator_kind, \
+         creator_id, environment, cpus, memory_bytes, disk_bytes, state, desired_state) \
+         values ($1, $2, 'gone', $3, 'user', $3, '\"base\"', 1, 1, 1, 'destroyed', 'destroyed')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project.id)
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let live = Uuid::now_v7();
+    sqlx::query(
+        "insert into machines.machines (id, project_id, name, owner_id, creator_kind, \
+         creator_id, environment, cpus, memory_bytes, disk_bytes, state) \
+         values ($1, $2, 'live', $3, 'user', $3, '\"base\"', 1, 1, 1, 'stopped')",
+    )
+    .bind(live)
+    .bind(project.id)
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        orgs::delete_project(&db, project.id, by).await.unwrap(),
+        Delete::InUse
+    );
+    let left: i64 =
+        sqlx::query_scalar("select count(*) from machines.machines where project_id = $1")
+            .bind(project.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 2, "a refused delete keeps its destroyed machines");
+
+    sqlx::query("update machines.machines set state = 'destroyed', desired_state = 'destroyed' where id = $1")
+        .bind(live)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        orgs::delete_project(&db, project.id, by).await.unwrap(),
+        Delete::Deleted
+    );
+}

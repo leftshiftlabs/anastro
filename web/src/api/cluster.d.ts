@@ -3011,8 +3011,8 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Delete a project and its memberships. Refused while anything else
-         *     (machines, threads, ...) still belongs to it.
+         * Delete a project with its threads, boards and memberships. Refused while
+         *     it has machines that aren't destroyed.
          */
         delete: operations["delete_project"];
         options?: never;
