@@ -332,12 +332,40 @@ async fn orgs_and_their_members(pool: PgPool) {
             .0,
         StatusCode::CONFLICT
     );
+    // With workspaces, its KEK goes with it (§18.8).
+    let acme: Uuid = sqlx::query_scalar("select id from auth.orgs where name = 'acme-corp'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let lineage = Uuid::now_v7();
+    for sql in [
+        "insert into dwfs.orgs (org_id) values ($1)",
+        "insert into dwfs.lineages (id, org_id) values ($2, $1)",
+        "insert into dwfs.workspaces (id, org_id, lineage_id, name) values (gen_random_uuid(), $1, $2, 'ws')",
+        "insert into keyd.org_keks (org_id, sealed, root_key_id) values ($1, '\\x01', '\\x02')",
+    ] {
+        sqlx::query(sql)
+            .bind(acme)
+            .bind(lineage)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         api.call(alice, Method::DELETE, "/v1/orgs/acme-corp", None)
             .await
             .0,
         StatusCode::NO_CONTENT
     );
+    let (deleted, keks): (i64, i64) = sqlx::query_as(
+        "select (select count(*) from dwfs.deleted_orgs where org_id = $1), \
+                (select count(*) from keyd.org_keks where org_id = $1)",
+    )
+    .bind(acme)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, keks), (1, 0));
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

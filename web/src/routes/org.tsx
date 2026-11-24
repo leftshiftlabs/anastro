@@ -134,11 +134,11 @@ function ThisOrg({ org }: { org: Org }) {
       {owner && !org.personal && (
         <SettingsRow
           title="Delete org"
-          description="Removes its projects and members. Refused while it still has machines, threads or other resources."
+          description="Removes its projects, members and workspaces, and destroys its workspace key. Refused while it still has machines."
           control={
             <Confirm
               title={`Delete ${org.name}?`}
-              description="Its projects and memberships go with it. This can't be undone."
+              description="Its projects, memberships and workspace files go with it. This can't be undone."
               action="Delete"
               onConfirm={() => remove.mutate()}
               trigger={

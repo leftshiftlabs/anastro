@@ -290,3 +290,168 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
     let s = catalog::get_snapshot(&mut conn, &s2).await.unwrap();
     assert_eq!((s.state, s.portable), (SnapshotState::Portable, true));
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_deleted_org_is_shredded_and_collected(pool: PgPool) {
+    use anastro_db::orgs::{self, Created, Delete};
+    let db = Db::from(pool.clone());
+    let store = MemoryStore::new();
+    let alice = {
+        let mut tx = pool.begin().await.unwrap();
+        let id = anastro_db::auth::create_user(&mut tx, "alice", None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let Created::Created(acme) = orgs::create_org(&db, "acme", alice).await.unwrap() else {
+        panic!("not created");
+    };
+    let org = acme.id;
+    let other = common::org(&db).await;
+    // What keyd keeps for them (§13.13).
+    for o in [org, other] {
+        sqlx::query(
+            "insert into keyd.org_keks (org_id, sealed, root_key_id) values ($1, '\\x01', '\\x02')",
+        )
+        .bind(o)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let pack = upload_pack(&db, &store, &lease, &[oid(1)], long_ago()).await;
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    portable(&db, &store, &lease, &snapshot).await;
+    {
+        let mut conn = db.write().await.unwrap();
+        catalog::pin(&mut conn, &snapshot, "user:alice", None)
+            .await
+            .unwrap();
+    }
+    store.insert_at(&format!("o/{org}/pd/payload"), vec![1], long_ago());
+    let theirs = workspace(&db, other, &["a"]).await;
+    let theirs_lease = acquire(&db, "a", theirs.branch).await.unwrap();
+    let kept = upload_pack(&db, &store, &theirs_lease, &[oid(2)], long_ago()).await;
+    commit(&db, &store, &theirs_lease, None, &[oid(2)], &[]).await;
+
+    // A machine on the workspace holds the org until it's destroyed.
+    let Created::Created(project) =
+        orgs::create_project(&db, org, "api", None, Some(alice), "user:alice")
+            .await
+            .unwrap()
+    else {
+        panic!("not created");
+    };
+    let machine = uuid::Uuid::now_v7();
+    sqlx::query(
+        "insert into machines.machines (id, project_id, name, owner_id, creator_kind, \
+         creator_id, environment, cpus, memory_bytes, disk_bytes, state, workspace_id, branch_id) \
+         values ($1, $2, 'm', $3, 'user', $3, '\"base\"', 1, 1, 1, 'stopped', $4, $5)",
+    )
+    .bind(machine)
+    .bind(project.id)
+    .bind(alice)
+    .bind(ws.workspace)
+    .bind(ws.branch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        orgs::delete_org(&db, org, "user:alice").await.unwrap(),
+        Delete::InUse
+    );
+    let sealed: Option<Vec<u8>> =
+        sqlx::query_scalar("select sealed from keyd.org_keks where org_id = $1")
+            .bind(org)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(sealed.is_some(), "a refused delete shreds nothing");
+
+    sqlx::query(
+        "update machines.machines set state = 'destroyed', desired_state = 'destroyed' where id = $1",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        orgs::delete_org(&db, org, "user:alice").await.unwrap(),
+        Delete::Deleted
+    );
+    for table in [
+        "dwfs.orgs",
+        "dwfs.workspaces",
+        "dwfs.lineages",
+        "dwfs.snapshots",
+        "dwfs.packs",
+        "dwfs.leases",
+        "dwfs.locations",
+        "dwfs.usage",
+        "keyd.org_keks",
+    ] {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where org_id = $1"
+        )))
+        .bind(org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    let pins: i64 = sqlx::query_scalar("select count(*) from dwfs.pins")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pins, 0);
+    let shredded: i64 = sqlx::query_scalar(
+        "select count(*) from core.events where type = 'key.kek_shredded' and subject = $1",
+    )
+    .bind(format!("org:{org}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(shredded, 1);
+    // Its DWFS state can't come back.
+    {
+        let mut conn = db.write().await.unwrap();
+        assert!(
+            catalog::create_workspace(&mut conn, org, "ws")
+                .await
+                .is_err()
+        );
+    }
+
+    // The objects stay through delete_after (a restore may want them)...
+    let r = gc::run_once(&db, &store, &now_opts()).await.unwrap();
+    assert!(r.deleted_orgs.is_empty(), "{r:?}");
+    assert!(store.contains(&pack_key(org, &pack)));
+    // ...then all of o/<org>/ goes, and the org is forgotten.
+    wait_out_delete_after().await;
+    let r = gc::run_once(&db, &store, &now_opts()).await.unwrap();
+    assert_eq!(r.deleted_orgs.len(), 1, "{r:?}");
+    let d = &r.deleted_orgs[0];
+    assert_eq!((d.org, d.deleted_objects, d.done), (org, 3, true), "{d:?}");
+    let prefix = format!("o/{org}/");
+    assert!(
+        store.keys().iter().all(|k| !k.starts_with(&prefix)),
+        "{:?}",
+        store.keys()
+    );
+    assert!(store.contains(&pack_key(other, &kept)));
+    let left: i64 = sqlx::query_scalar("select count(*) from dwfs.deleted_orgs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let r = gc::run_once(&db, &store, &now_opts()).await.unwrap();
+    assert!(r.deleted_orgs.is_empty());
+    let keks: i64 =
+        sqlx::query_scalar("select count(*) from keyd.org_keks where sealed is not null")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(keks, 1, "the other org keeps its KEK");
+}

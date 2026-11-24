@@ -362,6 +362,22 @@ fn print_pass(report: &serde_json::Value) -> usize {
             }
         }
     }
+    for org in report["deleted_orgs"].as_array().into_iter().flatten() {
+        println!(
+            "deleted org {}: {} objects deleted{}",
+            org["org"].as_str().unwrap_or("?"),
+            org["deleted_objects"],
+            if org["done"] == true {
+                "; nothing left"
+            } else {
+                ""
+            }
+        );
+        for item in org["errors"].as_array().into_iter().flatten() {
+            println!("  error {}", item.as_str().unwrap_or("?"));
+            errors += 1;
+        }
+    }
     errors
 }
 

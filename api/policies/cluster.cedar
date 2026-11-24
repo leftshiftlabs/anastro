@@ -1615,6 +1615,7 @@ forbid (
     Action::"connect_onepassword",
     Action::"remove_github_app",
     Action::"delete_project",
+    Action::"delete_org",
     Action::"remove_host",
     Action::"admit_host",
     Action::"create_invite",
@@ -1645,8 +1646,9 @@ forbid (
 )
 when { ["api_key", "mcp"].contains(context.auth_method) };
 
-// Pins belong to people, and workstation mounts require their enrolled device,
-// not an API key.
+// Pins belong to people, and workstation mounts, shredding an org's keys and
+// deleting an org (which shreds them) require their enrolled device, not an
+// API key.
 @id("api-keys-manage-no-human-storage")
 forbid (
   principal,
@@ -1657,7 +1659,8 @@ forbid (
     Action::"mount_snapshot",
     Action::"takeover_mount",
     Action::"release_workstation_mount",
-    Action::"fs_org_shred"
+    Action::"fs_org_shred",
+    Action::"delete_org"
   ],
   resource
 )

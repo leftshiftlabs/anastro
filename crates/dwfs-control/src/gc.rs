@@ -11,6 +11,9 @@
 //!
 //! Deletion waits while a live snapshot committed within `delete_after` has no
 //! ref manifest in the store yet: GC can't know what it reaches.
+//!
+//! Orgs deleted (`dwfs.deleted_orgs`) more than `delete_after` ago lose
+//! everything under `o/<org>/`, and then their row.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -24,7 +27,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::format::SnapshotObject;
-use crate::ids::{ObjectId, PackId, SnapshotId, pack_key};
+use crate::ids::{ObjectId, PackId, SnapshotId, org_prefix, pack_key};
 use crate::mark::{self, Node};
 use crate::repack::{self, RepackPolicy};
 use crate::restore;
@@ -97,6 +100,17 @@ pub struct GcReport {
     pub skipped: Option<String>,
     pub reindex: Option<restore::ReindexReport>,
     pub orgs: Vec<OrgReport>,
+    pub deleted_orgs: Vec<DeletedOrgReport>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DeletedOrgReport {
+    pub org: Uuid,
+    /// Objects this pass deleted under `o/<org>/`.
+    pub deleted_objects: usize,
+    /// Nothing is left: the org is forgotten.
+    pub done: bool,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -186,9 +200,108 @@ async fn pass(db: &Db, store: &dyn ObjectStore, opts: &GcOptions) -> anyhow::Res
             .await?
     };
     for (org,) in orgs {
-        report.orgs.push(collect_org(db, store, opts, org).await?);
+        match collect_org(db, store, opts, org).await {
+            Ok(r) => report.orgs.push(r),
+            // Deleted while GC was at it: the next pass sweeps its prefix.
+            Err(e) if !dwfs_org(db, org).await? => {
+                tracing::info!(%org, error = format!("{e:#}"), "the org was deleted during GC");
+            }
+            Err(e) => return Err(e),
+        }
     }
+    report.deleted_orgs = collect_deleted(db, store, opts).await?;
     Ok(report)
+}
+
+async fn dwfs_org(db: &Db, org: Uuid) -> anyhow::Result<bool> {
+    let mut conn = db.read().await?;
+    Ok(
+        sqlx::query_scalar("select exists (select from dwfs.orgs where org_id = $1)")
+            .bind(org)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// At most this many pages of a deleted org's objects per pass.
+const DELETED_PAGES: usize = 64;
+
+/// Delete everything under `o/<org>/` of each org deleted more than
+/// `delete_after` ago (the PITR window, §13.14), page by page; once a listing
+/// finds nothing, drop the org's row and its quota accounting. Its KEK is
+/// long gone, so none of it could be read.
+async fn collect_deleted(
+    db: &Db,
+    store: &dyn ObjectStore,
+    opts: &GcOptions,
+) -> anyhow::Result<Vec<DeletedOrgReport>> {
+    let due: Vec<(Uuid,)> = {
+        let mut conn = db.read().await?;
+        sqlx::query_as(
+            "select org_id from dwfs.deleted_orgs \
+              where deleted_at < now() - make_interval(secs => $1) order by deleted_at",
+        )
+        .bind(secs(opts.delete_after))
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut out = Vec::with_capacity(due.len());
+    for (org,) in due {
+        let mut r = DeletedOrgReport {
+            org,
+            ..DeletedOrgReport::default()
+        };
+        let prefix = org_prefix(org);
+        for _ in 0..DELETED_PAGES {
+            let page = match store.list_page(&prefix, None, 1_000).await {
+                Ok(p) => p,
+                Err(e) => {
+                    r.errors.push(format!("listing {prefix}: {e:#}"));
+                    break;
+                }
+            };
+            if page.objects.is_empty() {
+                r.done = true;
+                break;
+            }
+            let mut failed = false;
+            for o in page.objects {
+                // A store that lists outside the prefix gets nothing deleted.
+                if !o.key.starts_with(&prefix) {
+                    r.errors
+                        .push(format!("listing {prefix} returned {}", o.key));
+                    failed = true;
+                    break;
+                }
+                match store.delete(&o.key).await {
+                    Ok(()) => r.deleted_objects += 1,
+                    Err(e) => {
+                        r.errors.push(format!("{}: {e:#}", o.key));
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        if r.done {
+            let mut conn = db.write().await?;
+            let mut tx = conn.begin().await?;
+            sqlx::query("delete from dwfs.object_quotas where org_id = $1")
+                .bind(org)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("delete from dwfs.deleted_orgs where org_id = $1")
+                .bind(org)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!(%org, objects = r.deleted_objects, "collected a deleted org's objects");
+        }
+        out.push(r);
+    }
+    Ok(out)
 }
 
 fn secs(d: Duration) -> f64 {

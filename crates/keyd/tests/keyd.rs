@@ -398,6 +398,46 @@ async fn a_new_org_rings_for_its_kek(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_deleted_org_gets_no_new_kek(pool: PgPool) {
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1)")
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.keyd.sweep().await.unwrap();
+    assert!(has_kek(&w.pool, org, std::time::Duration::ZERO).await);
+    assert_eq!(
+        anastro_db::orgs::delete_org(&Db::from(w.pool.clone()), org, "user:test")
+            .await
+            .unwrap(),
+        anastro_db::orgs::Delete::Deleted
+    );
+    let watch = tokio::spawn(w.keyd.clone().watch(std::time::Duration::from_millis(50)));
+    let newer = self::org(&w.pool).await;
+    assert!(has_kek(&w.pool, newer, std::time::Duration::from_secs(3)).await);
+    w.keyd.sweep().await.unwrap();
+    watch.abort();
+    assert!(!has_kek(&w.pool, org, std::time::Duration::ZERO).await);
+    assert_eq!(
+        w.keyd.ensure_kek(org).await.err().unwrap().status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        w.generate(org, KeyKind::Ock, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!has_kek(&w.pool, org, std::time::Duration::ZERO).await);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn the_catalog_gets_its_wrapped_keys(pool: PgPool) {
     use data_encoding::BASE64;
     let w = world(pool).await;

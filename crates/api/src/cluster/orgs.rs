@@ -272,8 +272,10 @@ async fn rename_org(
     Ok(Json(org_body(org, access.org)))
 }
 
-/// Delete a shared org with its projects and members. Refused while anything
-/// else (machines, threads, ...) still belongs to it.
+/// Delete a shared org with its projects, members and workspaces. Its
+/// workspace KEK is shredded at once, so none of its files can be read again;
+/// GC deletes their objects once the backup window has passed. Refused while
+/// a machine not yet destroyed still belongs to it. Needs a person's device.
 #[utoipa::path(
     delete,
     path = "/v1/orgs/{org}",
@@ -303,7 +305,7 @@ async fn delete_org(
         )),
         Delete::InUse => Err(ApiError::new(
             StatusCode::CONFLICT,
-            "the org still has resources; remove them first",
+            "the org still has machines; destroy them first",
         )),
     }
 }

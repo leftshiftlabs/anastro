@@ -265,11 +265,16 @@ pub enum Delete {
     NotFound,
     /// Personal orgs go with their user.
     Personal,
-    /// Something outside the `auth` schema still belongs to it (machines,
-    /// threads, ...), and holds it with a foreign key.
+    /// Something outside the `auth` schema still belongs to it (machines not
+    /// yet destroyed, ...), and holds it with a foreign key.
     InUse,
 }
 
+/// Delete a shared org with its projects, members and DWFS state (§18.8).
+/// Its KEK is shredded in the same transaction, so nothing of its workspaces
+/// can be read from then on; GC deletes its objects (`o/<org>/`) once
+/// `delete_after` has passed (`dwfs.deleted_orgs`). Machines not yet
+/// destroyed refuse it.
 pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
@@ -284,6 +289,29 @@ pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Er
     if personal_of.is_some() {
         return Ok(Delete::Personal);
     }
+    match forget_org(&mut tx, org).await {
+        Ok(()) => {}
+        Err(e) if foreign_key_violation(&e) => return Ok(Delete::InUse),
+        Err(e) => return Err(e),
+    }
+    let shredded = sqlx::query(
+        "update keyd.org_keks set sealed = null, shredded_at = now() \
+          where org_id = $1 and shredded_at is null",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if shredded {
+        emit_event(
+            &mut *tx,
+            "key.kek_shredded",
+            &format!("org:{org}"),
+            json!({ "by": by, "org_deleted": true }),
+        )
+        .await?;
+    }
     match sqlx::query("delete from auth.orgs where id = $1")
         .bind(org)
         .execute(&mut *tx)
@@ -293,6 +321,10 @@ pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Er
         Err(e) if foreign_key_violation(&e) => return Ok(Delete::InUse),
         Err(e) => return Err(e),
     }
+    sqlx::query("insert into dwfs.deleted_orgs (org_id) values ($1) on conflict do nothing")
+        .bind(org)
+        .execute(&mut *tx)
+        .await?;
     emit_event(
         &mut *tx,
         "org.deleted",
@@ -302,6 +334,51 @@ pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Er
     .await?;
     tx.commit().await?;
     Ok(Delete::Deleted)
+}
+
+/// What holds a deleted org: its projects (a machine not yet destroyed
+/// refuses them, with a foreign key; destroyed ones stay as history and
+/// would hold it forever), then its DWFS catalog, children first.
+async fn forget_org(tx: &mut sqlx::PgConnection, org: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "delete from dwfs.workstation_mounts w using machines.machines m, auth.projects p \
+         where w.machine_id = m.id and m.project_id = p.id and p.org_id = $1 \
+           and m.state = 'destroyed'",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "delete from machines.machines m using auth.projects p \
+         where m.project_id = p.id and p.org_id = $1 and m.state = 'destroyed'",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("delete from auth.projects where org_id = $1")
+        .bind(org)
+        .execute(&mut *tx)
+        .await?;
+    for sql in [
+        "delete from dwfs.leases where org_id = $1",
+        "delete from dwfs.retain_sets r using dwfs.workspaces w \
+          where r.workspace_id = w.id and w.org_id = $1",
+        "delete from dwfs.usage where org_id = $1",
+        // Their locations go with them.
+        "delete from dwfs.packs where org_id = $1",
+        // Their pins, manifest entries and hints go with them; branches'
+        // heads become null.
+        "delete from dwfs.snapshots where org_id = $1",
+        "delete from dwfs.branches b using dwfs.workspaces w \
+          where b.workspace_id = w.id and w.org_id = $1",
+        // Their grants go with them.
+        "delete from dwfs.workspaces where org_id = $1",
+        "delete from dwfs.lineages where org_id = $1",
+        "delete from dwfs.orgs where org_id = $1",
+    ] {
+        sqlx::query(sql).bind(org).execute(&mut *tx).await?;
+    }
+    Ok(())
 }
 
 pub async fn org_members(db: &Db, org: Uuid) -> Result<Vec<Member>, sqlx::Error> {

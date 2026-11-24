@@ -2606,8 +2606,10 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Delete a shared org with its projects and members. Refused while anything
-         *     else (machines, threads, ...) still belongs to it.
+         * Delete a shared org with its projects, members and workspaces. Its
+         *     workspace KEK is shredded at once, so none of its files can be read again;
+         *     GC deletes their objects once the backup window has passed. Refused while
+         *     a machine not yet destroyed still belongs to it. Needs a person's device.
          */
         delete: operations["delete_org"];
         options?: never;

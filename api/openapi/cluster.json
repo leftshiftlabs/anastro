@@ -8906,7 +8906,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Delete a shared org with its projects and members. Refused while anything\nelse (machines, threads, ...) still belongs to it.",
+        "summary": "Delete a shared org with its projects, members and workspaces. Its\nworkspace KEK is shredded at once, so none of its files can be read again;\nGC deletes their objects once the backup window has passed. Refused while\na machine not yet destroyed still belongs to it. Needs a person's device.",
         "operationId": "delete_org",
         "parameters": [
           {

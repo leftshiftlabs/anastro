@@ -428,11 +428,13 @@ fn sensitive_actions_need_a_device() {
             policies.decide_as(&admin, "list_users", None, method),
             "{method}"
         );
-        assert_eq!(
-            policies.decide_as(&alice, "fs_org_shred", Some(org_scope), method),
-            device,
-            "{method}"
-        );
+        for op in ["fs_org_shred", "delete_org"] {
+            assert_eq!(
+                policies.decide_as(&alice, op, Some(org_scope), method),
+                device,
+                "{method} {op}"
+            );
+        }
         // Everything else takes whatever proved who's calling.
         assert!(
             policies.decide_as(&alice, "list_orgs", None, method),
