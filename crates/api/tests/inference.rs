@@ -730,7 +730,7 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
     let mut plain = request.clone();
     plain["stream"] = json!(false);
     let (status, _, body) = c
-        .gateway("/v1/inference/messages", &token, &[], plain)
+        .gateway("/v1/inference/messages", &token, &[], plain.clone())
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -785,6 +785,55 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
         .gateway("/v1/inference/messages", &token, &[], request.clone())
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Leaving the org revokes a personal token made in it: joining again
+    // doesn't revive it. Revoking your own tokens refuses the rest.
+    let personal = || async {
+        let (status, issued) = c
+            .call(
+                Method::POST,
+                "/v1/inference/tokens",
+                Some(member.key),
+                Some(json!({ "org": "acme", "ttl_seconds": 3600 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{issued}");
+        issued["token"].as_str().unwrap().to_owned()
+    };
+    let token = personal().await;
+    for sql in [
+        "delete from auth.org_members where org_id = $1 and user_id = $2",
+        "insert into auth.org_members (org_id, user_id, role) values ($1, $2, 'member')",
+    ] {
+        sqlx::query(sql)
+            .bind(acme)
+            .bind(member.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let (status, _, _) = c
+        .gateway("/v1/inference/messages", &token, &[], request.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "left and rejoined");
+    let token = personal().await;
+    let (status, _, _) = c
+        .gateway("/v1/inference/messages", &token, &[], plain.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/auth/revoke-tokens",
+            Some(member.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = c
+        .gateway("/v1/inference/messages", &token, &[], plain.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked by its user");
 
     // Removal deletes the credentials.
     let (status, _) = c

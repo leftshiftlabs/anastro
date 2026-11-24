@@ -2752,6 +2752,23 @@
         ]
       }
     },
+    "/v1/auth/revoke-tokens": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Make every API key and token of yours issued so far stop working: your\nkeys, personal inference tokens, and thread and machine tokens acting as\nyou (running ones get new ones). Your devices stay signed in.",
+        "operationId": "revoke_my_tokens",
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/whoami": {
       "get": {
         "tags": [
@@ -13587,6 +13604,47 @@
         ],
         "responses": {
           "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/revoke-tokens": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Make every token about the project issued so far stop working: its\nthreads' and machines' (which get new ones) and gateway tokens for it.",
+        "operationId": "revoke_project_tokens",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
           "404": {
             "content": {
               "application/json": {

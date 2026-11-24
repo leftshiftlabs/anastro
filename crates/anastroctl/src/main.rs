@@ -309,6 +309,14 @@ enum AccountCmd {
         #[command(subcommand)]
         cmd: ApiKeyCmd,
     },
+    /// Make every API key and token of yours issued so far stop working:
+    /// your keys, personal inference tokens, and thread and machine tokens
+    /// acting as you (running ones get new ones). Devices stay signed in.
+    RevokeTokens {
+        /// Yes, revoke them.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1310,6 +1318,23 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
                 Ok(())
             }
         },
+        AccountCmd::RevokeTokens { yes } => {
+            if !yes {
+                anyhow::bail!(
+                    "this revokes every API key and token you have; pass --yes to revoke them"
+                );
+            }
+            let _: () = session
+                .call(
+                    None,
+                    anastro_iroh_transport::Method::POST,
+                    "/v1/auth/revoke-tokens",
+                    None,
+                )
+                .await?;
+            println!("revoked your API keys and tokens issued so far");
+            Ok(())
+        }
         AccountCmd::Key { cmd } => {
             let org = ctx.org();
             fn owner<'a>(org: Option<&'a str>, o: &'a KeyOwnerArgs) -> auth::KeyOwner<'a> {

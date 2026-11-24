@@ -26,6 +26,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(set_push_token, clear_push_token))
         .routes(routes!(test_push))
         .routes(routes!(revoke_device))
+        .routes(routes!(revoke_my_tokens))
 }
 
 #[utoipa::path(
@@ -545,6 +546,31 @@ async fn revoke_device(
             "not one of your active devices",
         ))
     }
+}
+
+/// Make every API key and token of yours issued so far stop working: your
+/// keys, personal inference tokens, and thread and machine tokens acting as
+/// you (running ones get new ones). Your devices stay signed in.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/revoke-tokens",
+    tag = "auth",
+    operation_id = "revoke_my_tokens",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses((status = 204, description = "Revoked"))
+)]
+async fn revoke_my_tokens(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<StatusCode, ApiError> {
+    let Principal::User { id, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only users have tokens of their own",
+        ));
+    };
+    auth::revoke_user_tokens(db(&state)?, id, &principal.subject()).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A device's own description, trimmed: each field at most 128 printable

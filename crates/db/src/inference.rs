@@ -618,20 +618,38 @@ pub async fn revoke_token(db: &Db, user: Uuid, id: Uuid) -> Result<bool, sqlx::E
 }
 
 /// Refuse every token about `subject` (`thread:<id>`, `machine:<id>`,
-/// `user:<id>`, `project:<id>`) issued before `at` (§18.4). For whoever
-/// archives a thread, destroys or reassigns a machine, or removes a member.
+/// `user:<id>`, `project:<id>`, `service_account:<id>`) issued before `at`
+/// (§18.4). Users, projects and service accounts keep theirs in their own
+/// rows; threads and machines in `inference.revocations`.
 pub async fn revoke_before(db: &Db, subject: &str, at: OffsetDateTime) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
-    sqlx::query(
-        "insert into inference.revocations (subject, revoked_before) values ($1, $2) \
-         on conflict (subject) do update \
-         set revoked_before = greatest(inference.revocations.revoked_before, excluded.revoked_before)",
-    )
-    .bind(subject)
-    .bind(at)
-    .execute(&mut *conn)
-    .await
-    .map(drop)
+    let row = subject.split_once(':').and_then(|(kind, id)| {
+        let update = match kind {
+            "user" => "update auth.users set revoked_before = greatest(revoked_before, $2) where id = $1",
+            "project" => "update auth.projects set revoked_before = greatest(revoked_before, $2) where id = $1",
+            "service_account" => "update auth.service_accounts set revoked_before = greatest(revoked_before, $2) where id = $1",
+            _ => return None,
+        };
+        Some((update, id.parse::<Uuid>().ok()?))
+    });
+    match row {
+        Some((update, id)) => sqlx::query(update)
+        .bind(id)
+        .bind(at)
+        .execute(&mut *conn)
+        .await
+        .map(drop),
+        None => sqlx::query(
+            "insert into inference.revocations (subject, revoked_before) values ($1, $2) \
+             on conflict (subject) do update \
+             set revoked_before = greatest(inference.revocations.revoked_before, excluded.revoked_before)",
+        )
+        .bind(subject)
+        .bind(at)
+        .execute(&mut *conn)
+        .await
+        .map(drop),
+    }
 }
 
 /// Why a token that verifies is still refused.
@@ -665,6 +683,8 @@ pub async fn check_token(
                             select from auth.project_members p \
                             where p.project_id = $6 and p.user_id = $2))), \
                 exists (select from inference.revocations where subject = any($3) and revoked_before > $4) \
+                or exists (select from auth.users where id = $2 and revoked_before > $4) \
+                or exists (select from auth.projects where id = $6 and revoked_before > $4) \
                 or ($5::uuid is not null and not exists ( \
                     select from inference.tokens where id = $5 and user_id = $2 and revoked_at is null))",
     )

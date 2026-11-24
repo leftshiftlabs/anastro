@@ -615,3 +615,104 @@ async fn cookies_identify_nobody(pool: PgPool) {
     // The device itself is still who it is.
     assert_eq!(api.get(device, "/v1/orgs").await.0, StatusCode::OK);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn revoked_before_refuses_what_came_before(pool: PgPool) {
+    let api = Api::new(pool.clone(), AuthSettings::default());
+    let db = Db::from(pool.clone());
+    let (alice, device) = user(&pool, "alice", None).await;
+    let (_, project, other) = org_with_projects(&db, alice).await;
+    let key = |api: &Api| {
+        let api = api.0.clone();
+        async move {
+            let (k, status, made) = Api(api)
+                .key(
+                    device,
+                    "/v1/auth/keys",
+                    json!({ "name": "ci", "ttl_seconds": 3600 }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            k
+        }
+    };
+
+    // Disabling a user and enabling them again brings back their devices,
+    // but not the keys they had.
+    let before = key(&api).await;
+    assert_eq!(api.name(before).await.as_deref(), Some("alice"));
+    for sql in [
+        "update auth.users set disabled_at = now() where id = $1",
+        "update auth.users set disabled_at = null where id = $1",
+    ] {
+        sqlx::query(sql).bind(alice).execute(&pool).await.unwrap();
+    }
+    assert_eq!(api.name(before).await, None);
+    assert!(!enrolled(&db, before).await);
+    assert_eq!(api.name(device).await.as_deref(), Some("alice"));
+
+    // Revoking your tokens refuses the keys made before, not after.
+    let kept = key(&api).await;
+    assert_eq!(api.name(kept).await.as_deref(), Some("alice"));
+    let (status, _) = api
+        .call(device, Method::POST, "/v1/auth/revoke-tokens", None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(api.name(kept).await, None);
+    let after = key(&api).await;
+    assert_eq!(api.name(after).await.as_deref(), Some("alice"));
+    assert_eq!(api.name(device).await.as_deref(), Some("alice"));
+
+    // A project's owner revokes the tokens about it: its threads' tokens
+    // stop, and new ones work.
+    let thread = |project: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into threads.threads (id, project_id, title, acting_as, created_by, access) \
+                 values ($1, $2, 't', $3, $3, 'supervised')",
+            )
+            .bind(id)
+            .bind(project)
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let (here, there) = (thread(project).await, thread(other).await);
+    let mint = |t: Uuid| {
+        let db = db.clone();
+        async move {
+            anastro_db::threads::mint_token(&db, t)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        }
+    };
+    let (old, unrelated) = (mint(here).await, mint(there).await);
+    let path = format!("/v1/projects/{project}/revoke-tokens");
+    let (status, _) = api.call(kept, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a revoked key can't");
+    let (status, _) = api.call(device, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let live = |token: String| {
+        let db = db.clone();
+        async move {
+            anastro_db::threads::identify_token(&db, &token)
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    assert!(!live(old).await);
+    assert!(live(unrelated).await);
+    assert!(live(mint(here).await).await);
+    let (_, audit) = api
+        .get(device, "/v1/orgs/acme/audit?action=project.tokens_revoked")
+        .await;
+    assert_eq!(audit.as_array().map(Vec::len), Some(1), "{audit}");
+}

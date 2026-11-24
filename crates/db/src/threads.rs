@@ -565,7 +565,9 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
     let row: Option<(Uuid, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
         "select t.id, t.project_id, t.acting_as, k.hash from threads.tokens k \
          join threads.threads t on t.id = k.thread_id \
-         where k.hash = $1 and k.expires_at > now() and t.archived_at is null and t.access_revoked_at is null",
+         where k.hash = $1 and k.expires_at > now() and t.archived_at is null and t.access_revoked_at is null \
+         and not exists (select from auth.users u where u.id = t.acting_as and u.revoked_before > k.issued_at) \
+         and not exists (select from auth.projects p where p.id = t.project_id and p.revoked_before > k.issued_at)",
     )
     .bind(hash(token))
     .fetch_optional(&mut *conn)
@@ -593,8 +595,10 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
 pub async fn token_is_live(db: &Db, thread: Uuid, token_hash: &[u8]) -> Result<bool, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_scalar(
-        "select exists (select from threads.tokens \
-         where thread_id = $1 and hash = $2 and expires_at > now())",
+        "select exists (select from threads.tokens k join threads.threads t on t.id = k.thread_id \
+         where k.thread_id = $1 and k.hash = $2 and k.expires_at > now() \
+         and not exists (select from auth.users u where u.id = t.acting_as and u.revoked_before > k.issued_at) \
+         and not exists (select from auth.projects p where p.id = t.project_id and p.revoked_before > k.issued_at))",
     )
     .bind(thread)
     .bind(token_hash)

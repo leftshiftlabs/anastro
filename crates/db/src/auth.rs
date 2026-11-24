@@ -366,6 +366,34 @@ pub async fn revoke_device(db: &Db, user_id: Uuid, endpoint_id: &str) -> Result<
     Ok(revoked)
 }
 
+/// Refuse every API key and token of `user`'s issued until now (§18.4):
+/// their keys, personal inference tokens, and the thread and machine tokens
+/// acting as them. Devices stay; whoever holds a token legitimately gets a
+/// new one.
+pub async fn revoke_user_tokens(db: &Db, user_id: Uuid, by: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let revoked = sqlx::query(
+        "update auth.users set revoked_before = greatest(revoked_before, now()) where id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if revoked {
+        emit_event(
+            &mut *tx,
+            "user.tokens_revoked",
+            &format!("user:{user_id}"),
+            serde_json::json!({ "user": user_id, "by": by }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(revoked)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Replace {
     /// The new key is enrolled, by the old one's name, and the old one revoked.

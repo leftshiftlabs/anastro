@@ -27,6 +27,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_projects, create_project))
         .routes(routes!(one_off_project))
         .routes(routes!(get_project, rename_project, delete_project))
+        .routes(routes!(revoke_project_tokens))
         .routes(routes!(update_project_settings))
         .routes(routes!(get_project_notes, update_project_notes))
         .routes(routes!(get_project_inference, update_project_inference))
@@ -291,6 +292,32 @@ async fn delete_project(
             StatusCode::CONFLICT,
             "the project still has machines; destroy them first",
         )),
+    }
+}
+
+/// Make every token about the project issued so far stop working: its
+/// threads' and machines' (which get new ones) and gateway tokens for it.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/revoke-tokens",
+    tag = "projects",
+    operation_id = "revoke_project_tokens",
+    extensions(
+        ("x-roles" = json!(["project:owner"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    responses((status = 204, description = "Revoked"), (status = 404, body = Problem))
+)]
+async fn revoke_project_tokens(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+) -> Result<StatusCode, ApiError> {
+    if orgs::revoke_project_tokens(db(&state)?, resource.id, &principal.subject()).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(StatusCode::NOT_FOUND, "no such project"))
     }
 }
 

@@ -143,6 +143,10 @@ pub enum ProjectCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Make every token about a project issued so far stop working: its
+    /// threads' and machines' (running ones get new ones) and gateway tokens
+    /// made for it. Owners only.
+    RevokeTokens { project: String },
     /// A project's settings; with flags, change them.
     ///
     /// Whether agents inside its machines may use the inference gateway with
@@ -764,6 +768,18 @@ pub async fn project_cmd(
                 )
                 .await?;
             println!("deleted {}", p.name);
+        }
+        ProjectCmd::RevokeTokens { project: p } => {
+            let p = project(session, &org, &p).await?;
+            let _: () = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/projects/{}/revoke-tokens", p.id),
+                    None,
+                )
+                .await?;
+            println!("revoked the tokens issued so far for {}", p.name);
         }
         ProjectCmd::Member { project: p, cmd } => {
             let p = project(session, &org, p.name(session)?).await?;

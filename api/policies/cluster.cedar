@@ -1246,6 +1246,14 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"revoke_invite", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("revoke_my_tokens:authenticated")
+permit (principal, action == Action::"revoke_my_tokens", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("revoke_project_tokens:project:owner")
+permit (principal, action == Action::"revoke_project_tokens", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("revoke_service_account_api_key:org:admin")
 permit (principal, action == Action::"revoke_service_account_api_key", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };

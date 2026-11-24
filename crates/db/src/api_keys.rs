@@ -15,11 +15,12 @@ use crate::{Db, emit_event};
 const TOUCH_EVERY: Duration = Duration::minutes(1);
 
 /// The conditions under which key `k` is live: unexpired, and its user
-/// enabled, or its service account enabled and not revoked since.
+/// enabled, or its service account enabled, and neither revoked since.
 macro_rules! live_key {
     () => {
         "k.expires_at > now() \
-         and (k.user_id is null or (u.id is not null and u.disabled_at is null)) \
+         and (k.user_id is null or (u.id is not null and u.disabled_at is null \
+           and (u.revoked_before is null or u.revoked_before < k.created_at))) \
          and (k.service_account_id is null or (s.id is not null and s.disabled_at is null \
            and (s.revoked_before is null or s.revoked_before < k.created_at)))"
     };

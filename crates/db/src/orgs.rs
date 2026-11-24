@@ -744,6 +744,33 @@ pub async fn project_boards(db: &Db, project: Uuid) -> Result<bool, sqlx::Error>
     )
 }
 
+/// Refuse every token about `project` issued until now (§18.4): its
+/// threads' and machines' tokens, and gateway tokens made for it. Running
+/// threads and machines get new ones.
+pub async fn revoke_project_tokens(db: &Db, project: Uuid, by: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let org: Option<Uuid> = sqlx::query_scalar(
+        "update auth.projects set revoked_before = greatest(revoked_before, now()) \
+         where id = $1 returning org_id",
+    )
+    .bind(project)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(org) = org else {
+        return Ok(false);
+    };
+    emit_event(
+        &mut *tx,
+        "project.tokens_revoked",
+        &format!("project:{project}"),
+        json!({ "org": org, "project": project, "by": by }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn delete_project(db: &Db, project: Uuid, by: &str) -> Result<Delete, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
