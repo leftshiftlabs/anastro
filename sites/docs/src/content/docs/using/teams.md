@@ -101,7 +101,8 @@ secrets bundle instead ([Running a cluster](/operate/overview/)).
 
 ## Disable a user
 
-Cluster admins list everyone in the cluster, disable and enable people, and set cluster roles:
+Cluster admins list everyone in the cluster, disable and enable people, and set cluster roles, in
+**Ops → Users** or the CLI:
 
 ```sh
 anastroctl users list                     # --disabled for only the disabled ones

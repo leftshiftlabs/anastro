@@ -16,14 +16,15 @@ import { NO_WORKERS } from "@/lib/placement";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Audit } from "./audit";
+import { Users } from "./users";
 import { Backups, Storage, Upgrades, useClusterAccess } from "./operations";
 
-const views = ["Fleet", "Backups", "Upgrades", "Storage", "Audit"] as const;
+const views = ["Fleet", "Backups", "Upgrades", "Storage", "Users", "Audit"] as const;
 export function Fleet() {
   const [view, setView] = useState<typeof views[number]>("Fleet");
   return <>
     <nav aria-label="Operations" className="flex flex-wrap gap-2 px-4 pt-4">{views.map(v => <Button key={v} variant={view === v ? "secondary" : "ghost"} aria-pressed={view === v} onClick={() => setView(v)}>{v}</Button>)}</nav>
-    {view === "Fleet" ? <FleetHosts /> : <><PageHeader title={view} /><PageBody width="wide">{view === "Backups" ? <Backups /> : view === "Upgrades" ? <Upgrades /> : view === "Storage" ? <Storage /> : <Audit />}</PageBody></>}
+    {view === "Fleet" ? <FleetHosts /> : <><PageHeader title={view} /><PageBody width="wide">{view === "Backups" ? <Backups /> : view === "Upgrades" ? <Upgrades /> : view === "Storage" ? <Storage /> : view === "Users" ? <Users /> : <Audit />}</PageBody></>}
   </>;
 }
 

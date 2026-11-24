@@ -1,7 +1,7 @@
 import { screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import type { Host } from "@/api/types";
-import { choose, fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
+import { choose, fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
 
 const GIB = 2 ** 30;
 
@@ -186,4 +186,50 @@ test("admins browse the org's and the cluster's audit, filtered, with who each a
   await choose("Scope", "Whole cluster");
   expect(await screen.findByText("host.removed")).toBeInTheDocument();
   expect(mock.find("GET", "/v1/cluster/audit").at(-1)?.query.get("decision")).toBe("deny");
+});
+
+test("cluster admins disable, enable and set the cluster roles of users", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const at = "2026-01-01T00:00:00Z";
+  const person = (id: string, name: string, cluster_role: string | null, disabled_at: string | null = null) =>
+    ({ id, name, email: `${name}@example.com`, cluster_role, disabled_at, created_at: at });
+  const mock = fakeApi({
+    ...signedIn, "GET /v1/hosts": [], "GET /v1/cluster/nodes": [],
+    "GET /v1/cluster/users": [
+      person(me.id, "frank", "cluster:admin"),
+      person("u2", "bob", null),
+      person("u3", "carol", "cluster:viewer", at),
+    ],
+    "POST /v1/cluster/users/:user/disable": person("u2", "bob", null, at),
+    "POST /v1/cluster/users/:user/enable": person("u3", "carol", "cluster:viewer"),
+    "PUT /v1/cluster/users/:user/cluster-role": problem(409, "that would leave the cluster without an enabled cluster admin"),
+  });
+  renderApp("/fleet");
+  await user.click(await screen.findByRole("button", { name: "Users" }));
+  const frank = await screen.findByTestId("user-frank");
+  expect(frank).toHaveTextContent("you");
+  expect(within(frank).queryByRole("button", { name: "Disable" })).not.toBeInTheDocument();
+  expect(screen.getByTestId("user-carol")).toHaveTextContent("Disabled");
+
+  await user.click(within(screen.getByTestId("user-bob")).getByRole("button", { name: "Disable" }));
+  expect(mock.find("POST", "/v1/cluster/users/u2/disable")).toHaveLength(1);
+  await user.click(within(screen.getByTestId("user-carol")).getByRole("button", { name: "Enable" }));
+  expect(mock.find("POST", "/v1/cluster/users/u3/enable")).toHaveLength(1);
+
+  await choose("Cluster role of frank", "No cluster role");
+  expect(mock.find("PUT", `/v1/cluster/users/${me.id}/cluster-role`)[0].body).toEqual({ cluster_role: null });
+  expect(await within(screen.getByTestId("user-frank")).findByRole("alert")).toHaveTextContent("without an enabled cluster admin");
+});
+
+test("users need the cluster:admin role", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const mock = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { ...me, cluster_role: "cluster:operator" },
+    "GET /v1/hosts": [], "GET /v1/cluster/nodes": [],
+  });
+  renderApp("/fleet");
+  await user.click(await screen.findByRole("button", { name: "Users" }));
+  expect(await screen.findByText("Users needs the cluster:admin role.")).toBeInTheDocument();
+  expect(mock.find("GET", "/v1/cluster/users")).toHaveLength(0);
 });
