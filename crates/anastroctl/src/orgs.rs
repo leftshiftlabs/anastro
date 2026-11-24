@@ -526,96 +526,134 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
         }
         OrgCmd::Audit(args) => {
             let org = org(session, flag).await?;
-            let mut query = vec![format!("limit={}", args.limit)];
-            // A user as `user:<id>`, a bare ID, or a member's name.
-            let user_id = |u: String| {
-                let org = &org;
-                async move {
-                    if let Some(id) = u.strip_prefix("user:") {
-                        return anyhow::Ok(id.to_owned());
-                    }
-                    if uuid::Uuid::parse_str(&u).is_ok() {
-                        return Ok(u);
-                    }
-                    let found: Vec<Member> = session
-                        .call(
-                            None,
-                            Method::GET,
-                            &format!("/v1/orgs/{}/members", org.id),
-                            None,
-                        )
-                        .await?;
-                    let m = found
-                        .into_iter()
-                        .find(|m| m.name == u)
-                        .with_context(|| format!("no member {u:?} in {}", org.name))?;
-                    Ok(m.user_id.to_string())
-                }
-            };
-            if let Some(u) = args.user {
-                let actor = if u.contains(':') {
-                    u
-                } else {
-                    format!("user:{}", user_id(u).await?)
-                };
-                query.push(format!("actor={}", seg(&actor)));
-            }
-            if let Some(u) = args.acting_as {
-                query.push(format!("acting_as={}", user_id(u).await?));
-            }
-            if let Some(d) = args.decision {
-                query.push(format!("decision={d}"));
-            }
-            if let Some(s) = args.until {
-                time::OffsetDateTime::parse(&s, &Rfc3339)
-                    .with_context(|| format!("--until {s:?} isn't RFC 3339"))?;
-                query.push(format!("until={}", seg(&s)));
-            }
-            if let Some(p) = args.project {
-                query.push(format!("project={}", project(session, &org, &p).await?.id));
-            }
-            if let Some(a) = args.action {
-                query.push(format!("action={}", seg(&a)));
-            }
-            if let Some(s) = args.since {
-                time::OffsetDateTime::parse(&s, &Rfc3339)
-                    .with_context(|| format!("--since {s:?} isn't RFC 3339"))?;
-                query.push(format!("since={}", seg(&s)));
-            }
-            let events: Vec<AuditEvent> = session
+            audit(session, AuditScope::Org(&org), args).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whose audit log to read.
+pub(crate) enum AuditScope<'a> {
+    Org(&'a Org),
+    /// The whole cluster's; projects named by name are in this org.
+    Cluster {
+        org: Option<&'a str>,
+    },
+}
+
+/// A user as `user:<id>`, a bare ID, or a name: a member's in an org, any
+/// user's in the cluster.
+async fn audit_user_id(
+    session: &Session,
+    scope: &AuditScope<'_>,
+    u: String,
+) -> anyhow::Result<String> {
+    if let Some(id) = u.strip_prefix("user:") {
+        return Ok(id.to_owned());
+    }
+    if uuid::Uuid::parse_str(&u).is_ok() {
+        return Ok(u);
+    }
+    match scope {
+        AuditScope::Org(org) => {
+            let found: Vec<Member> = session
                 .call(
                     None,
                     Method::GET,
-                    &format!("/v1/orgs/{}/audit?{}", org.id, query.join("&")),
+                    &format!("/v1/orgs/{}/members", org.id),
                     None,
                 )
                 .await?;
-            for e in events {
-                let what = e.payload["action"]
-                    .as_str()
-                    .map(|a| {
-                        format!(
-                            "{a} {} {}",
-                            e.payload["decision"].as_str().unwrap_or(""),
-                            e.payload["resource"].as_str().unwrap_or("")
-                        )
-                    })
-                    .unwrap_or_else(|| e.type_.clone());
-                let behalf = e.payload["acting_as"]
-                    .as_str()
-                    .map(|u| {
-                        let via = e.payload["via"].as_str().map(|v| format!(" via {v}"));
-                        format!(" for user:{u}{}", via.unwrap_or_default())
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "{} {:<52} {}{behalf}",
-                    e.created_at.format(&Rfc3339)?,
-                    e.subject,
-                    what.trim_end()
-                );
-            }
+            let m = found
+                .into_iter()
+                .find(|m| m.name == u)
+                .with_context(|| format!("no member {u:?} in {}", org.name))?;
+            Ok(m.user_id.to_string())
         }
+        AuditScope::Cluster { .. } => Ok(crate::users::find(session, &u).await?.id.to_string()),
+    }
+}
+
+/// The audit log, newest first (§18.7): an org's, or the cluster's.
+pub(crate) async fn audit(
+    session: &Session,
+    scope: AuditScope<'_>,
+    args: AuditArgs,
+) -> anyhow::Result<()> {
+    let mut query = vec![format!("limit={}", args.limit)];
+    if let Some(u) = args.user {
+        let actor = if u.contains(':') {
+            u
+        } else {
+            format!("user:{}", audit_user_id(session, &scope, u).await?)
+        };
+        query.push(format!("actor={}", seg(&actor)));
+    }
+    if let Some(u) = args.acting_as {
+        query.push(format!(
+            "acting_as={}",
+            audit_user_id(session, &scope, u).await?
+        ));
+    }
+    if let Some(d) = args.decision {
+        query.push(format!("decision={d}"));
+    }
+    if let Some(s) = args.until {
+        time::OffsetDateTime::parse(&s, &Rfc3339)
+            .with_context(|| format!("--until {s:?} isn't RFC 3339"))?;
+        query.push(format!("until={}", seg(&s)));
+    }
+    if let Some(p) = args.project {
+        let id = match &scope {
+            AuditScope::Org(org) => project(session, org, &p).await?.id,
+            AuditScope::Cluster { org } => project_id(session, *org, &p).await?,
+        };
+        query.push(format!("project={id}"));
+    }
+    if let Some(a) = args.action {
+        query.push(format!("action={}", seg(&a)));
+    }
+    if let Some(s) = args.since {
+        time::OffsetDateTime::parse(&s, &Rfc3339)
+            .with_context(|| format!("--since {s:?} isn't RFC 3339"))?;
+        query.push(format!("since={}", seg(&s)));
+    }
+    let path = match &scope {
+        AuditScope::Org(org) => format!("/v1/orgs/{}/audit", org.id),
+        AuditScope::Cluster { .. } => "/v1/cluster/audit".to_owned(),
+    };
+    let events: Vec<AuditEvent> = session
+        .call(
+            None,
+            Method::GET,
+            &format!("{path}?{}", query.join("&")),
+            None,
+        )
+        .await?;
+    for e in events {
+        let what = e.payload["action"]
+            .as_str()
+            .map(|a| {
+                format!(
+                    "{a} {} {}",
+                    e.payload["decision"].as_str().unwrap_or(""),
+                    e.payload["resource"].as_str().unwrap_or("")
+                )
+            })
+            .unwrap_or_else(|| e.type_.clone());
+        let behalf = e.payload["acting_as"]
+            .as_str()
+            .map(|u| {
+                let via = e.payload["via"].as_str().map(|v| format!(" via {v}"));
+                format!(" for user:{u}{}", via.unwrap_or_default())
+            })
+            .unwrap_or_default();
+        println!(
+            "{} {:<52} {}{behalf}",
+            e.created_at.format(&Rfc3339)?,
+            e.subject,
+            what.trim_end()
+        );
     }
     Ok(())
 }

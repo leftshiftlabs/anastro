@@ -99,6 +99,23 @@ Org ownership alone does not permit account recovery. The link is single-use and
 device in as you, and your other devices stay as they were. A cluster admin who has lost everything recovers with the operator's
 secrets bundle instead ([Running a cluster](/operate/overview/)).
 
+## Disable a user
+
+Cluster admins list everyone in the cluster, disable and enable people, and set cluster roles:
+
+```sh
+anastroctl users list                     # --disabled for only the disabled ones
+anastroctl users disable alice
+anastroctl users enable alice
+anastroctl users set-role alice cluster:admin   # or cluster:operator, cluster:viewer, none
+```
+
+A disabled user keeps their history, memberships, devices and keys, but none of them authenticates:
+open connections close and their threads pause. Enabling them brings their devices and keys back;
+their paused threads wait for someone to resume them. You can't disable yourself, and the cluster
+always keeps one enabled cluster admin. Disabling, enabling and role changes are sensitive: they work
+only from a device.
+
 ## Service accounts
 
 A service account is a non-human member for automation, such as CI. It belongs to the org with an
@@ -134,6 +151,13 @@ anastroctl org audit --since 2026-11-01T00:00:00Z --until 2026-11-08T00:00:00Z
 anastroctl org audit --user alice --action org.member.added
 anastroctl org audit --acting-as alice --decision deny   # what agents did for alice, refused
 anastroctl org audit --project api --limit 200
+```
+
+Cluster admins read the whole cluster's with the same filters, including changes to users and
+cluster roles (`user.disabled`, `user.enabled`, `user.cluster_role_changed`):
+
+```sh
+anastroctl cluster audit --action user.disabled   # or just `anastroctl audit`
 ```
 
 Each record says who acted and, when an agent acted for someone, who: a thread's requests are

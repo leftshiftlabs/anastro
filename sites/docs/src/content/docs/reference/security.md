@@ -190,6 +190,9 @@ resource and its org and project, then let Cedar decide.
 | Org | `owner`, `admin`, `member`, `viewer` |
 | Project | `owner`, `editor`, `viewer` |
 
+- Cluster admins set cluster roles and disable users (`anastroctl users`). A disabled user's
+  devices and API keys stop authenticating at once, their open connections close and their threads
+  pause; the cluster always keeps one enabled `cluster:admin`.
 - Each operation's `x-roles` in the OpenAPI document states the minimum role; those compile into
   the Cedar policies in `api/policies/`. An operation without `x-roles` fails the build, so access
   is denied by default.
@@ -219,9 +222,8 @@ reveal, are events of their own.
 
 ```sh
 anastroctl org audit           # the current org's, newest first
+anastroctl cluster audit       # the whole cluster's, for cluster admins
 ```
-
-Cluster admins read the whole cluster's with `GET /v1/cluster/audit`.
 
 :::note[Not yet]
 An audit view in the web UI, and exporting audit events over OTLP.

@@ -26,6 +26,7 @@ mod storage;
 mod terminal;
 mod threads;
 mod triggers;
+mod users;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -236,6 +237,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: orgs::OrgCmd,
     },
+    /// The cluster's users: disable them, set their cluster roles (cluster admins).
+    #[command(alias = "user")]
+    Users {
+        #[command(subcommand)]
+        cmd: users::UsersCmd,
+    },
+    /// The whole cluster's audit log, as `cluster audit` (§18.7).
+    Audit(orgs::AuditArgs),
     /// Your devices and API keys.
     Account {
         #[command(subcommand)]
@@ -519,6 +528,10 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: fs::FsCmd,
     },
+    /// The whole cluster's audit log, newest first (§18.7).
+    ///
+    /// For cluster admins; `org audit` is one org's.
+    Audit(orgs::AuditArgs),
 }
 
 #[derive(Subcommand)]
@@ -1185,6 +1198,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
+        Cmd::Users { cmd } => {
+            let session = ctx.session().await?;
+            let result = users::run(&session, cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Audit(args) => cluster(&ctx, ClusterCmd::Audit(args)).await,
         Cmd::Account {
             cmd: AccountCmd::Device { cmd: DeviceCmd::Id },
         } => {
@@ -1758,6 +1778,13 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
+        ClusterCmd::Audit(args) => {
+            let session = ctx.session().await?;
+            let scope = orgs::AuditScope::Cluster { org: ctx.org() };
+            let result = orgs::audit(&session, scope, args).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -1871,7 +1898,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 18);
+        assert_eq!(super::command().get_subcommands().count(), 20);
     }
 
     #[test]
@@ -2079,5 +2106,34 @@ mod tests {
                 .is_err()
         );
         parse(&["anastroctl", "thread", "set", id, "--pinned", "--settled"]);
+    }
+
+    #[test]
+    fn users_and_cluster_audit_parse() {
+        for args in [
+            vec!["anastroctl", "users", "list", "--disabled"],
+            vec!["anastroctl", "users", "disable", "bob"],
+            vec!["anastroctl", "users", "enable", "bob"],
+            vec!["anastroctl", "users", "set-role", "bob", "cluster:admin"],
+            vec!["anastroctl", "users", "set-role", "bob", "viewer"],
+            vec!["anastroctl", "users", "set-role", "bob", "none"],
+            vec![
+                "anastroctl",
+                "cluster",
+                "audit",
+                "--user",
+                "bob",
+                "--limit",
+                "5",
+            ],
+            vec!["anastroctl", "audit", "--action", "user.disabled"],
+        ] {
+            parse(&args);
+        }
+        assert!(
+            command()
+                .try_get_matches_from(["anastroctl", "users", "set-role", "bob", "owner"])
+                .is_err()
+        );
     }
 }

@@ -41,6 +41,8 @@ These work with every command. Each command's own options are listed under it.
 | [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
 | [`project`](#anastroctl-project) | Projects in the current org: members, repositories, secrets, notes. |
 | [`org`](#anastroctl-org) | Orgs you belong to, and the current one: members, invites, service accounts. |
+| [`users`](#anastroctl-users) | The cluster's users: disable them, set their cluster roles (cluster admins). |
+| [`audit`](#anastroctl-audit) | The whole cluster's audit log, as `cluster audit`. |
 | [`account`](#anastroctl-account) | Your devices and API keys. |
 | [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
 | [`apps`](#anastroctl-apps) | Apps connected to other services: GitHub and Linear. |
@@ -779,6 +781,7 @@ anastroctl board column [OPTIONS] <COMMAND>
 | --- | --- |
 | [`add`](#anastroctl-board-column-add) | Add a column, at the end unless `--position` says otherwise. |
 | [`edit`](#anastroctl-board-column-edit) | Rename or move a column, or set or remove its step. |
+| [`events`](#anastroctl-board-column-events) | Replace a column's workflow events from JSON, or restore legacy step behavior. |
 | [`gate`](#anastroctl-board-column-gate) | Set or remove a column's gate: its cards stay until approved. |
 | [`rules`](#anastroctl-board-column-rules) | Where a column's cards go when their thread's pull requests merge or close. |
 | [`linear-state`](#anastroctl-board-column-linear-state) | The Linear state a column moves its Linear cards' issues to, per team. |
@@ -834,6 +837,26 @@ anastroctl board column edit [OPTIONS] <BOARD> <COLUMN>
 | `--effort <EFFORT>` |  |
 | `--access <ACCESS>` | For threads the step starts. One of `full`, `supervised`. |
 | `--advance <ADVANCE>` | One of `manual`, `when-done`. |
+
+## anastroctl board column events
+
+Replace a column's workflow events from JSON, or restore legacy step behavior.
+
+```sh
+anastroctl board column events [OPTIONS] <BOARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--file <FILE>` | A JSON object with on\_enter, on\_exit, on\_turn\_start and on\_turn\_complete action lists. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--off` |  |
 
 ## anastroctl board column gate
 
@@ -2797,6 +2820,91 @@ anastroctl org audit [OPTIONS]
 | `--until <UNTIL>` | Before this moment (RFC 3339). |
 | `--limit <LIMIT>` | Default: `50`. |
 
+## anastroctl users
+
+The cluster's users: disable them, set their cluster roles (cluster admins).
+
+```sh
+anastroctl users [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-users-list) | Every user in the cluster, with their cluster role. |
+| [`disable`](#anastroctl-users-disable) | Disable a user, by name or ID. |
+| [`enable`](#anastroctl-users-enable) | Enable a disabled user again. |
+| [`set-role`](#anastroctl-users-set-role) | Set a user's cluster role, or take it away with `none`. |
+
+## anastroctl users list
+
+Every user in the cluster, with their cluster role.
+
+```sh
+anastroctl users list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--disabled` | Only disabled users. |
+
+## anastroctl users disable
+
+Disable a user, by name or ID.
+
+They keep their history, but none of their devices or API keys authenticates, and their threads are paused.
+
+```sh
+anastroctl users disable [OPTIONS] <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+## anastroctl users enable
+
+Enable a disabled user again.
+
+```sh
+anastroctl users enable [OPTIONS] <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+## anastroctl users set-role
+
+Set a user's cluster role, or take it away with `none`.
+
+```sh
+anastroctl users set-role [OPTIONS] <USER> <ROLE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+| `<ROLE>` | One of `cluster:admin`, `cluster:operator`, `cluster:viewer`, `none`. |
+
+## anastroctl audit
+
+The whole cluster's audit log, as `cluster audit`.
+
+```sh
+anastroctl audit [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--user <USER>` | Only what this user did (`user:<id>`, or a user name). |
+| `-p, --project <PROJECT>` | Only this project's records. |
+| `--action <ACTION>` | An operation ID (`create_project`) or event type (`org.member.added`). |
+| `--acting-as <ACTING_AS>` | Only what was done on this user's behalf, by their threads or through `/mcp` (`user:<id>`, a user ID, or a user name). |
+| `--decision <DECISION>` | Only allowed or only denied requests. One of `allow`, `deny`. |
+| `--since <SINCE>` | From this moment on (RFC 3339). |
+| `--until <UNTIL>` | Before this moment (RFC 3339). |
+| `--limit <LIMIT>` | Default: `50`. |
+
 ## anastroctl account
 
 Your devices and API keys.
@@ -3704,6 +3812,7 @@ anastroctl cluster [OPTIONS] <COMMAND>
 | [`hardware`](#anastroctl-cluster-hardware) | Every node's hardware, health and benchmarks. |
 | [`host`](#anastroctl-cluster-host) | Worker hosts: cordon, drain, rebalance. |
 | [`fs`](#anastroctl-cluster-fs) | The workspace filesystem: GC, and reindexing after a restore. |
+| [`audit`](#anastroctl-cluster-audit) | The whole cluster's audit log, newest first. |
 
 Operator options, accepted before or after the subcommand:
 
@@ -4711,6 +4820,27 @@ anastroctl cluster fs gc [OPTIONS]
 | `--now` | Run a pass now rather than on [filesystem.gc] schedule. |
 | `--no-wait` | Return once the pass is asked for. |
 | `--timeout <TIMEOUT>` | How long to wait for the pass. Default: `10m`. |
+
+## anastroctl cluster audit
+
+The whole cluster's audit log, newest first.
+
+For cluster admins; `org audit` is one org's.
+
+```sh
+anastroctl cluster audit [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--user <USER>` | Only what this user did (`user:<id>`, or a user name). |
+| `-p, --project <PROJECT>` | Only this project's records. |
+| `--action <ACTION>` | An operation ID (`create_project`) or event type (`org.member.added`). |
+| `--acting-as <ACTING_AS>` | Only what was done on this user's behalf, by their threads or through `/mcp` (`user:<id>`, a user ID, or a user name). |
+| `--decision <DECISION>` | Only allowed or only denied requests. One of `allow`, `deny`. |
+| `--since <SINCE>` | From this moment on (RFC 3339). |
+| `--until <UNTIL>` | Before this moment (RFC 3339). |
+| `--limit <LIMIT>` | Default: `50`. |
 
 ## anastroctl node
 
