@@ -40,9 +40,13 @@ use uuid::Uuid;
 
 pub use crypto::Key;
 
-/// How often orgs without a KEK get one: "when the org is created" (§13.13)
-/// within this, whoever creates it.
+/// How often orgs without a KEK get one, whoever creates them, should the
+/// doorbell ([`DOORBELL`]) not reach this `keyd`.
 const SWEEP: Duration = Duration::from_secs(5);
+
+/// `pg_notify` channel a new org rings (migration 0120), with its ID: "when
+/// the org is created" (§13.13).
+pub const DOORBELL: &str = "anastro_keyd";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -240,6 +244,43 @@ impl Keyd {
             tracing::info!(%org, ?kind, ?lineage, "generated a key for the catalog");
         }
         Ok(())
+    }
+
+    /// Sweep when a new org rings [`DOORBELL`], and every `every` besides;
+    /// without the doorbell, only every `every`. Runs until dropped.
+    pub async fn watch(self: Arc<Self>, every: Duration) {
+        let mut doorbell = None;
+        loop {
+            if doorbell.is_none() {
+                doorbell = match sqlx::postgres::PgListener::connect_with(self.db.pool()).await {
+                    Ok(mut l) => match l.listen(DOORBELL).await {
+                        Ok(()) => Some(l),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "listening for new orgs; sweeping instead");
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(error = %e, "listening for new orgs; sweeping instead");
+                        None
+                    }
+                };
+            }
+            if let Err(e) = self.sweep().await {
+                tracing::warn!(error = %e, "giving new orgs their KEKs");
+            }
+            match doorbell.as_mut() {
+                Some(l) => match tokio::time::timeout(every, l.recv()).await {
+                    Ok(Ok(_)) | Err(_) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "listening for new orgs");
+                        doorbell = None;
+                        tokio::time::sleep(every).await;
+                    }
+                },
+                None => tokio::time::sleep(every).await,
+            }
+        }
     }
 
     /// RO tokens are online-authorized so revoking their source grant also
@@ -526,17 +567,7 @@ pub async fn run(args: Args, shutdown: impl Future<Output = ()>) -> anyhow::Resu
                 }
             }
         }),
-        tokio::spawn({
-            let keyd = keyd.clone();
-            async move {
-                loop {
-                    if let Err(e) = keyd.sweep().await {
-                        tracing::warn!(error = %e, "giving new orgs their KEKs");
-                    }
-                    tokio::time::sleep(SWEEP).await;
-                }
-            }
-        }),
+        tokio::spawn(keyd.clone().watch(SWEEP)),
     ];
     shutdown.await;
     for t in tasks {

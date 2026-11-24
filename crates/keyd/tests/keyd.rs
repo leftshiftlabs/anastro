@@ -365,6 +365,38 @@ async fn every_org_gets_a_kek(pool: PgPool) {
     assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+async fn has_kek(pool: &PgPool, org: Uuid, within: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let found: bool =
+            sqlx::query_scalar("select exists (select from keyd.org_keks where org_id = $1)")
+                .bind(org)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if found || tokio::time::Instant::now() > deadline {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_new_org_rings_for_its_kek(pool: PgPool) {
+    let w = world(pool).await;
+    let first = org(&w.pool).await;
+    // Sweeping only hourly: the doorbell is what gives a new org its KEK.
+    let watch = tokio::spawn(w.keyd.clone().watch(std::time::Duration::from_secs(3600)));
+    // The first sweep runs once it listens.
+    assert!(has_kek(&w.pool, first, std::time::Duration::from_secs(10)).await);
+    let second = org(&w.pool).await;
+    assert!(
+        has_kek(&w.pool, second, std::time::Duration::from_secs(3)).await,
+        "the doorbell woke keyd"
+    );
+    watch.abort();
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn the_catalog_gets_its_wrapped_keys(pool: PgPool) {
     use data_encoding::BASE64;
