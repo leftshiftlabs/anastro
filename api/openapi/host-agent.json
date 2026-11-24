@@ -1,0 +1,488 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anastro anastro/agent/1",
+    "description": "What host agents call on apid (anastro/agent/1, §5.2, §11.4). The bodies are agent-proto's Rust types; this document is here for the roles.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/v1/agent/heartbeat": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "What the host runs, and back what it should (level-triggered).",
+        "operationId": "agent_heartbeat",
+        "requestBody": {
+          "description": "agent-proto's `Heartbeat`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The host's desired set"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/git-commit": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "A signed commit of the machine's changes (§19.3).",
+        "operationId": "agent_git_commit",
+        "responses": {
+          "200": {
+            "description": "Committed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/git-credential": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "A git credential for one of the machine's project's repositories.",
+        "operationId": "agent_git_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "agent-proto's `secrets::GitCredentialRequest`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/git/{owner}/{repo}/{*operation}": {
+      "get": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_git_refs",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_git_push",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/github/{*path}": {
+      "get": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_github_get",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "put": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_github_put",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_github_post",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_github_delete",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_github_patch",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/inference-token": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "A machine token for the machine, bound to it and its acting-as user\n(the attached thread's, else its owner), when the cluster and its project\nallow them; else why not.",
+        "operationId": "agent_inference_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "agent-proto's `secrets::InferenceTokenRequest`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The token, or why there is none"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/inference/{*rest}": {
+      "get": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_inference_get",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      },
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "operationId": "agent_inference_post",
+        "responses": {
+          "200": {
+            "description": "Passed on"
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/package-refusals": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "What the egress proxy refused for the machine.",
+        "operationId": "agent_package_refused",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "agent-proto's `firewall::PackageRefusal`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/secrets": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "The machine's secrets, for its workspace's declarations (§19.6).",
+        "operationId": "agent_machine_secrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "agent-proto's `secrets::SecretsRequest`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The secrets"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/machines/{id}/secrets/save": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "A secret the machine asks to save, for a person to approve (§19.7).",
+        "operationId": "agent_save_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "agent-proto's `secrets::SaveSecret`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved or held"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agent"
+        ]
+      }
+    },
+    "/v1/agent/register": {
+      "post": {
+        "tags": [
+          "agent"
+        ],
+        "summary": "Register a host agent. The node it runs on vouches for its endpoint with\na signature by the node's key, the endpoint the control plane knows the\nnode by: registered in `auth.nodes` (control-plane nodes), or named in\nthis node's signed config (§4.4). Open to endpoints that aren't\nenrolled: registering is what enrolls one.",
+        "operationId": "agent_register",
+        "requestBody": {
+          "description": "agent-proto's `RegisterRequest`",
+          "content": {
+            "application/json": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Registered"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details.",
+        "required": [
+          "title",
+          "status"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -10,8 +10,7 @@ use anastro_db::machines as db;
 use anastro_iroh_transport::Peer;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde_json::json;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -20,17 +19,24 @@ use super::db as database;
 use crate::{ApiError, AppState};
 
 /// On `anastro/agent/1`.
-pub fn agent_router() -> Router<AppState> {
-    Router::new().route(
-        "/v1/agent/machines/{id}/package-refusals",
-        post(package_refused),
-    )
+pub fn agent_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(package_refused))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(package_refusals))
 }
 
+/// What the egress proxy refused for the machine.
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/package-refusals",
+    tag = "agent",
+    operation_id = "agent_package_refused",
+    request_body(content_type = "application/json", description = "agent-proto's `firewall::PackageRefusal`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "Recorded"), (status = 404, body = Problem))
+)]
 async fn package_refused(
     State(state): State<AppState>,
     peer: Option<Extension<Peer>>,

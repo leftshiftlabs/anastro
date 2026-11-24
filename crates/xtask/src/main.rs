@@ -28,6 +28,9 @@ fn codegen(check: bool) -> anyhow::Result<()> {
     let (node_schema, node_policies) = anastro_api::policies(&node, "api/openapi/node.json")?;
     let dwfs = anastro_api::dwfs_openapi();
     let (dwfs_schema, dwfs_policies) = anastro_api::policies(&dwfs, "api/openapi/dwfs.json")?;
+    let agent = anastro_api::agent_openapi();
+    let (agent_schema, agent_policies) =
+        anastro_api::policies(&agent, "api/openapi/host-agent.json")?;
     let maintenance = anastro_api::maintenance_openapi();
     let (maintenance_schema, maintenance_policies) =
         anastro_api::policies(&maintenance, "api/openapi/maintenance.json")?;
@@ -55,6 +58,12 @@ fn codegen(check: bool) -> anyhow::Result<()> {
         ("api/openapi/dwfs.json", json(serde_json::to_value(&dwfs)?)?),
         ("api/policies/dwfs.cedarschema", dwfs_schema),
         ("api/policies/dwfs.cedar", dwfs_policies),
+        (
+            "api/openapi/host-agent.json",
+            json(serde_json::to_value(&agent)?)?,
+        ),
+        ("api/policies/host-agent.cedarschema", agent_schema),
+        ("api/policies/host-agent.cedar", agent_policies),
         (
             "schema/anastro.config.schema.json",
             json(anastro_config::json_schema())?,

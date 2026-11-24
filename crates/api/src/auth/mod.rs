@@ -107,6 +107,12 @@ pub enum Principal {
     Runner {
         endpoint: String,
     },
+    /// A registered host agent (§11.4), by its row in `machines.hosts`: the
+    /// `agent` role on `anastro/agent/1`, and nothing else.
+    Host {
+        id: Uuid,
+        node: String,
+    },
     /// A thread token (§17.4, §18.6): the agents sidecar calling for a thread,
     /// with no more than its acting-as user's access. Only operations whose
     /// `x-roles` list `thread` admit it.
@@ -142,10 +148,7 @@ impl From<Identity> for Principal {
                 key: None,
             },
             Identity::Node { name } => Self::Node { name },
-            // Enrolled so it gets past the handshake to `anastro/agent/1`
-            // and `dwfs/1`, which check it themselves; it holds no role on
-            // these APIs.
-            Identity::Host { .. } => Self::Anonymous,
+            Identity::Host { id, node } => Self::Host { id, node },
             Identity::Enrollment { id } => Self::Enrollment { id },
             // Who a key acts as is looked up by `apid`; nodes give it nothing.
             Identity::ApiKey { .. } => Self::Anonymous,
@@ -192,6 +195,7 @@ impl Principal {
             Self::Deploy { key } => format!("deploy:{key}"),
             Self::Plan { key } => format!("plan:{key}"),
             Self::Runner { endpoint } => format!("runner:{endpoint}"),
+            Self::Host { id, .. } => format!("host:{id}"),
             Self::Thread { id, .. } => format!("thread:{id}"),
             Self::Agents => "agents".into(),
             Self::Enrollment { id } => format!("enrollment:{id}"),
@@ -232,6 +236,7 @@ impl Principal {
             Self::Deploy { .. } => Some("deploy_key"),
             Self::Plan { .. } => Some("plan_key"),
             Self::Runner { .. } => Some("runner_key"),
+            Self::Host { .. } => Some("host_key"),
             Self::Thread { .. } => Some("thread_token"),
             Self::Agents => Some("agents_socket"),
             Self::Enrollment { .. } => Some("enrollment_key"),
@@ -472,7 +477,10 @@ async fn authorize(
         req.extensions_mut().insert(access);
     }
     let response = next.run(req).await;
-    if mutating && principal != Principal::Anonymous {
+    if mutating
+        && principal != Principal::Anonymous
+        && !UNAUDITED_OPERATIONS.contains(&op.id.as_str())
+    {
         let status = Some(response.status().as_u16());
         audit(
             gate, &principal, &on_behalf, &op.id, resource, "allow", status, request_id,
@@ -481,6 +489,11 @@ async fn authorize(
     }
     Ok(response)
 }
+
+/// Allowed requests that write no audit event: a host's heartbeat every few
+/// seconds, and each model call a machine makes, would flood the log, and
+/// `machines.hosts` and the gateway's usage records already have them (§18.7).
+const UNAUDITED_OPERATIONS: &[&str] = &["agent_heartbeat", "agent_inference_post"];
 
 /// What a pairing key may do.
 const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];

@@ -1,44 +1,114 @@
 //! Git credentials and secrets for machines on `anastro/agent/1` (§19.3,
-//! §19.6, §19.7). Only the host agent of the host a machine is placed on may
-//! ask for it: the iroh peer must be that host's endpoint.
+//! §19.6, §19.7), for host agents (the `agent` role). Only the host agent of
+//! the host a machine is placed on may ask for it: the iroh peer must be
+//! that host's endpoint.
 
 use anastro_agent_proto::secrets::{
     GitCredential, GitCredentialRequest, MachineSecrets, SaveSecret, SecretSaved, SecretsRequest,
 };
+use anastro_api_types::Problem;
 use anastro_db::integrations::{self as store, MachineContext};
 use anastro_iroh_transport::Peer;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::handler::Handler;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::response::Response;
+use axum::{Extension, Json};
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::{github, integrations, secrets};
 use crate::{ApiError, AppState};
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/v1/agent/machines/{id}/git-credential",
-            post(git_credential),
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(git_credential))
+        .routes(routes!(machine_secrets))
+        .routes(routes!(save_secret))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(git_commit))
+                .layer(DefaultBodyLimit::max(8 << 20)),
         )
-        .route(
-            "/v1/agent/machines/{id}/git-commit",
-            post(super::git::commit).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(git_refs, git_push))
+                .layer(DefaultBodyLimit::max(64 << 20)),
         )
-        .route(
-            "/v1/agent/machines/{id}/git/{owner}/{repo}/{*operation}",
-            get(super::git::proxy)
-                .post(super::git::proxy)
-                .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(
+                    github_get,
+                    github_post,
+                    github_patch,
+                    github_put,
+                    github_delete
+                ))
+                .layer(DefaultBodyLimit::max(8 << 20)),
         )
-        .route(
-            "/v1/agent/machines/{id}/github/{*path}",
-            axum::routing::any(super::gh::proxy)
-                .layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
-        )
-        .route("/v1/agent/machines/{id}/secrets", post(machine_secrets))
-        .route("/v1/agent/machines/{id}/secrets/save", post(save_secret))
+}
+
+crate::agent::agent_operation!(
+    git_refs,
+    get,
+    "/v1/agent/machines/{id}/git/{owner}/{repo}/{*operation}",
+    "agent_git_refs",
+    super::git::proxy
+);
+crate::agent::agent_operation!(
+    git_push,
+    post,
+    "/v1/agent/machines/{id}/git/{owner}/{repo}/{*operation}",
+    "agent_git_push",
+    super::git::proxy
+);
+crate::agent::agent_operation!(
+    github_get,
+    get,
+    "/v1/agent/machines/{id}/github/{*path}",
+    "agent_github_get",
+    super::gh::proxy
+);
+crate::agent::agent_operation!(
+    github_post,
+    post,
+    "/v1/agent/machines/{id}/github/{*path}",
+    "agent_github_post",
+    super::gh::proxy
+);
+crate::agent::agent_operation!(
+    github_patch,
+    patch,
+    "/v1/agent/machines/{id}/github/{*path}",
+    "agent_github_patch",
+    super::gh::proxy
+);
+crate::agent::agent_operation!(
+    github_put,
+    put,
+    "/v1/agent/machines/{id}/github/{*path}",
+    "agent_github_put",
+    super::gh::proxy
+);
+crate::agent::agent_operation!(
+    github_delete,
+    delete,
+    "/v1/agent/machines/{id}/github/{*path}",
+    "agent_github_delete",
+    super::gh::proxy
+);
+
+/// A signed commit of the machine's changes (§19.3).
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/git-commit",
+    tag = "agent",
+    operation_id = "agent_git_commit",
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "Committed"), (status = 404, body = Problem))
+)]
+async fn git_commit(State(state): State<AppState>, req: Request) -> Response {
+    Handler::call(super::git::commit, req, state).await
 }
 
 /// The machine, if the caller is the host agent it runs on.
@@ -64,6 +134,16 @@ pub(crate) async fn placed(
     Ok(m)
 }
 
+/// A git credential for one of the machine's project's repositories.
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/git-credential",
+    tag = "agent",
+    operation_id = "agent_git_credential",
+    request_body(content_type = "application/json", description = "agent-proto's `secrets::GitCredentialRequest`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "The credential"), (status = 404, body = Problem))
+)]
 async fn git_credential(
     State(state): State<AppState>,
     peer: Option<Extension<Peer>>,
@@ -96,6 +176,16 @@ async fn git_credential(
     }
 }
 
+/// The machine's secrets, for its workspace's declarations (§19.6).
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/secrets",
+    tag = "agent",
+    operation_id = "agent_machine_secrets",
+    request_body(content_type = "application/json", description = "agent-proto's `secrets::SecretsRequest`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "The secrets"), (status = 404, body = Problem))
+)]
 async fn machine_secrets(
     State(state): State<AppState>,
     peer: Option<Extension<Peer>>,
@@ -118,6 +208,16 @@ async fn machine_secrets(
     Ok(Json(secrets::machine_secrets(i, db, &m, &req, env).await?))
 }
 
+/// A secret the machine asks to save, for a person to approve (§19.7).
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/secrets/save",
+    tag = "agent",
+    operation_id = "agent_save_secret",
+    request_body(content_type = "application/json", description = "agent-proto's `secrets::SaveSecret`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "Saved or held"), (status = 404, body = Problem))
+)]
 async fn save_secret(
     State(state): State<AppState>,
     peer: Option<Extension<Peer>>,

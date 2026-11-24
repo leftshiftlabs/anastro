@@ -320,7 +320,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
 
     // Only the host agent of the machine's host gets one.
     let (status, _) = c.token_for(c.machine, SecretKey::generate().public()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let token = c.token().await.expect("a token");
 
     // Through the host agent: the gateway's endpoints, as the machine.
@@ -362,14 +362,14 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
     );
 
     // Nothing else of apid's, whatever the token.
-    for (method, rest) in [
-        (Method::GET, "accounts"),
-        (Method::POST, "tokens"),
-        (Method::GET, "../../projects"),
-        (Method::DELETE, "responses"),
+    for (method, rest, refused) in [
+        (Method::GET, "accounts", StatusCode::NOT_FOUND),
+        (Method::POST, "tokens", StatusCode::NOT_FOUND),
+        (Method::GET, "../../projects", StatusCode::NOT_FOUND),
+        (Method::DELETE, "responses", StatusCode::FORBIDDEN),
     ] {
         let (status, _) = c.inside(c.machine, method, rest, &token, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{rest}");
+        assert_eq!(status, refused, "{rest}");
     }
     // Not from outside the machine, nor through another machine's host port.
     let auth = format!("Bearer {token}");
@@ -397,7 +397,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = c.models("").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, v) = c

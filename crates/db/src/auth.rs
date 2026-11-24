@@ -24,8 +24,8 @@ pub enum Identity {
     Node {
         name: String,
     },
-    /// An enrolled host agent (§11.4): it reaches `anastro/agent/1` and
-    /// `dwfs/1`, and has no role on the node or cluster API.
+    /// An enrolled host agent (§11.4): the `agent` role on `anastro/agent/1`,
+    /// a runner on `dwfs/1`, and no role on the node or cluster API.
     Host {
         id: Uuid,
         node: String,
@@ -91,14 +91,20 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
     .bind(endpoint_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(
-        user.map(|(id, name, cluster_role, pairing)| Identity::User {
+    if let Some((id, name, cluster_role, pairing)) = user {
+        return Ok(Some(Identity::User {
             id,
             name,
             cluster_role,
             device: device_name_for(endpoint_id, pairing),
-        }),
-    )
+        }));
+    }
+    let host: Option<(Uuid, String)> =
+        sqlx::query_as("select id, node from machines.hosts where endpoint_id = $1")
+            .bind(endpoint_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(host.map(|(id, node)| Identity::Host { id, node }))
 }
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it

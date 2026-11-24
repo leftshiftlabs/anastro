@@ -4,7 +4,8 @@
 //! holding it or a role that implies it, at the cluster or at the resource's
 //! org or project. `thread` admits thread tokens: on a resource, holding one
 //! of the operation's project roles (as their acting-as user, §18.6);
-//! without one, any thread.
+//! without one, any thread. `agent` admits registered host agents alone,
+//! and they hold nothing else.
 
 use std::sync::Arc;
 
@@ -13,7 +14,9 @@ use anastro_api::auth::policy::{
 };
 use anastro_api::auth::resource::SCOPED_ROLES;
 use anastro_api::auth::{Access, Kind, Principal, Resource};
-use anastro_api::{cluster_openapi, maintenance_openapi, node_openapi};
+use anastro_api::{
+    agent_openapi, cluster_openapi, dwfs_openapi, maintenance_openapi, node_openapi,
+};
 use uuid::Uuid;
 
 fn user(role: Option<&str>) -> Principal {
@@ -51,7 +54,21 @@ fn principals() -> Vec<(Principal, Vec<&'static str>)> {
         (user(Some("cluster:admin")), vec!["cluster:admin"]),
         (service_account(), vec![]),
         (thread(), vec!["thread"]),
+        (
+            Principal::Runner {
+                endpoint: "e".into(),
+            },
+            vec!["runner"],
+        ),
+        (host(), vec!["agent"]),
     ]
+}
+
+fn host() -> Principal {
+    Principal::Host {
+        id: Uuid::now_v7(),
+        node: "w1".into(),
+    }
 }
 
 fn thread() -> Principal {
@@ -189,6 +206,8 @@ fn every_role_on_every_operation() {
         (cluster_openapi(), CLUSTER_RULES),
         (node_openapi(), ""),
         (maintenance_openapi(), ""),
+        (dwfs_openapi(), ""),
+        (agent_openapi(), ""),
     ] {
         check_spec(&spec, rules);
     }
@@ -249,6 +268,46 @@ fn unknown_operations_are_denied() {
     let policies = Policies::from_spec(&cluster_openapi()).unwrap();
     for (principal, _) in principals() {
         assert!(!policies.allows(&principal, "no_such_operation"));
+    }
+}
+
+/// A host agent registers as anyone does and then takes the `agent` role on
+/// `anastro/agent/1`, and nothing elsewhere but what anyone may (§18.2).
+#[test]
+fn host_agents_hold_only_the_agent_role() {
+    let agent = agent_openapi();
+    let policies = Policies::from_spec(&agent).unwrap();
+    for op in operations(&agent).unwrap() {
+        let public = op.roles.iter().any(|r| r == PUBLIC);
+        assert!(policies.allows(&host(), &op.id), "{}", op.id);
+        assert_eq!(
+            policies.allows(&Principal::Anonymous, &op.id),
+            public,
+            "{}",
+            op.id
+        );
+        assert_eq!(
+            policies.allows(&user(Some("cluster:admin")), &op.id),
+            public,
+            "{}",
+            op.id
+        );
+    }
+    for (spec, rules) in [
+        (cluster_openapi(), CLUSTER_RULES),
+        (node_openapi(), ""),
+        (dwfs_openapi(), ""),
+    ] {
+        let policies = Policies::from_spec_with_rules(&spec, rules).unwrap();
+        for op in operations(&spec).unwrap() {
+            let public = op.roles.iter().any(|r| r == PUBLIC);
+            assert_eq!(
+                policies.allows(&host(), &op.id),
+                public && op.resource.is_none(),
+                "{}",
+                op.id
+            );
+        }
     }
 }
 

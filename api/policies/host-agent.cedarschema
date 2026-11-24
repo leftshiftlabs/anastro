@@ -1,0 +1,80 @@
+// Generated from the x-roles in api/openapi/host-agent.json by `cargo xtask codegen`. Do not edit.
+
+    entity Role in [Role];
+    entity Group in [Group];
+    entity User in [Role, Group];
+    entity Node in [Role];
+    entity Operator in [Role];
+    entity Runner in [Role];
+    entity Host in [Role];
+    entity Agents in [Role];
+    entity Anonymous;
+    entity Cluster;
+    entity Org {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+};
+    entity Project in [Org] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity ServiceAccount in [Role, Group] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity Machine in [Project] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity Thread in [Project, Role, Group] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+  assistant_of?: User,
+};
+    type AuthContext = {
+      auth_method: String,
+    };
+    
+action "agent_git_commit",
+  "agent_git_credential",
+  "agent_git_push",
+  "agent_git_refs",
+  "agent_github_delete",
+  "agent_github_get",
+  "agent_github_patch",
+  "agent_github_post",
+  "agent_github_put",
+  "agent_heartbeat",
+  "agent_inference_get",
+  "agent_inference_post",
+  "agent_inference_token",
+  "agent_machine_secrets",
+  "agent_package_refused",
+  "agent_register",
+  "agent_save_secret" appliesTo {
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
+  resource: [Cluster],
+  context: AuthContext,
+};

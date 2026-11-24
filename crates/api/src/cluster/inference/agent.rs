@@ -14,8 +14,8 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::{MachineGrant, gateway};
@@ -26,14 +26,28 @@ use crate::{ApiError, AppState};
 /// sooner (§18.4); the host agent gets a new one before this runs out.
 pub const MACHINE_TOKEN_TTL: time::Duration = time::Duration::hours(1);
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/v1/agent/machines/{id}/inference-token", post(token))
-        .route(
-            "/v1/agent/machines/{id}/inference/{*rest}",
-            any(forward).layer(DefaultBodyLimit::max(64 << 20)),
-        )
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(token)).merge(
+        OpenApiRouter::new()
+            .routes(routes!(inference_get, inference_post))
+            .layer(DefaultBodyLimit::max(64 << 20)),
+    )
 }
+
+crate::agent::agent_operation!(
+    inference_get,
+    get,
+    "/v1/agent/machines/{id}/inference/{*rest}",
+    "agent_inference_get",
+    forward
+);
+crate::agent::agent_operation!(
+    inference_post,
+    post,
+    "/v1/agent/machines/{id}/inference/{*rest}",
+    "agent_inference_post",
+    forward
+);
 
 fn none(reason: impl Into<String>, recheck_secs: u64) -> Json<MachineInference> {
     Json(MachineInference {
@@ -47,6 +61,15 @@ fn none(reason: impl Into<String>, recheck_secs: u64) -> Json<MachineInference> 
 /// A machine token for the machine, bound to it and its acting-as user
 /// (the attached thread's, else its owner), when the cluster and its project
 /// allow them; else why not.
+#[utoipa::path(
+    post,
+    path = "/v1/agent/machines/{id}/inference-token",
+    tag = "agent",
+    operation_id = "agent_inference_token",
+    request_body(content_type = "application/json", description = "agent-proto's `secrets::InferenceTokenRequest`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "The token, or why there is none"), (status = 404, body = anastro_api_types::Problem))
+)]
 async fn token(
     State(state): State<AppState>,
     peer: Option<Extension<Peer>>,

@@ -566,10 +566,43 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
             Some(json!({ "protocol": "https", "host": "github.com", "path": "acme/api.git" })),
         )
         .await;
-    // Anything but a registered host is turned away before its body is read.
+    // Anything but a registered host is turned away before its body is read:
+    // an unknown endpoint is nobody, and a person's device holds no `agent`.
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = c
+        .send(
+            &c.agent,
+            Method::POST,
+            &format!("/v1/agent/machines/{}/git-credential", c.machine),
+            Some(c.alice),
+            Some(json!({ "protocol": "https", "host": "github.com", "path": "acme/api.git" })),
+        )
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, cred) = c.credential("acme/api.git").await;
     assert_eq!(status, StatusCode::OK, "{cred}");
+    // The gate records the host agent as it does any caller (§18.7).
+    let host_id: Uuid = sqlx::query_scalar("select id from machines.hosts where endpoint_id = $1")
+        .bind(c.host.to_string())
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    let audited: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select subject, payload->>'credential', payload->>'decision' from core.events \
+         where type = 'audit.request' and payload->>'action' = 'agent_git_credential' \
+         order by id desc limit 1",
+    )
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        (
+            format!("host:{host_id}"),
+            Some("host_key".into()),
+            Some("allow".into())
+        )
+    );
     assert_eq!(cred["username"], "x-access-token");
     assert_eq!(cred["password"], "ghs_fake0001");
     let minted = c.github.minted();
@@ -2733,7 +2766,7 @@ async fn gh_reaches_github_through_apid_with_a_token_the_machine_never_sees(pool
     req.extensions_mut()
         .insert(Peer(SecretKey::generate().public()));
     let res = c.agent.clone().oneshot(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Pull request rules (docs/board-automation.md §6.2): the board worker
@@ -4464,7 +4497,7 @@ async fn package_refusals_from_the_host_reach_the_machines_viewers(pool: PgPool)
             Some(refusal),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(c.events("machine.package_refused").await, 1);
 
     let list = c

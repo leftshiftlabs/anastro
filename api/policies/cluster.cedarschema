@@ -6,6 +6,7 @@
     entity Node in [Role];
     entity Operator in [Role];
     entity Runner in [Role];
+    entity Host in [Role];
     entity Agents in [Role];
     entity Anonymous;
     entity Cluster;
@@ -204,7 +205,7 @@ action "admit_host",
   "wake_assistant",
   "whoami",
   "write_assistant_memory" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Cluster],
   context: AuthContext,
 };
@@ -236,7 +237,7 @@ action "attach_machine",
   "spin_down_machine",
   "takeover_mount",
   "unpin_snapshot" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Machine],
   context: AuthContext,
 };
@@ -279,7 +280,7 @@ action "add_mcp_server",
   "set_org_member",
   "unlink_github_installation",
   "update_op_connection" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Org],
   context: AuthContext,
 };
@@ -352,7 +353,7 @@ action "add_board_card",
   "update_project_notes",
   "update_project_settings",
   "update_trigger" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Project],
   context: AuthContext,
 };
@@ -363,7 +364,7 @@ action "create_service_account_api_key",
   "list_service_account_api_keys",
   "revoke_service_account_api_key",
   "revoke_service_account_keys" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [ServiceAccount],
   context: AuthContext,
 };
@@ -430,7 +431,7 @@ action "abort_thread",
   "update_thread",
   "update_thread_state",
   "withdraw_queued" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Thread],
   context: AuthContext,
 };

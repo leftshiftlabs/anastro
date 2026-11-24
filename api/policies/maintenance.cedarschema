@@ -6,6 +6,7 @@
     entity Node in [Role];
     entity Operator in [Role];
     entity Runner in [Role];
+    entity Host in [Role];
     entity Agents in [Role];
     entity Anonymous;
     entity Cluster;
@@ -58,7 +59,7 @@
     
 action "maintenance_apply",
   "maintenance_info" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [Cluster],
   context: AuthContext,
 };

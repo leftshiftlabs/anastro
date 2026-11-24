@@ -45,6 +45,8 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:operator", Some("cluster:viewer")),
     ("cluster:viewer", None),
     ("node", None),
+    // Registered host agents, on `anastro/agent/1` (§11.4).
+    ("agent", None),
     ("runner", None),
     // Thread tokens (§18.6), only where an operation lists it: with an
     // x-resource, as their acting-as user in their own project.
@@ -294,7 +296,7 @@ pub fn schema(ops: &[Operation], source: &str) -> String {
             format!(
                 "
 action {} appliesTo {{
-  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Host, Thread, Agents, Anonymous],
   resource: [{ty}],
   context: AuthContext,
 }};
@@ -311,6 +313,7 @@ action {} appliesTo {{
     entity Node in [Role];
     entity Operator in [Role];
     entity Runner in [Role];
+    entity Host in [Role];
     entity Agents in [Role];
     entity Anonymous;
     entity Cluster;
@@ -399,10 +402,16 @@ impl Policies {
         })
     }
 
-    /// The operation served at a route template (`/v1/devices/{id}`).
+    /// The operation served at a route template (`/v1/devices/{id}`). A
+    /// `HEAD` is its route's `GET`, which axum answers it with.
     pub fn operation(&self, method: &Method, path: &str) -> Option<&str> {
-        self.routes
-            .get(&(method.clone(), path.to_owned()))
+        let get = |m: &Method| self.routes.get(&(m.clone(), path.to_owned()));
+        get(method)
+            .or_else(|| {
+                (*method == Method::HEAD)
+                    .then(|| get(&Method::GET))
+                    .flatten()
+            })
             .map(String::as_str)
     }
 
@@ -481,6 +490,10 @@ impl Policies {
             Principal::Runner { endpoint } => {
                 parents.insert(uid("Role", "runner"));
                 uid("Runner", endpoint)
+            }
+            Principal::Host { id, .. } => {
+                parents.insert(uid("Role", "agent"));
+                uid("Host", &id.to_string())
             }
             Principal::Thread { id, .. } => {
                 parents.insert(uid("Role", "thread"));

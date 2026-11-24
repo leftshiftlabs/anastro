@@ -274,6 +274,11 @@ pub fn dwfs_openapi() -> OpenApi {
     dwfs::router().into_openapi()
 }
 
+/// The `anastro/agent/1` OpenAPI document (`api/openapi/host-agent.json`).
+pub fn agent_openapi() -> OpenApi {
+    agent::router().into_openapi()
+}
+
 /// The maintenance OpenAPI document (`api/openapi/maintenance.json`).
 pub fn maintenance_openapi() -> OpenApi {
     node::maintenance::router().into_openapi()

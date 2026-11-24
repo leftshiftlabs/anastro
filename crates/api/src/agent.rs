@@ -3,25 +3,29 @@
 //! - `anastro/agent/1`, which `machined` forwards here like `anastro/api/1`:
 //!   a host agent registers with a proof from its node's key, which enrolls
 //!   its endpoint, and then heartbeats (`anastro-agent-proto`). Unenrolled
-//!   peers get as far as registering and no further.
+//!   peers get as far as registering and no further; registered ones are
+//!   [`Principal::Host`](crate::auth::Principal::Host), and every operation
+//!   but registering takes the `agent` role (`api/openapi/host-agent.json`).
 //! - `anastro/host/1`, the other way: [`HostLink`] opens a stream to a host
 //!   agent, through `machined`'s endpoint in production ([`ViaMachined`]).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anastro_agent_proto::{
     Heartbeat, HeartbeatResponse, RegisterRequest, RegisterResponse, node_proof_message,
 };
-use anastro_api_types::SignedConfig;
+use anastro_api_types::{Problem, SignedConfig};
 use anastro_db::machines::{self, Beat};
 use anastro_iroh_transport::{EndpointAddr, EndpointId, Peer, RelayUrl, Signature, TransportAddr};
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::post;
 use axum::{Extension, Json, Router};
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite};
+use utoipa::OpenApi;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, AppState};
 
@@ -67,51 +71,80 @@ impl HostLink for ViaMachined {
     }
 }
 
-/// What `apid` serves on `anastro/agent/1`.
-pub fn app(state: AppState) -> Router {
-    let machines = Router::new()
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Anastro anastro/agent/1",
+        description = "What host agents call on apid (anastro/agent/1, §5.2, §11.4). The bodies are agent-proto's Rust types; this document is here for the roles."
+    ),
+    components(schemas(Problem))
+)]
+struct AgentDoc;
+
+/// Every operation on `anastro/agent/1`.
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::with_openapi(AgentDoc::openapi())
+        .routes(routes!(register))
+        .routes(routes!(heartbeat))
         .merge(crate::cluster::integrations::agent_router())
         .merge(crate::cluster::inference::agent::router())
         .merge(crate::cluster::firewall::agent_router())
+}
+
+/// What `apid` serves on `anastro/agent/1`. `machined` admits any endpoint
+/// to it, since a new host agent's key isn't known until it registers: the
+/// gate lets anyone register, and nothing but a registered host (the
+/// `agent` role) any further, before a body is read (the machine routes'
+/// run to 64 MiB). Each machine handler still checks the machine is on the
+/// caller's host.
+pub fn app(state: AppState) -> Router {
+    let (router, spec) = router().split_for_parts();
+    let policies =
+        Arc::new(crate::auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    let gate = crate::auth::Gate {
+        identities: state
+            .db
+            .clone()
+            .map_or(crate::auth::Identities::None, crate::auth::Identities::Db),
+        audit: state.db.clone(),
+        policies,
+        operators: None,
+        deployers: None,
+        planners: None,
+        settings: Default::default(),
+    };
+    router
         .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            hosts_only,
-        ));
-    Router::new()
-        .route("/v1/agent/register", post(register))
-        .route("/v1/agent/heartbeat", post(heartbeat))
-        .merge(machines)
+            gate,
+            crate::auth::gate,
+        ))
         .with_state(state)
         .layer(tower_http::trace::TraceLayer::new_for_http())
 }
 
-/// `anastro/agent/1` is open to any endpoint, since a new host agent's key
-/// isn't known until it registers: the machine routes, whose bodies run to
-/// 64 MiB, turn away anything but a registered host before reading one.
-/// Each handler still checks the machine is on the caller's host.
-async fn hosts_only(
-    State(state): State<AppState>,
-    caller: Option<Extension<Peer>>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let caller = match peer(caller) {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
-    let known = match crate::cluster::db(&state) {
-        Ok(db) => machines::is_host(db, &caller.to_string()).await,
-        Err(e) => return e.into_response(),
-    };
-    match known {
-        Ok(true) => next.run(req).await,
-        Ok(false) => {
-            ApiError::new(StatusCode::FORBIDDEN, "register this host agent first").into_response()
+/// The `anastro/agent/1` operations for each method a catch-all route
+/// takes, all served by `$handler`: OpenAPI gives each method an operation
+/// of its own.
+#[rustfmt::skip]
+macro_rules! agent_operation {
+    ($name:ident, $method:ident, $path:tt, $id:tt, $handler:path) => {
+        #[utoipa::path(
+            $method,
+            path = $path,
+            tag = "agent",
+            operation_id = $id,
+            extensions(("x-roles" = json!(["agent"]))),
+            responses((status = 200, description = "Passed on"))
+        )]
+        async fn $name(
+            axum::extract::State(state): axum::extract::State<crate::AppState>,
+            req: axum::extract::Request,
+        ) -> axum::response::Response {
+            axum::handler::Handler::call($handler, req, state).await
         }
-        Err(e) => ApiError::from(e).into_response(),
-    }
+    };
 }
+pub(crate) use agent_operation;
 
 fn peer(peer: Option<Extension<Peer>>) -> Result<EndpointId, ApiError> {
     peer.map(|Extension(Peer(id))| id)
@@ -121,7 +154,17 @@ fn peer(peer: Option<Extension<Peer>>) -> Result<EndpointId, ApiError> {
 /// Register a host agent. The node it runs on vouches for its endpoint with
 /// a signature by the node's key, the endpoint the control plane knows the
 /// node by: registered in `auth.nodes` (control-plane nodes), or named in
-/// this node's signed config (§4.4).
+/// this node's signed config (§4.4). Open to endpoints that aren't
+/// enrolled: registering is what enrolls one.
+#[utoipa::path(
+    post,
+    path = "/v1/agent/register",
+    tag = "agent",
+    operation_id = "agent_register",
+    request_body(content_type = "application/json", description = "agent-proto's `RegisterRequest`"),
+    extensions(("x-roles" = json!(["public"]))),
+    responses((status = 200, description = "Registered"), (status = 403, body = Problem))
+)]
 async fn register(
     State(state): State<AppState>,
     caller: Option<Extension<Peer>>,
@@ -197,6 +240,16 @@ fn configured_endpoint(state: &AppState, node: &str) -> Option<String> {
     signed.endpoints.get(node).cloned()
 }
 
+/// What the host runs, and back what it should (level-triggered).
+#[utoipa::path(
+    post,
+    path = "/v1/agent/heartbeat",
+    tag = "agent",
+    operation_id = "agent_heartbeat",
+    request_body(content_type = "application/json", description = "agent-proto's `Heartbeat`"),
+    extensions(("x-roles" = json!(["agent"]))),
+    responses((status = 200, description = "The host's desired set"), (status = 403, body = Problem))
+)]
 async fn heartbeat(
     State(state): State<AppState>,
     caller: Option<Extension<Peer>>,

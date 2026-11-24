@@ -82,12 +82,14 @@ async fn whoami(
             project,
             acting_as,
         },
-        // Only the node API admits operator keys, and only dwfs/1 runners; the
-        // agents socket isn't a caller with an identity.
+        // Only the node API admits operator keys, only dwfs/1 runners and
+        // only `anastro/agent/1` host agents; the agents socket isn't a
+        // caller with an identity.
         Principal::Operator { .. }
         | Principal::Deploy { .. }
         | Principal::Plan { .. }
         | Principal::Runner { .. }
+        | Principal::Host { .. }
         | Principal::Agents => WhoAmI::Anonymous,
         Principal::Enrollment { id } => match enrollment(&state, id).await {
             Some(e) => e,
