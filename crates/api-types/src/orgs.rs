@@ -1,4 +1,5 @@
-//! Orgs, projects, members, service accounts and audit records (§18).
+//! Orgs, projects, members, service accounts, the cluster's users and audit
+//! records (§18).
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -217,4 +218,47 @@ pub struct AuditEvent {
     pub payload: serde_json::Value,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+}
+
+/// A role in the whole cluster (§18.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum ClusterRole {
+    #[serde(rename = "cluster:admin")]
+    Admin,
+    #[serde(rename = "cluster:operator")]
+    Operator,
+    #[serde(rename = "cluster:viewer")]
+    Viewer,
+}
+
+impl ClusterRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "cluster:admin",
+            Self::Operator => "cluster:operator",
+            Self::Viewer => "cluster:viewer",
+        }
+    }
+}
+
+/// A user, as cluster admins see them (§18.1).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct User {
+    pub id: Uuid,
+    pub name: String,
+    /// The email they were invited at.
+    pub email: Option<String>,
+    pub cluster_role: Option<String>,
+    /// Set while they're disabled: they keep their history but can't
+    /// authenticate.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub disabled_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetClusterRole {
+    /// None takes their cluster role away.
+    pub cluster_role: Option<ClusterRole>,
 }

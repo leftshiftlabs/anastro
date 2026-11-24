@@ -358,6 +358,17 @@ fn sensitive_actions_need_a_device() {
             device,
             "{method}"
         );
+        for op in ["disable_user", "enable_user", "set_cluster_role"] {
+            assert_eq!(
+                policies.decide_as(&admin, op, None, method),
+                device,
+                "{method} {op}"
+            );
+        }
+        assert!(
+            policies.decide_as(&admin, "list_users", None, method),
+            "{method}"
+        );
         assert_eq!(
             policies.decide_as(&alice, "fs_org_shred", Some(org_scope), method),
             device,

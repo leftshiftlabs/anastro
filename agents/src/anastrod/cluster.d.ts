@@ -1035,6 +1035,81 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/cluster/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every user in the cluster, by name. */
+        get: operations["list_users"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/users/{user}/cluster-role": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set a user's cluster role, or take it away. The cluster keeps an enabled
+         *     cluster admin. A sensitive action.
+         */
+        put: operations["set_cluster_role"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/users/{user}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disable a user: they keep their history, devices and keys, but can't
+         *     authenticate, and their threads stop. Not yourself, and not the last
+         *     enabled cluster admin. A sensitive action.
+         */
+        post: operations["disable_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/users/{user}/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable a disabled user again. A sensitive action. */
+        post: operations["enable_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/fs/gc": {
         parameters: {
             query?: never;
@@ -5958,6 +6033,11 @@ export interface components {
             relay?: string | null;
         };
         /**
+         * @description A role in the whole cluster (§18.5).
+         * @enum {string}
+         */
+        ClusterRole: "cluster:admin" | "cluster:operator" | "cluster:viewer";
+        /**
          * @description A column's gate (docs/board-automation.md §5): its cards stay until
          *     enough of the right people approve, after an optional agent review.
          */
@@ -8616,6 +8696,9 @@ export interface components {
             /** @description An org role, or a project role when it belongs to a project. */
             role: string;
         };
+        SetClusterRole: {
+            cluster_role?: components["schemas"]["ClusterRole"] | null;
+        };
         SetFileViewed: {
             path: string;
             viewed: boolean;
@@ -9561,6 +9644,23 @@ export interface components {
              * @description Includes a later snooze by the person who armed auto-resume.
              */
             resume_at?: string | null;
+        };
+        /** @description A user, as cluster admins see them (§18.1). */
+        User: {
+            cluster_role?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Set while they're disabled: they keep their history but can't
+             *     authenticate.
+             */
+            disabled_at?: string | null;
+            /** @description The email they were invited at. */
+            email?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
         };
         /** @description A person's snapshot retention pin. It requires no runner lease. */
         UserPin: {
@@ -12236,6 +12336,140 @@ export interface operations {
             };
             /** @description No secret store on this node */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_users: {
+        parameters: {
+            query?: {
+                /** @description Only disabled users, or only enabled ones. */
+                disabled?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"][];
+                };
+            };
+        };
+    };
+    set_cluster_role: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's ID or name */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetClusterRole"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The last enabled cluster admin */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disable_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's ID or name */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description You, or the last enabled cluster admin */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    enable_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's ID or name */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

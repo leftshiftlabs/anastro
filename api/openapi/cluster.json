@@ -3492,6 +3492,202 @@
         ]
       }
     },
+    "/v1/cluster/users": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Every user in the cluster, by name.",
+        "operationId": "list_users",
+        "parameters": [
+          {
+            "name": "disabled",
+            "in": "query",
+            "description": "Only disabled users, or only enabled ones.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/User"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/users/{user}/cluster-role": {
+      "put": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Set a user's cluster role, or take it away. The cluster keeps an enabled\ncluster admin. A sensitive action.",
+        "operationId": "set_cluster_role",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "description": "The user's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetClusterRole"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The last enabled cluster admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/users/{user}/disable": {
+      "post": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Disable a user: they keep their history, devices and keys, but can't\nauthenticate, and their threads stop. Not yourself, and not the last\nenabled cluster admin. A sensitive action.",
+        "operationId": "disable_user",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "description": "The user's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "You, or the last enabled cluster admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/users/{user}/enable": {
+      "post": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Enable a disabled user again. A sensitive action.",
+        "operationId": "enable_user",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "description": "The user's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/fs/gc": {
       "post": {
         "tags": [
@@ -22178,6 +22374,15 @@
           }
         }
       },
+      "ClusterRole": {
+        "type": "string",
+        "description": "A role in the whole cluster (§18.5).",
+        "enum": [
+          "cluster:admin",
+          "cluster:operator",
+          "cluster:viewer"
+        ]
+      },
       "ColumnGate": {
         "type": "object",
         "description": "A column's gate (docs/board-automation.md §5): its cards stay until\nenough of the right people approve, after an optional agent review.",
@@ -29688,6 +29893,22 @@
           }
         }
       },
+      "SetClusterRole": {
+        "type": "object",
+        "properties": {
+          "cluster_role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClusterRole",
+                "description": "None takes their cluster role away."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "SetFileViewed": {
         "type": "object",
         "required": [
@@ -32565,6 +32786,49 @@
             ],
             "format": "date-time",
             "description": "Includes a later snooze by the person who armed auto-resume."
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "description": "A user, as cluster admins see them (§18.1).",
+        "required": [
+          "id",
+          "name",
+          "created_at"
+        ],
+        "properties": {
+          "cluster_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "disabled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Set while they're disabled: they keep their history but can't\nauthenticate."
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The email they were invited at."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

@@ -39,6 +39,7 @@ mod system;
 mod terminal;
 pub mod threads;
 pub(crate) mod triggers;
+mod users;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -83,6 +84,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(hardware::router())
         .merge(operations::router())
         .merge(orgs::router())
+        .merge(users::router())
         .merge(inference::router())
         .merge(fs::router())
         .merge(machines::router())

@@ -16,7 +16,10 @@ forbid (
     Action::"create_invite",
     Action::"create_recovery_link",
     Action::"fs_org_shred",
-    Action::"reveal_cluster_secret"
+    Action::"reveal_cluster_secret",
+    Action::"disable_user",
+    Action::"enable_user",
+    Action::"set_cluster_role"
   ],
   resource
 )

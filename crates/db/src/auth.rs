@@ -535,3 +535,172 @@ pub async fn enabled(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<b
     .await?;
     Ok(enabled)
 }
+
+/// A user, as cluster admins see them (§18.1).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct User {
+    pub id: Uuid,
+    pub name: String,
+    pub email: Option<String>,
+    pub cluster_role: Option<String>,
+    pub disabled_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+macro_rules! user_cols {
+    () => {
+        "id, name, email, cluster_role, disabled_at, created_at"
+    };
+}
+
+/// Every user, by name; with `disabled`, only the disabled or only the
+/// enabled ones.
+pub async fn list_users(db: &Db, disabled: Option<bool>) -> Result<Vec<User>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(
+        "select ",
+        user_cols!(),
+        " from auth.users where $1::bool is null or (disabled_at is not null) = $1 order by name"
+    ))
+    .bind(disabled)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// What disabling, enabling or changing a user's cluster role came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserChange {
+    Changed(User),
+    Unchanged(User),
+    NotFound,
+    /// Admins don't disable themselves.
+    Yourself,
+    /// The cluster would be left without an enabled `cluster:admin`.
+    LastAdmin,
+    /// Whoever asked is no longer an enabled cluster admin.
+    NotAdmin,
+}
+
+/// Lock every enabled cluster admin, and the user being changed, so two
+/// admins disabling or demoting each other at once can't leave the cluster
+/// with none. The admins and the user, or None if `by` isn't an admin.
+async fn lock_for_change(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    by: Uuid,
+) -> Result<Option<(Vec<Uuid>, Option<User>)>, sqlx::Error> {
+    let admins: Vec<Uuid> = sqlx::query_scalar(
+        "select id from auth.users where cluster_role = 'cluster:admin' and disabled_at is null \
+         order by id for update",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if !admins.contains(&by) {
+        return Ok(None);
+    }
+    let current = sqlx::query_as(concat!(
+        "select ",
+        user_cols!(),
+        " from auth.users where id = $1 for update"
+    ))
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(Some((admins, current)))
+}
+
+/// Disable `user`, or enable them again, as cluster admin `by`. A disabled
+/// user keeps their history, devices and keys, but none of them
+/// authenticates, and their threads are fenced (migration 0055).
+pub async fn set_user_disabled(
+    db: &Db,
+    user: Uuid,
+    disabled: bool,
+    by: Uuid,
+) -> Result<UserChange, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some((admins, current)) = lock_for_change(&mut tx, user, by).await? else {
+        return Ok(UserChange::NotAdmin);
+    };
+    let Some(current) = current else {
+        return Ok(UserChange::NotFound);
+    };
+    if current.disabled_at.is_some() == disabled {
+        return Ok(UserChange::Unchanged(current));
+    }
+    if disabled && user == by {
+        return Ok(UserChange::Yourself);
+    }
+    if disabled && admins == [user] {
+        return Ok(UserChange::LastAdmin);
+    }
+    let changed: User = sqlx::query_as(concat!(
+        "update auth.users set disabled_at = case when $2 then now() end where id = $1 returning ",
+        user_cols!()
+    ))
+    .bind(user)
+    .bind(disabled)
+    .fetch_one(&mut *tx)
+    .await?;
+    emit_event(
+        &mut *tx,
+        if disabled {
+            "user.disabled"
+        } else {
+            "user.enabled"
+        },
+        &format!("user:{user}"),
+        serde_json::json!({ "user": user, "name": changed.name, "by": format!("user:{by}") }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(UserChange::Changed(changed))
+}
+
+/// Give `user` a cluster role, or take theirs away (`None`), as cluster
+/// admin `by`. The cluster keeps an enabled `cluster:admin`.
+pub async fn set_cluster_role(
+    db: &Db,
+    user: Uuid,
+    role: Option<&str>,
+    by: Uuid,
+) -> Result<UserChange, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some((admins, current)) = lock_for_change(&mut tx, user, by).await? else {
+        return Ok(UserChange::NotAdmin);
+    };
+    let Some(current) = current else {
+        return Ok(UserChange::NotFound);
+    };
+    if current.cluster_role.as_deref() == role {
+        return Ok(UserChange::Unchanged(current));
+    }
+    if admins == [user] {
+        return Ok(UserChange::LastAdmin);
+    }
+    let changed: User = sqlx::query_as(concat!(
+        "update auth.users set cluster_role = $2 where id = $1 returning ",
+        user_cols!()
+    ))
+    .bind(user)
+    .bind(role)
+    .fetch_one(&mut *tx)
+    .await?;
+    emit_event(
+        &mut *tx,
+        "user.cluster_role_changed",
+        &format!("user:{user}"),
+        serde_json::json!({
+            "user": user,
+            "name": changed.name,
+            "role": role,
+            "from": current.cluster_role,
+            "by": format!("user:{by}"),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(UserChange::Changed(changed))
+}

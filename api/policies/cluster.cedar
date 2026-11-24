@@ -424,6 +424,9 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"disable_assistant", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("disable_user:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"disable_user", resource);
+
 @id("disconnect_linear:org:admin")
 permit (principal, action == Action::"disconnect_linear", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -453,6 +456,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("enable_assistant:authenticated")
 permit (principal, action == Action::"enable_assistant", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("enable_user:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"enable_user", resource);
 
 @id("enroll_device:authenticated")
 permit (principal, action == Action::"enroll_device", resource)
@@ -921,6 +927,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_triggers", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("list_users:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"list_users", resource);
+
 @id("list_watched_threads:thread")
 permit (principal in Role::"thread", action == Action::"list_watched_threads", resource);
 
@@ -1323,6 +1332,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"set_board_notice_settings", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("set_cluster_role:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"set_cluster_role", resource);
+
 @id("set_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secret", resource);
 
@@ -1608,7 +1620,10 @@ forbid (
     Action::"create_invite",
     Action::"create_recovery_link",
     Action::"fs_org_shred",
-    Action::"reveal_cluster_secret"
+    Action::"reveal_cluster_secret",
+    Action::"disable_user",
+    Action::"enable_user",
+    Action::"set_cluster_role"
   ],
   resource
 )
