@@ -7679,6 +7679,7 @@ export interface components {
              */
             account: string;
             account_kind: string;
+            badge?: components["schemas"]["ModelBadge"] | null;
             /** @description What it takes, as far as the gateway knows (§17.3). */
             capabilities?: components["schemas"]["ModelCapabilities"];
             id: string;
@@ -7686,6 +7687,16 @@ export interface components {
             object: string;
             /** @description The account's label. */
             owned_by: string;
+        };
+        /**
+         * @description A provider's note on a model for this account, as its own model picker
+         *     shows it.
+         */
+        ModelBadge: {
+            /** @description The full text, for the model's row (`CVP: Defense Access`). */
+            label: string;
+            /** @description A shorter form for a narrow spot, such as the picker's button (`CVP`). */
+            short?: string | null;
         };
         ModelCapabilities: {
             /**

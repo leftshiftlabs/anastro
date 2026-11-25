@@ -360,6 +360,34 @@ async fn oauth_token(State(fake): State<Shared>, headers: HeaderMap, body: Bytes
     issue(&mut f)
 }
 
+/// Anthropic's model catalog for Claude Code. Like the real one, it badges a
+/// model only for the account's own token and Claude Code's client platform.
+async fn claude_catalog(State(fake): State<Shared>, headers: HeaderMap) -> Json<Value> {
+    record(&fake, "/api/model_selector/cc", &headers, &Bytes::new()).await;
+    let badged = header(&headers, "authorization") == format!("Bearer {CLAUDE_TOKEN}")
+        && header(&headers, "anthropic-client-platform") == "claude_code_cli";
+    let cvp = |m: Value| {
+        let mut m = m;
+        if badged {
+            m["badge"] = json!({ "message": "CVP: Defense Access", "variant": "neutral" });
+            m["selector_badge"] = json!({ "message": "CVP", "variant": "neutral" });
+        }
+        m
+    };
+    Json(json!({
+        "model_selector_config": [
+            { "id": "cc", "models": [
+                cvp(json!({ "id": "claude-opus-5-5", "name": "Opus 5.5" })),
+                { "id": "claude-haiku-4-5-20251001", "name": "Haiku 4.5" },
+            ] },
+            { "id": "chat", "models": [
+                { "id": "claude-haiku-4-5", "badge": { "message": "Not this surface", "variant": "neutral" } },
+            ] },
+        ],
+        "resolution": "token_org",
+    }))
+}
+
 async fn fake_provider() -> (String, Shared) {
     let fake: Shared = Arc::new(Mutex::new(Fake {
         expires_in: 3600,
@@ -368,6 +396,7 @@ async fn fake_provider() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/messages", post(anthropic))
         .route("/claude/messages", post(claude))
+        .route("/api/model_selector/cc", get(claude_catalog))
         .route("/antigravity/messages", post(antigravity_messages))
         .route("/antigravity/models", post(antigravity_models))
         .route("/antigravity/logins", post(antigravity_login))
@@ -411,6 +440,7 @@ impl Cluster {
                     Inference::new(kek.clone(), signer.clone())
                         .with_agents(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
                         .with_codex(codex.clone())
+                        .with_claude_api(&base)
                         .with_http_base_urls(true),
                 )
             })
@@ -1115,13 +1145,43 @@ async fn claude_subscriptions_use_the_native_sidecar_and_keep_tokens_sealed(pool
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{models}");
-    assert!(
+    let listed = |models: &Value, id: &str| {
         models["data"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["account_kind"] == "claude-code" && m["id"] == "claude-haiku-4-5")
+            .find(|m| m["account_kind"] == "claude-code" && m["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} not listed: {models}"))
+    };
+    // Badges come from the account's Claude Code catalog; a dated catalog ID
+    // matches the gateway's undated one, and other surfaces don't count.
+    assert_eq!(
+        listed(&models, "claude-opus-5-5")["badge"],
+        json!({ "label": "CVP: Defense Access", "short": "CVP" })
     );
+    assert!(listed(&models, "claude-haiku-4-5").get("badge").is_none());
+    let (status, again) = c
+        .call(
+            Method::GET,
+            "/v1/inference/models?org=claude-org",
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(listed(&again, "claude-opus-5-5")["badge"]["short"], "CVP");
+    let reads: Vec<HeaderMap> = c
+        .fake
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(path, ..)| path == "/api/model_selector/cc")
+        .map(|(_, h, _)| h.clone())
+        .collect();
+    assert_eq!(reads.len(), 1, "the catalog is read once, then kept");
+    assert_eq!(header(&reads[0], "anthropic-beta"), "oauth-2025-04-20");
     let (status, headers, response) = c.call_on(0, Method::POST, "/v1/inference/messages", Some(owner.key), &[("anastro-org", "claude-org"), ("anastro-account", id)],
         Some(json!({"model":"claude-haiku-4-5","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"ping"}]}))).await;
     assert_eq!(status, StatusCode::OK, "{response:?}");

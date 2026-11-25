@@ -4,10 +4,13 @@
 //! recorded as usage. Callers never see a credential, and provider keys
 //! sent to the gateway are refused.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anastro_api_types::Problem;
-use anastro_api_types::inference::{Effort, Model, ModelCapabilities, ModelList, UsageEntry};
+use anastro_api_types::inference::{
+    Effort, Model, ModelBadge, ModelCapabilities, ModelList, UsageEntry,
+};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Refusal, UsageRecord};
 use anastro_inference::codex::{self, CodexModel};
@@ -1286,12 +1289,18 @@ async fn models(
                 continue;
             }
         };
+        let badges = if kind_of(&account) == AccountKind::ClaudeCode {
+            claude_badges(inf, db, &account).await
+        } else {
+            Arc::default()
+        };
         data.extend(
             models
                 .into_iter()
                 .filter(|(m, _)| caller.models.is_empty() || caller.models.contains(m))
                 .map(|(id, c)| Model {
                     capabilities: capabilities(c),
+                    badge: badges.get(catalog_id(&id)).cloned(),
                     id,
                     object: "model".into(),
                     owned_by: account.label.clone(),
@@ -1475,6 +1484,123 @@ async fn fetch_codex_models(
         return Err("the backend listed no models".into());
     }
     Ok(listed)
+}
+
+/// How long a Claude account's model badges are kept, including the empty
+/// set kept when the catalog refuses.
+const CLAUDE_BADGES_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A Claude subscription account's model badges, by model, from the catalog
+/// Anthropic serves Claude Code for the account (`/api/model_selector/cc`).
+/// That is where Claude Code's own picker learns of programs such as Defense
+/// Access in the Cyber Verification Program. None when it can't be read.
+async fn claude_badges(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Arc<HashMap<String, ModelBadge>> {
+    let cached = inf
+        .claude_badges
+        .lock()
+        .expect("badges lock")
+        .get(&account.id)
+        .filter(|(at, _)| at.elapsed() < CLAUDE_BADGES_TTL)
+        .map(|(_, b)| b.clone());
+    if let Some(b) = cached {
+        return b;
+    }
+    let badges = Arc::new(
+        fetch_claude_badges(inf, db, account)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(account = %account.id, error = %e, "reading the Claude model catalog");
+                HashMap::new()
+            }),
+    );
+    inf.claude_badges
+        .lock()
+        .expect("badges lock")
+        .insert(account.id, (std::time::Instant::now(), badges.clone()));
+    badges
+}
+
+async fn fetch_claude_badges(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Result<HashMap<String, ModelBadge>, String> {
+    let (_, cred) = inf
+        .credential(db, account)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let Credential::ClaudeCode { token } = &*cred else {
+        return Err("not a Claude subscription credential".into());
+    };
+    let url = format!("{}/api/model_selector/cc", inf.claude_api);
+    super::reach::request_url(&url, inf.allow_http_base_urls)
+        .map_err(|e| format!("refusing the catalog URL: {e}"))?;
+    let resp = inf
+        .http
+        .get(url)
+        .bearer_auth(token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        // Without it the catalog leaves out the account's badges.
+        .header("anthropic-client-platform", "claude_code_cli")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("the catalog answered {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
+    Ok(catalog_badges(&v))
+}
+
+/// The badges in a `model_selector` answer's `cc` catalog, by
+/// [`catalog_id`]: each model's `badge` (its row in the picker) with its
+/// `selector_badge` (the picker's button) as the short form.
+fn catalog_badges(v: &Value) -> HashMap<String, ModelBadge> {
+    let message = |b: &Value| {
+        b["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    };
+    v["model_selector_config"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["id"] == "cc")
+        .flat_map(|c| c["models"].as_array().into_iter().flatten())
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let short = message(&m["selector_badge"]);
+            let label = message(&m["badge"]).or_else(|| short.clone())?;
+            Some((catalog_id(id).to_owned(), ModelBadge { label, short }))
+        })
+        .collect()
+}
+
+/// A model ID without the catalog's dated or bracketed suffix, so
+/// `claude-haiku-4-5-20251001` and `claude-opus-5-5[1m]` match the IDs the
+/// gateway lists.
+fn catalog_id(id: &str) -> &str {
+    let id = match id.find('[') {
+        Some(i) if id.ends_with(']') => &id[..i],
+        _ => id,
+    };
+    match id.rsplit_once('-') {
+        Some((head, date))
+            if date.len() == 8
+                && date.starts_with("20")
+                && date.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            head
+        }
+        _ => id,
+    }
 }
 
 /// The provider's model list for the account, with a fresh credential.

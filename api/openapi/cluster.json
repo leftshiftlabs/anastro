@@ -26957,6 +26957,17 @@
           "account_kind": {
             "type": "string"
           },
+          "badge": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelBadge",
+                "description": "A program the provider says the account has on this model, such as\nDefense Access in Anthropic's Cyber Verification Program."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "capabilities": {
             "$ref": "#/components/schemas/ModelCapabilities",
             "description": "What it takes, as far as the gateway knows (§17.3)."
@@ -26971,6 +26982,26 @@
           "owned_by": {
             "type": "string",
             "description": "The account's label."
+          }
+        }
+      },
+      "ModelBadge": {
+        "type": "object",
+        "description": "A provider's note on a model for this account, as its own model picker\nshows it.",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "The full text, for the model's row (`CVP: Defense Access`)."
+          },
+          "short": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A shorter form for a narrow spot, such as the picker's button (`CVP`)."
           }
         }
       },

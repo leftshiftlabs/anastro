@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anastro_api_types::inference::{AccountStatus, InferenceAccount};
+use anastro_api_types::inference::{AccountStatus, InferenceAccount, ModelBadge};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Profile, SealedRow};
 use anastro_inference::codex::{self, CodexConfig, CodexModel, RefreshError};
@@ -58,7 +58,15 @@ pub struct Inference {
     cache: Mutex<HashMap<Uuid, (i64, Arc<Credential>)>>,
     /// Each Codex account's models, as the backend last listed them.
     codex_models: Mutex<HashMap<Uuid, Listed>>,
+    /// Where Claude subscription accounts read Anthropic's model catalog.
+    claude_api: String,
+    /// Each Claude subscription account's model badges, as the catalog last
+    /// gave them (none when it refused).
+    claude_badges: Mutex<HashMap<Uuid, Badges>>,
 }
+
+/// When the catalog was read for an account, and its badges by model.
+type Badges = (Instant, Arc<HashMap<String, ModelBadge>>);
 
 /// When the backend listed an account's models, and what it listed.
 type Listed = (Instant, Arc<Vec<CodexModel>>);
@@ -77,11 +85,19 @@ impl Inference {
             allow_http_base_urls: false,
             cache: Mutex::default(),
             codex_models: Mutex::default(),
+            claude_api: anastro_inference::provider::ANTHROPIC_BASE.into(),
+            claude_badges: Mutex::default(),
         }
     }
 
     pub fn with_codex(mut self, codex: CodexConfig) -> Self {
         self.codex = codex;
+        self
+    }
+
+    /// Read Claude subscription accounts' model catalog from `base` (tests).
+    pub fn with_claude_api(mut self, base: &str) -> Self {
+        self.claude_api = base.trim_end_matches('/').into();
         self
     }
 

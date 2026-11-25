@@ -232,6 +232,21 @@ pub struct Model {
     /// What it takes, as far as the gateway knows (§17.3).
     #[serde(default)]
     pub capabilities: ModelCapabilities,
+    /// A program the provider says the account has on this model, such as
+    /// Defense Access in Anthropic's Cyber Verification Program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<ModelBadge>,
+}
+
+/// A provider's note on a model for this account, as its own model picker
+/// shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ModelBadge {
+    /// The full text, for the model's row (`CVP: Defense Access`).
+    pub label: String,
+    /// A shorter form for a narrow spot, such as the picker's button (`CVP`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
 }
 
 /// How hard a model thinks (Pi's thinking levels), lowest first. Each

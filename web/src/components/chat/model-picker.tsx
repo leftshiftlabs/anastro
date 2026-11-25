@@ -14,6 +14,7 @@ import { matches } from "@/lib/keybindings";
 import { mod, MOD, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Combobox, ComboboxItem, ComboboxList, ComboboxSearchInput } from "../ui/combobox";
 import { Dialog, DialogHeader, DialogPopup, DialogTitle, DialogTrigger } from "../ui/dialog";
@@ -82,6 +83,7 @@ export function ModelPicker({
   const popup = useRef<HTMLDivElement>(null);
   const compact = useCompact();
   const open = shown ?? own;
+  const badge = useQuery(modelsQuery).data?.data.find((m) => m.id === model)?.badge;
   const setOpen = onOpenChange ?? setOwn;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -111,6 +113,11 @@ export function ModelPicker({
       >
         <SparklesIcon className="size-3.5 shrink-0" />
         <span className="truncate">{model ?? "Default model"}</span>
+        {badge && (
+          <Badge size="sm" variant="outline" title={badge.label}>
+            {badge.short ?? badge.label}
+          </Badge>
+        )}
         <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
       </TooltipTrigger>
       <TooltipPopup side="top">Model ({MODEL_PICKER_SHORTCUT})</TooltipPopup>
@@ -265,7 +272,14 @@ function ModelPickerContent({ model, onModel, onClose, compact }: { model: strin
                 return (
                   <ComboboxItem key={key} value={key} className="group relative w-full min-w-0! max-w-full cursor-pointer">
                     <div className="min-w-0 flex-1 text-left">
-                      <div className="min-w-0 truncate font-mono text-xs leading-snug font-medium">{m.id}</div>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="min-w-0 truncate font-mono text-xs leading-snug font-medium">{m.id}</span>
+                        {m.badge && (
+                          <Badge size="sm" variant="outline">
+                            {m.badge.label}
+                          </Badge>
+                        )}
+                      </div>
                       <div className="mt-1 flex items-center gap-1.5">
                         <ProviderIcon kind={m.account_kind} label={account?.label ?? ""} className="size-3 text-[0.5rem]" />
                         <span className="truncate text-xs leading-snug font-normal text-muted-foreground/70">{account?.label}</span>
