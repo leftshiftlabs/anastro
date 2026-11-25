@@ -72,6 +72,7 @@ fn none(reason: impl Into<String>, recheck_secs: u64) -> Json<MachineInference> 
 )]
 async fn token(
     State(state): State<AppState>,
+    Extension(principal): Extension<crate::auth::Principal>,
     peer: Option<Extension<Peer>>,
     Path(id): Path<Uuid>,
     Json(req): Json<InferenceTokenRequest>,
@@ -137,6 +138,24 @@ async fn token(
             expires_at,
         });
         tracing::info!(machine = %id, acting_as = %ctx.acting_as, boot = %req.boot, "minted a machine token");
+        if token.is_some() {
+            let mut conn = db.write().await?;
+            anastro_db::emit_event(
+                &mut *conn,
+                "machine.token_minted",
+                &format!("machine:{id}"),
+                serde_json::json!({
+                    "org": ctx.org,
+                    "project": ctx.project,
+                    "machine": id,
+                    "thread": ctx.thread,
+                    "acting_as": ctx.acting_as,
+                    "expires_at": expires_at,
+                    "by": principal.subject(),
+                }),
+            )
+            .await?;
+        }
         return Ok(Json(MachineInference {
             token,
             expires_at: Some(expires_at),

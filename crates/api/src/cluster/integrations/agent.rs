@@ -188,6 +188,7 @@ async fn git_credential(
 )]
 async fn machine_secrets(
     State(state): State<AppState>,
+    Extension(principal): Extension<crate::auth::Principal>,
     peer: Option<Extension<Peer>>,
     Path(id): Path<Uuid>,
     Json(req): Json<SecretsRequest>,
@@ -205,7 +206,35 @@ async fn machine_secrets(
             recheck_secs: 300,
         }));
     }
-    Ok(Json(secrets::machine_secrets(i, db, &m, &req, env).await?))
+    let out = secrets::machine_secrets(i, db, &m, &req, env).await?;
+    // The host asks every few seconds; a delivery of values is the event,
+    // with their names, never the values (§18.7). While an approval is
+    // pending every answer is a new `incomplete:` version with the same
+    // values, so only the first of those is one.
+    let repeat = |v: &str| v.starts_with("incomplete:");
+    if !out.unchanged
+        && !out.secrets.is_empty()
+        && !(req.have.as_deref().is_some_and(repeat) && repeat(&out.version))
+    {
+        let mut conn = db.write().await?;
+        anastro_db::emit_event(
+            &mut *conn,
+            "machine.secrets_delivered",
+            &format!("machine:{id}"),
+            serde_json::json!({
+                "org": m.org_id,
+                "project": m.project_id,
+                "machine": id,
+                "thread": m.thread_id,
+                "acting_as": m.acting_as,
+                "version": out.version,
+                "secrets": out.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
+                "by": principal.subject(),
+            }),
+        )
+        .await?;
+    }
+    Ok(Json(out))
 }
 
 /// A secret the machine asks to save, for a person to approve (§19.7).

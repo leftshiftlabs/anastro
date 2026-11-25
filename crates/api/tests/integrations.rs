@@ -1495,6 +1495,26 @@ async fn secrets_from_1password(pool: PgPool) {
         .map(|w| (w["name"].as_str().unwrap(), w["reason"].as_str().unwrap()))
         .collect();
     assert_eq!(reasons, [("MISSING", "unbound"), ("app-env", "approval")]);
+    // The delivery is recorded by the names it carried, never the values;
+    // asking again while the approval is pending records nothing more.
+    let delivered: Vec<Value> = sqlx::query_scalar(
+        "select payload from core.events where type = 'machine.secrets_delivered'",
+    )
+    .fetch_all(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0]["secrets"], json!(["STRIPE_KEY"]));
+    assert!(!delivered[0].to_string().contains("sk_test"));
+    let again = c
+        .secrets(boot, declared.clone(), s["version"].as_str())
+        .await;
+    assert_eq!(
+        again["secrets"].as_array().map(Vec::len),
+        Some(1),
+        "{again}"
+    );
+    assert_eq!(c.events("machine.secrets_delivered").await, 1);
     let listed = c.ok(Method::GET, &secrets, c.carol, None).await;
     assert_eq!(listed["needed"][0]["name"], "MISSING");
     assert!(!listed.to_string().contains("sk_test"));

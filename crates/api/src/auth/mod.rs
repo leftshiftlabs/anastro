@@ -490,10 +490,18 @@ async fn authorize(
     Ok(response)
 }
 
-/// Allowed requests that write no audit event: a host's heartbeat every few
-/// seconds, and each model call a machine makes, would flood the log, and
-/// `machines.hosts` and the gateway's usage records already have them (§18.7).
-const UNAUDITED_OPERATIONS: &[&str] = &["agent_heartbeat", "agent_inference_post"];
+/// Allowed requests that write no audit event of their own. A host polls
+/// these every few seconds or minutes, which would flood the log: its
+/// heartbeat (`machines.hosts` records it), each model call a machine makes
+/// (the gateway's usage does), and its asks for a machine's token and
+/// secrets, whose handlers record `machine.token_minted` and
+/// `machine.secrets_delivered` when they hand something over (§18.7).
+const UNAUDITED_OPERATIONS: &[&str] = &[
+    "agent_heartbeat",
+    "agent_inference_post",
+    "agent_inference_token",
+    "agent_machine_secrets",
+];
 
 /// What a pairing key may do.
 const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];
@@ -683,6 +691,8 @@ pub(crate) struct OnBehalf {
     pub thread: Option<Uuid>,
     /// How it came: `mcp` for a tool call through `/mcp`.
     pub via: Option<&'static str>,
+    /// The machine a host agent called for (`/v1/agent/machines/{id}/…`).
+    pub machine: Option<Uuid>,
 }
 
 impl OnBehalf {
@@ -691,7 +701,7 @@ impl OnBehalf {
             Principal::Thread { id, acting_as, .. } => Self {
                 acting_as: Some(*acting_as),
                 thread: Some(*id),
-                via: None,
+                ..Self::default()
             },
             // The sidecar's own socket acts for the thread its path names;
             // the thread's acting-as user is looked up when it's recorded.
@@ -706,6 +716,14 @@ impl OnBehalf {
                 acting_as: Some(*id),
                 thread: None,
                 via: Some("mcp"),
+                machine: None,
+            },
+            Principal::Host { .. } => Self {
+                machine: path
+                    .strip_prefix("/v1/agent/machines/")
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(|id| id.parse().ok()),
+                ..Self::default()
             },
             _ => Self::default(),
         }
@@ -743,6 +761,26 @@ async fn audit(
         }
         .await;
     }
+    // A host agent's request is about a machine, and so its org and project.
+    let mut place = resource.map(|r| (r.org, r.project));
+    if place.is_none()
+        && let (Some(machine), Some(db)) = (on_behalf.machine, &gate.audit)
+    {
+        place = async {
+            let mut conn = db.read().await.ok()?;
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "select p.org_id, p.id from machines.machines m \
+                 join auth.projects p on p.id = m.project_id where m.id = $1",
+            )
+            .bind(machine)
+            .fetch_optional(&mut *conn)
+            .await
+            .ok()
+            .flatten()
+            .map(|(org, project)| (org, Some(project)))
+        }
+        .await;
+    }
     let payload = serde_json::json!({
         "action": operation,
         "decision": decision,
@@ -751,8 +789,9 @@ async fn audit(
         "key": key,
         "device": device,
         "resource": resource.map(Resource::subject),
-        "org": resource.map(|r| r.org),
-        "project": resource.and_then(|r| r.project),
+        "org": place.map(|(org, _)| org),
+        "project": place.and_then(|(_, project)| project),
+        "machine": on_behalf.machine,
         "request_id": request_id,
         "acting_as": acting_as,
         "thread": on_behalf.thread,
@@ -789,7 +828,7 @@ mod tests {
             OnBehalf {
                 acting_as: Some(user),
                 thread: Some(thread),
-                via: None
+                ..OnBehalf::default()
             }
         );
         let path = format!("/v1/threads/{thread}/token");
@@ -812,8 +851,8 @@ mod tests {
             OnBehalf::of(&device, "mcp", "/v1/projects/x"),
             OnBehalf {
                 acting_as: Some(user),
-                thread: None,
-                via: Some("mcp")
+                via: Some("mcp"),
+                ..OnBehalf::default()
             }
         );
         assert_eq!(

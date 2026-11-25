@@ -295,6 +295,8 @@ fn dropped(name: &HeaderName) -> bool {
             | "content-length"
             | "authorization"
             | "x-api-key"
+            // The control plane's audit records name requests by it.
+            | "x-request-id"
     )
 }
 

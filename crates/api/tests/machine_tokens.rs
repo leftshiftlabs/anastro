@@ -360,8 +360,8 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
             Some(c.bob.id)
         ))
     );
-    // The usage record is the model call's; the host's request for the
-    // token is audited, each call it forwards isn't (§18.7).
+    // The usage record is the model call's; minting the token is an event in
+    // the machine's org, each call it forwards isn't one (§18.7).
     let audited = |action: &'static str| {
         let pool = pool.clone();
         async move {
@@ -375,8 +375,29 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
             .unwrap()
         }
     };
-    assert!(audited("agent_inference_token").await > 0);
+    assert_eq!(audited("agent_inference_token").await, 0);
     assert_eq!(audited("agent_inference_post").await, 0);
+    let (status, minted) = c
+        .send(
+            &c.api,
+            Method::GET,
+            "/v1/orgs/acme/audit?action=machine.token_minted",
+            Some(c.alice.key),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    let minted = minted.as_array().unwrap();
+    assert!(!minted.is_empty());
+    assert_eq!(minted[0]["payload"]["machine"], json!(c.machine));
+    assert_eq!(minted[0]["payload"]["project"], json!(c.project));
+    assert!(
+        minted[0]["payload"]["by"]
+            .as_str()
+            .unwrap()
+            .starts_with("host:")
+    );
 
     // Revoking the project's tokens refuses this one; the host agent's next
     // one, even in the same second, works.

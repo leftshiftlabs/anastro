@@ -399,14 +399,26 @@ pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> 
             "user_name must be 1-64 printable characters",
         ));
     }
-    // Users are found by ID or name, so a name is never an ID.
-    if name.parse::<uuid::Uuid>().is_ok() {
+    // Users are found by ID or name, so a name is never an ID, in any of
+    // its forms (migration 0119 refuses the same).
+    if looks_like_uuid(name) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "user_name can't be a UUID",
         ));
     }
     Ok(Some(name.to_owned()))
+}
+
+/// Whether `name` is a UUID, hyphenated or not, braced or as a URN: what
+/// `users_name_not_uuid` refuses, or more.
+fn looks_like_uuid(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("urn:uuid:").unwrap_or(&lower);
+    let rest = rest.strip_prefix('{').unwrap_or(rest);
+    let rest = rest.strip_suffix('}').unwrap_or(rest);
+    let digits: Vec<char> = rest.chars().filter(|c| *c != '-').collect();
+    digits.len() == 32 && digits.iter().all(char::is_ascii_hexdigit)
 }
 
 /// Redeem the invite or recovery link whose key is calling: `endpoint_id`,
@@ -487,4 +499,32 @@ async fn redeem_enrollment(
             info: from_json(to_json(&info)),
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_uuid;
+
+    #[test]
+    fn user_names_arent_ids() {
+        let id = uuid::Uuid::now_v7();
+        for name in [
+            id.to_string(),
+            id.simple().to_string(),
+            id.braced().to_string(),
+            id.urn().to_string().to_uppercase(),
+            format!("{{{id}"),
+            format!("urn:uuid:{}", id.braced()),
+        ] {
+            assert!(looks_like_uuid(&name), "{name}");
+        }
+        for name in [
+            "Frank Chiarulli",
+            "alice@example.com",
+            "0123-abc",
+            &format!("x{id}"),
+        ] {
+            assert!(!looks_like_uuid(name), "{name}");
+        }
+    }
 }
