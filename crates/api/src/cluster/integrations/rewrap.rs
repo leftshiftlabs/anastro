@@ -7,7 +7,7 @@
 //! number of `apid`s can run this at once, any number of times.
 
 use anastro_db::Db;
-use anastro_integrations::opd::Token;
+use anastro_integrations::opd::{OpError, Token};
 use anastro_integrations::seal::Sealed;
 use uuid::Uuid;
 
@@ -86,9 +86,12 @@ pub struct Rewrapped {
     pub sealing: bool,
     /// Rows moved under their org's key.
     pub moved: usize,
-    /// Rows still under the cluster's: they didn't open, or `opd` wasn't
+    /// 1Password tokens still under the cluster's key: `opd` wasn't
     /// reachable. Tried again on the next pass.
     pub left: usize,
+    /// Rows found this pass that don't open with this cluster's key: logged
+    /// once, and skipped for as long as the process runs.
+    pub unopenable: usize,
 }
 
 /// One pass over every table. Only once every node reads org-sealed values
@@ -104,23 +107,31 @@ pub(super) async fn run(i: &Integrations, db: &Db) -> Result<Rewrapped, ApiError
             sqlx::query_as(rows.select).fetch_all(&mut *conn).await?
         };
         for (org, context, old) in found {
+            if i.skipped(&context, &old) {
+                continue;
+            }
             let new = match i.kek.rewrap_for_org(org, &context, &old) {
                 Ok(Some(new)) => new,
                 Ok(None) => continue,
                 Err(_) => {
-                    tracing::warn!(context, "a sealed integration credential doesn't open");
-                    out.left += 1;
+                    tracing::warn!(
+                        context,
+                        "a sealed integration credential doesn't open; leaving it as it is"
+                    );
+                    i.skip(&context, &old);
+                    out.unopenable += 1;
                     continue;
                 }
             };
             let mut conn = db.write().await?;
-            sqlx::query(rows.update)
+            // Changed meanwhile (resealed, or moved by another node): not ours.
+            out.moved += sqlx::query(rows.update)
                 .bind(&new)
                 .bind(&old)
                 .bind(&context)
                 .execute(&mut *conn)
-                .await?;
-            out.moved += 1;
+                .await?
+                .rows_affected() as usize;
         }
     }
     let Some(opd) = i.opd.as_ref() else {
@@ -133,7 +144,10 @@ pub(super) async fn run(i: &Integrations, db: &Db) -> Result<Rewrapped, ApiError
             .await?
     };
     for (connection, org, sealed) in tokens {
-        if Sealed::from_text(&sealed).is_ok_and(|s| s.org_keyed()) {
+        let context = format!("op_connection:{connection}");
+        if Sealed::from_text(&sealed).is_ok_and(|s| s.org_keyed())
+            || i.skipped(&context, sealed.as_bytes())
+        {
             continue;
         }
         let token = Token {
@@ -144,7 +158,7 @@ pub(super) async fn run(i: &Integrations, db: &Db) -> Result<Rewrapped, ApiError
         match opd.rewrap(&token).await {
             Ok(r) if r.changed => {
                 let mut conn = db.write().await?;
-                sqlx::query(
+                let moved = sqlx::query(
                     "update integrations.op_connections set sealed = $1 \
                      where id = $2 and sealed = $3",
                 )
@@ -152,10 +166,16 @@ pub(super) async fn run(i: &Integrations, db: &Db) -> Result<Rewrapped, ApiError
                 .bind(connection)
                 .bind(&sealed)
                 .execute(&mut *conn)
-                .await?;
-                out.moved += 1;
+                .await?
+                .rows_affected() as usize;
+                out.moved += moved;
             }
             Ok(_) => {}
+            Err(e @ OpError::Invalid { .. }) => {
+                tracing::warn!(%connection, error = %e, "a 1Password token doesn't open; leaving it as it is");
+                i.skip(&context, sealed.as_bytes());
+                out.unopenable += 1;
+            }
             Err(e) => {
                 tracing::warn!(%connection, error = %e, "sealing a 1Password token with its org's key");
                 out.left += 1;

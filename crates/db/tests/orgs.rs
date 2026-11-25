@@ -420,3 +420,72 @@ async fn destroyed_machines_dont_hold_a_project(pool: PgPool) {
         Delete::Deleted
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_org_that_changes_while_it_goes_is_retried(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let by = "user:test";
+    let Created::Created(org) = orgs::create_org(&db, "acme", alice).await.unwrap() else {
+        panic!("not created");
+    };
+    let (lineage, workspace) = (Uuid::now_v7(), Uuid::now_v7());
+    for sql in [
+        "insert into dwfs.orgs (org_id) values ($1)",
+        "insert into dwfs.lineages (id, org_id) values ($2, $1)",
+        "insert into dwfs.workspaces (id, org_id, lineage_id, name) values ($3, $1, $2, 'ws')",
+    ] {
+        sqlx::query(sql)
+            .bind(org.id)
+            .bind(lineage)
+            .bind(workspace)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Something new holds its workspace, not a machine.
+    sqlx::query("create table public.holds (workspace uuid references dwfs.workspaces (id))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into public.holds values ($1)")
+        .bind(workspace)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        orgs::delete_org(&db, org.id, by).await.unwrap(),
+        Delete::Changed
+    );
+    sqlx::query("delete from public.holds")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A deadlock (with a GC pass, say) is retried too.
+    sqlx::query(
+        "create function public.deadlock() returns trigger language plpgsql as $$ \
+         begin raise deadlock_detected; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger deadlock before delete on dwfs.orgs \
+         for each row execute function public.deadlock()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        orgs::delete_org(&db, org.id, by).await.unwrap(),
+        Delete::Changed
+    );
+    sqlx::query("drop trigger deadlock on dwfs.orgs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        orgs::delete_org(&db, org.id, by).await.unwrap(),
+        Delete::Deleted
+    );
+}

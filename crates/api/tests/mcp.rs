@@ -690,10 +690,22 @@ async fn org_sealing_waits_for_every_node_then_moves_older_values(pool: PgPool) 
             .await
             .unwrap();
     }
-    assert!(record_seal_reader(&c.db, "cp1", SEAL_FORMAT).await.unwrap());
     assert!(
-        !record_seal_reader(&c.db, "cp9", SEAL_FORMAT).await.unwrap(),
+        record_seal_reader(&c.db, "cp1", "node-a", SEAL_FORMAT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !record_seal_reader(&c.db, "cp9", "node-z", SEAL_FORMAT)
+            .await
+            .unwrap(),
         "not a registered node"
+    );
+    assert!(
+        !record_seal_reader(&c.db, "cp2", "node-z", SEAL_FORMAT)
+            .await
+            .unwrap(),
+        "not the endpoint it's registered with"
     );
     let add = |name: &'static str| {
         let url = fake.mcp_url();
@@ -747,7 +759,11 @@ async fn org_sealing_waits_for_every_node_then_moves_older_values(pool: PgPool) 
     assert_eq!(status, StatusCode::OK, "{r}");
 
     // Now every node reads them: older values move, new ones are the org's.
-    assert!(record_seal_reader(&c.db, "cp2", SEAL_FORMAT).await.unwrap());
+    assert!(
+        record_seal_reader(&c.db, "cp2", "node-b", SEAL_FORMAT)
+            .await
+            .unwrap()
+    );
     let r = rewrap_once(&c.state).await.unwrap();
     assert_eq!((r.sealing, r.moved, r.left), (true, 1, 0));
     let (wrapped, ciphertext) = sealed(first).await;
@@ -775,6 +791,54 @@ async fn org_sealing_waits_for_every_node_then_moves_older_values(pool: PgPool) 
         let (status, r) = call(server).await;
         assert_eq!(status, StatusCode::OK, "{server}: {r}");
     }
+    // Its record for the old key doesn't come back; one for the new does.
+    assert!(
+        !record_seal_reader(&c.db, "cp2", "node-b", SEAL_FORMAT)
+            .await
+            .unwrap()
+    );
+    assert!(!rewrap_once(&c.state).await.unwrap().sealing);
+
+    // A swap that finds the row changed counts nothing.
+    sqlx::query(
+        "create function public.hold_rows() returns trigger language plpgsql as $$ \
+         begin return null; end $$",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger hold before update on integrations.mcp_servers \
+         for each row execute function public.hold_rows()",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert!(
+        record_seal_reader(&c.db, "cp2", "node-c", SEAL_FORMAT)
+            .await
+            .unwrap()
+    );
+    let r = rewrap_once(&c.state).await.unwrap();
+    assert_eq!((r.sealing, r.moved), (true, 0));
+    sqlx::query("drop trigger hold on integrations.mcp_servers")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(rewrap_once(&c.state).await.unwrap().moved, 1);
+    assert_eq!(sealed(third).await.0.len(), 73);
+
+    // One that doesn't open is reported once, then left alone.
+    sqlx::query("update integrations.mcp_servers set wrapped_dek = $2 where id = $1")
+        .bind(first)
+        .bind(vec![7u8; 72])
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let r = rewrap_once(&c.state).await.unwrap();
+    assert_eq!((r.moved, r.left, r.unopenable), (0, 0, 1));
+    let r = rewrap_once(&c.state).await.unwrap();
+    assert_eq!((r.moved, r.left, r.unopenable), (0, 0, 0));
 
     // Sealed for its org: it doesn't open as another's.
     let other = Uuid::now_v7();
@@ -796,7 +860,7 @@ async fn org_sealing_waits_for_every_node_then_moves_older_values(pool: PgPool) 
     let (status, r) = call("second").await;
     assert_ne!(status, StatusCode::OK, "{r}");
     let (status, r) = call("third").await;
-    assert_eq!(status, StatusCode::OK, "cluster-sealed: {r}");
+    assert_ne!(status, StatusCode::OK, "{r}");
 }
 
 /// `anastro_session=…` from a response's `Set-Cookie`s.

@@ -84,6 +84,9 @@ pub struct Integrations {
     /// Every control-plane node reads org-sealed values: seal new ones per
     /// org. Off until a check finds it so.
     org_sealing: AtomicBool,
+    /// Rows the rewrap found it can't open (context, sealed bytes), so it
+    /// logs them once.
+    unopenable: Mutex<std::collections::HashSet<(String, Vec<u8>)>>,
 }
 
 /// `[integrations.github]`.
@@ -137,7 +140,22 @@ impl Integrations {
             gh_tokens: Default::default(),
             enforce_branch_prefix: false,
             org_sealing: AtomicBool::new(false),
+            unopenable: Mutex::default(),
         }
+    }
+
+    fn skipped(&self, context: &str, sealed: &[u8]) -> bool {
+        self.unopenable
+            .lock()
+            .expect("unopenable rows")
+            .contains(&(context.to_owned(), sealed.to_vec()))
+    }
+
+    fn skip(&self, context: &str, sealed: &[u8]) {
+        self.unopenable
+            .lock()
+            .expect("unopenable rows")
+            .insert((context.to_owned(), sealed.to_vec()));
     }
 
     /// Whether new org values are sealed with their org's key, as of the
@@ -429,12 +447,13 @@ pub fn spawn(state: AppState) {
     };
     {
         let (i, db) = (i.clone(), db.clone());
+        // Every minute while the switch is on, not only until a pass finds
+        // nothing: a request that checked it just before it turned on may
+        // still write a value with the cluster's key.
         tokio::spawn(async move {
-            // Whether every row is moved since sealing turned on.
-            let mut moved = false;
             loop {
                 match i.check_org_sealing(&db).await {
-                    Ok(true) if !moved => match rewrap::run(&i, &db).await {
+                    Ok(true) => match rewrap::run(&i, &db).await {
                         Ok(r) => {
                             if r.moved > 0 {
                                 tracing::info!(
@@ -447,16 +466,13 @@ pub fn spawn(state: AppState) {
                                     rows = r.left,
                                     "org integration rows still sealed with the cluster's key"
                                 );
-                            } else {
-                                moved = true;
                             }
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "sealing org integration rows with their orgs' keys")
                         }
                     },
-                    Ok(true) => {}
-                    Ok(false) => moved = false,
+                    Ok(false) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "checking whether every node reads org-sealed values")
                     }
@@ -501,15 +517,24 @@ pub async fn rewrap_once(state: &AppState) -> Result<Rewrapped, ApiError> {
 }
 
 /// Record, once this node's boot is blessed (so it can't roll back on its
-/// own), that its release reads org-sealed values: sealing per org starts
-/// when every control-plane node has (§18.8). `opd` is the same binary on
-/// the same node, so this speaks for it too.
-pub async fn record_reader(db: Db, node: String) {
-    while !crate::node::boot_complete().await {
+/// own) and `auth.nodes` holds it with its own endpoint (`id_file`, as
+/// `machined` wrote it), that its release reads org-sealed values: sealing
+/// per org starts when every control-plane node has (§18.8). `opd` is the
+/// same binary on the same node, so this speaks for it too.
+pub async fn record_reader(db: Db, node: String, id_file: std::path::PathBuf) {
+    while !crate::node::boot_blessed().await {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     loop {
-        match store::record_seal_reader(&db, &node, SEAL_FORMAT).await {
+        let Some(endpoint) = std::fs::read_to_string(&id_file)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+        match store::record_seal_reader(&db, &node, &endpoint, SEAL_FORMAT).await {
             Ok(true) => {
                 tracing::info!(
                     node,
@@ -518,7 +543,7 @@ pub async fn record_reader(db: Db, node: String) {
                 );
                 return;
             }
-            // Not registered yet (`auth.nodes`).
+            // Not registered (with this endpoint) yet.
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "recording that this node reads org-sealed values")

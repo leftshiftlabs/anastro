@@ -227,8 +227,16 @@ impl Keyd {
     /// the catalog holds no wrapped OCK or LMK for one (§13.9), so a lease
     /// can hand them to its runner.
     pub async fn sweep(&self) -> Result<(), KeyError> {
+        // An org deleted since the query (or, for the catalog's keys, with
+        // its KEK) is skipped, not the rest of the sweep.
+        let gone = |e: &KeyError| matches!(e.status, StatusCode::NOT_FOUND | StatusCode::GONE);
         for org in store::orgs_without_kek(&self.db).await? {
-            self.ensure_kek(org).await?;
+            match self.ensure_kek(org).await {
+                Err(e) if gone(&e) => tracing::info!(%org, "the org went before it got a KEK"),
+                other => {
+                    other?;
+                }
+            }
         }
         let (orgs, lineages) = store::missing_keys(&self.db).await?;
         let wanted = orgs.into_iter().map(|o| (o, KeyKind::Ock, None)).chain(
@@ -237,7 +245,10 @@ impl Keyd {
                 .map(|(o, l)| (o, KeyKind::Lmk, Some(l))),
         );
         for (org, kind, lineage) in wanted {
-            let kek = self.kek(org).await?;
+            let kek = match self.kek(org).await {
+                Err(e) if gone(&e) => continue,
+                other => other?,
+            };
             let key = Key::random();
             let sealed = kek.seal(&crypto::key_aad(org, kind, lineage), key.bytes());
             store::store_wrapped(&self.db, kind, lineage.unwrap_or(org), &sealed).await?;

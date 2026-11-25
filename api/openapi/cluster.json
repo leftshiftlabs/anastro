@@ -8906,7 +8906,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Delete a shared org with its projects, members and workspaces. Its\nworkspace KEK is shredded at once, so none of its files can be read again;\nGC deletes their objects once the backup window has passed. Refused while\na machine not yet destroyed still belongs to it. Needs a person's device.",
+        "summary": "Delete a shared org with its projects, members and workspaces. Its\nworkspace KEK is shredded at once, so no key to its files is unwrapped\nagain (a reader already holding keys or temporary store credentials keeps\nthem until they expire, and a restore of the database to before the\ndelete brings the KEK back); GC deletes their objects once the backup\nwindow has passed. Refused while a machine not yet destroyed still\nbelongs to it. Needs a person's device.",
         "operationId": "delete_org",
         "parameters": [
           {
@@ -8924,7 +8924,7 @@
             "description": "Deleted"
           },
           "409": {
-            "description": "A personal org, or one still in use",
+            "description": "A personal org, one still in use, or one that changed while it was being deleted",
             "content": {
               "application/json": {
                 "schema": {

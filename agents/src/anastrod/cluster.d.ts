@@ -2607,9 +2607,12 @@ export interface paths {
         post?: never;
         /**
          * Delete a shared org with its projects, members and workspaces. Its
-         *     workspace KEK is shredded at once, so none of its files can be read again;
-         *     GC deletes their objects once the backup window has passed. Refused while
-         *     a machine not yet destroyed still belongs to it. Needs a person's device.
+         *     workspace KEK is shredded at once, so no key to its files is unwrapped
+         *     again (a reader already holding keys or temporary store credentials keeps
+         *     them until they expire, and a restore of the database to before the
+         *     delete brings the KEK back); GC deletes their objects once the backup
+         *     window has passed. Refused while a machine not yet destroyed still
+         *     belongs to it. Needs a person's device.
          */
         delete: operations["delete_org"];
         options?: never;
@@ -16075,7 +16078,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description A personal org, or one still in use */
+            /** @description A personal org, one still in use, or one that changed while it was being deleted */
             409: {
                 headers: {
                     [name: string]: unknown;

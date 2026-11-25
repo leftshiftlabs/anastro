@@ -268,14 +268,40 @@ pub enum Delete {
     /// Something outside the `auth` schema still belongs to it (machines not
     /// yet destroyed, ...), and holds it with a foreign key.
     InUse,
+    /// Something of the org's appeared, or another transaction held what it
+    /// took, while it was being deleted: try again.
+    Changed,
 }
 
 /// Delete a shared org with its projects, members and DWFS state (§18.8).
-/// Its KEK is shredded in the same transaction, so nothing of its workspaces
-/// can be read from then on; GC deletes its objects (`o/<org>/`) once
-/// `delete_after` has passed (`dwfs.deleted_orgs`). Machines not yet
-/// destroyed refuse it.
+/// Its KEK is shredded in the same transaction, so `keyd` unwraps nothing of
+/// its workspaces from then on (a reader already holding keys or temporary
+/// store credentials keeps them until they expire, and a point-in-time
+/// restore to before it brings the KEK back); GC deletes its objects
+/// (`o/<org>/`) once `delete_after` has passed (`dwfs.deleted_orgs`).
+/// Machines not yet destroyed refuse it.
 pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Error> {
+    match try_delete_org(db, org, by).await {
+        Err(e) if foreign_key_violation(&e) || retryable(&e) => {
+            let mut conn = db.read().await?;
+            let machines: bool = sqlx::query_scalar(
+                "select exists (select from machines.machines m join auth.projects p \
+                   on p.id = m.project_id where p.org_id = $1 and m.state <> 'destroyed')",
+            )
+            .bind(org)
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(if machines {
+                Delete::InUse
+            } else {
+                Delete::Changed
+            })
+        }
+        other => other,
+    }
+}
+
+async fn try_delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let row: Option<(Option<Uuid>, String)> =
@@ -289,11 +315,7 @@ pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Er
     if personal_of.is_some() {
         return Ok(Delete::Personal);
     }
-    match forget_org(&mut tx, org).await {
-        Ok(()) => {}
-        Err(e) if foreign_key_violation(&e) => return Ok(Delete::InUse),
-        Err(e) => return Err(e),
-    }
+    forget_org(&mut tx, org).await?;
     let shredded = sqlx::query(
         "update keyd.org_keks set sealed = null, shredded_at = now() \
           where org_id = $1 and shredded_at is null",
@@ -312,15 +334,10 @@ pub async fn delete_org(db: &Db, org: Uuid, by: &str) -> Result<Delete, sqlx::Er
         )
         .await?;
     }
-    match sqlx::query("delete from auth.orgs where id = $1")
+    sqlx::query("delete from auth.orgs where id = $1")
         .bind(org)
         .execute(&mut *tx)
-        .await
-    {
-        Ok(_) => {}
-        Err(e) if foreign_key_violation(&e) => return Ok(Delete::InUse),
-        Err(e) => return Err(e),
-    }
+        .await?;
     sqlx::query("insert into dwfs.deleted_orgs (org_id) values ($1) on conflict do nothing")
         .bind(org)
         .execute(&mut *tx)
@@ -1212,6 +1229,11 @@ fn unique_violation(e: &sqlx::Error) -> bool {
 
 fn foreign_key_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23503"))
+}
+
+/// A serialization failure or a deadlock: the transaction may succeed again.
+fn retryable(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if matches!(d.code().as_deref(), Some("40001" | "40P01")))
 }
 
 pub async fn machine_defaults(db: &Db, project: Uuid) -> Result<serde_json::Value, sqlx::Error> {

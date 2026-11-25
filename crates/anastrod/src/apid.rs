@@ -482,6 +482,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             tokio::spawn(anastro_api::cluster::integrations::record_reader(
                 db.clone(),
                 name.clone(),
+                id_file.clone(),
             ));
         }
         if let Some(name) = &args.node_name {

@@ -1837,36 +1837,40 @@ pub async fn claim_redirect(
     })
 }
 
-/// Record that `node`'s release reads org-sealed values up to `format`
-/// (§18.8). False while the node isn't registered yet.
-pub async fn record_seal_reader(db: &Db, node: &str, format: i32) -> Result<bool, sqlx::Error> {
+/// Record that `node`, registered with `endpoint_id`, runs a release that
+/// reads org-sealed values up to `format` (§18.8). False until `auth.nodes`
+/// holds the node with that endpoint: a reinstalled node's old row (whose
+/// record its registration drops) doesn't count.
+pub async fn record_seal_reader(
+    db: &Db,
+    node: &str,
+    endpoint_id: &str,
+    format: i32,
+) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let done = sqlx::query(
-        "insert into integrations.seal_readers (node, format) \
-         select name, $2 from auth.nodes where name = $1 \
-         on conflict (node) do update set format = excluded.format, recorded_at = now() \
-           where integrations.seal_readers.format <> excluded.format",
+        "insert into integrations.seal_readers (node, endpoint_id, format) \
+         select name, endpoint_id, $3 from auth.nodes where name = $1 and endpoint_id = $2 \
+         on conflict (node) do update set endpoint_id = excluded.endpoint_id, \
+             format = excluded.format, recorded_at = now()",
     )
     .bind(node)
+    .bind(endpoint_id)
     .bind(format)
     .execute(&mut *conn)
     .await?;
-    if done.rows_affected() > 0 {
-        return Ok(true);
-    }
-    sqlx::query_scalar("select exists (select from integrations.seal_readers where node = $1)")
-        .bind(node)
-        .fetch_one(&mut *conn)
-        .await
+    Ok(done.rows_affected() > 0)
 }
 
-/// Whether every control-plane node (`auth.nodes`) reads `format`: only
-/// then may values be sealed in it.
+/// Whether every control-plane node (`auth.nodes`) reads `format`, as
+/// recorded for the endpoint it's registered with: only then may values be
+/// sealed in it.
 pub async fn every_node_reads(db: &Db, format: i32) -> Result<bool, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_scalar(
         "select not exists (select from auth.nodes n where not exists \
-           (select from integrations.seal_readers r where r.node = n.name and r.format >= $1))",
+           (select from integrations.seal_readers r \
+             where r.node = n.name and r.endpoint_id = n.endpoint_id and r.format >= $1))",
     )
     .bind(format)
     .fetch_one(&mut *conn)

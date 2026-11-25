@@ -175,12 +175,6 @@ pub async fn register_node(db: &Db, name: &str, endpoint_id: &str) -> Result<(),
     .bind(endpoint_id)
     .execute(&mut *tx)
     .await?;
-    // A new key is a reinstalled node, maybe of another release: it says
-    // again what it reads once it's up (§18.8).
-    sqlx::query("delete from integrations.seal_readers where node = $1")
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
     emit_event(
         &mut *tx,
         "node.registered",

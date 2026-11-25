@@ -438,6 +438,31 @@ async fn a_deleted_org_gets_no_new_kek(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_org_gone_mid_sweep_doesnt_stop_it(pool: PgPool) {
+    let w = world(pool).await;
+    let (gone, kept) = (org(&w.pool).await, org(&w.pool).await);
+    // As if `gone` were deleted between the sweep's query and its KEK.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function public.gone() returns trigger language plpgsql as $$ begin \
+           if new.org_id = '{gone}' then raise foreign_key_violation; end if; \
+           return new; end $$"
+    )))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger gone before insert on keyd.org_keks \
+         for each row execute function public.gone()",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.keyd.sweep().await.unwrap();
+    assert!(has_kek(&w.pool, kept, std::time::Duration::ZERO).await);
+    assert!(!has_kek(&w.pool, gone, std::time::Duration::ZERO).await);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn the_catalog_gets_its_wrapped_keys(pool: PgPool) {
     use data_encoding::BASE64;
     let w = world(pool).await;

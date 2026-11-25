@@ -292,6 +292,10 @@ async fn delete_project(
             StatusCode::CONFLICT,
             "the project still has machines; destroy them first",
         )),
+        Delete::Changed => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the project changed while it was being deleted; try again",
+        )),
     }
 }
 

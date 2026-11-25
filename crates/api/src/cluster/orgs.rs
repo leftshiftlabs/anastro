@@ -273,9 +273,12 @@ async fn rename_org(
 }
 
 /// Delete a shared org with its projects, members and workspaces. Its
-/// workspace KEK is shredded at once, so none of its files can be read again;
-/// GC deletes their objects once the backup window has passed. Refused while
-/// a machine not yet destroyed still belongs to it. Needs a person's device.
+/// workspace KEK is shredded at once, so no key to its files is unwrapped
+/// again (a reader already holding keys or temporary store credentials keeps
+/// them until they expire, and a restore of the database to before the
+/// delete brings the KEK back); GC deletes their objects once the backup
+/// window has passed. Refused while a machine not yet destroyed still
+/// belongs to it. Needs a person's device.
 #[utoipa::path(
     delete,
     path = "/v1/orgs/{org}",
@@ -288,7 +291,7 @@ async fn rename_org(
     params(("org" = String, Path, description = "The org's ID or name")),
     responses(
         (status = 204, description = "Deleted"),
-        (status = 409, description = "A personal org, or one still in use", body = Problem),
+        (status = 409, description = "A personal org, one still in use, or one that changed while it was being deleted", body = Problem),
     )
 )]
 async fn delete_org(
@@ -306,6 +309,10 @@ async fn delete_org(
         Delete::InUse => Err(ApiError::new(
             StatusCode::CONFLICT,
             "the org still has machines; destroy them first",
+        )),
+        Delete::Changed => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the org changed while it was being deleted; try again",
         )),
     }
 }

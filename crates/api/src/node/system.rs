@@ -63,15 +63,35 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
     })
 }
 
-/// Whether this boot is blessed, so systemd-boot won't fall back to the
-/// previous slot (§9.3). A boot it isn't counting has nothing to bless.
-pub async fn boot_complete() -> bool {
-    !std::path::Path::new(BOOT_COUNT_VAR).exists()
-        || Command::new("systemctl")
-            .args(["is-active", "--quiet", "boot-complete.target"])
-            .status()
-            .await
-            .is_ok_and(|s| s.success())
+/// Whether this boot has reached `boot-complete.target`. A boot
+/// systemd-boot isn't counting has nothing to bless.
+async fn boot_complete() -> bool {
+    !std::path::Path::new(BOOT_COUNT_VAR).exists() || active("boot-complete.target").await
+}
+
+/// Whether this boot can no longer fall back to the previous slot on its own
+/// (§9.3): systemd-boot isn't counting it, or `systemd-bless-boot` has
+/// blessed it, and on a production image `anastro-release-floor` has
+/// recorded the release as the floor too (it runs only after the blessing).
+/// `boot-complete.target` alone comes before both.
+pub async fn boot_blessed() -> bool {
+    if !std::path::Path::new(BOOT_COUNT_VAR).exists() {
+        return true;
+    }
+    let unit = if std::path::Path::new("/etc/anastro/production-image").exists() {
+        "anastro-release-floor.service"
+    } else {
+        "systemd-bless-boot.service"
+    };
+    active(unit).await
+}
+
+async fn active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
 }
 
 /// Degraded when any of the node's services isn't active.

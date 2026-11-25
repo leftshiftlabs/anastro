@@ -134,7 +134,7 @@ function ThisOrg({ org }: { org: Org }) {
       {owner && !org.personal && (
         <SettingsRow
           title="Delete org"
-          description="Removes its projects, members and workspaces, and destroys its workspace key. Refused while it still has machines."
+          description="Removes its projects, members and workspaces, and destroys its workspace key, so no new reads of its files start. Refused while it still has machines."
           control={
             <Confirm
               title={`Delete ${org.name}?`}
