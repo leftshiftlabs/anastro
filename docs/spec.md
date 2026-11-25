@@ -1931,7 +1931,7 @@ The agent works through these tools (all calls into the same machine API the CLI
 
 The tools are named with `_` for `.` (`machine_create`, `machine_spin_down`, `fs_checkpoint`, `user_ask`, `todo_update`): model providers allow only `[a-zA-Z0-9_-]` in function names.
 
-- The agent is told to spin down or detach machines when it's finished with them; idle spin-down is the backstop.
+- The agent is told not to spin machines down at the end of a reply, since a follow-up usually needs the same machine running, and to spin down only when asked or for a machine the thread won't use again; idle spin-down stops the rest.
 - A machine can be attached to only one thread, because it has a single writer (§13.7). Attaching a machine that another thread holds requires that thread to detach it first, or a project owner to force it.
 - People can attach, detach, spin down and destroy machines from the UI or CLI too; those actions appear in the thread's log as entries, so the agent sees them.
 

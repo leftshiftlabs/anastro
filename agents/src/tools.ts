@@ -573,12 +573,11 @@ export const MACHINES_PROMPT =
   "For parallel workstreams on the same code, set up one machine (clone, install dependencies) and then fork it " +
   "(machine_create with fork) for each, rather than cloning and installing on every new machine. " +
   "Name machines for the thread's work, not one step of it. Every committing bash call " +
-  "snapshots the machine's files. Before finishing a task, save any results you still need and use machine_spin_down " +
-  "on machines whose work is complete and that have no service or job still needed by the user or another agent. " +
-  "Keep machines running and attached for user-requested dev servers, HMR, previews and ongoing work, including " +
-  "across replies and while awaiting feedback. Spin them down once those services and jobs are no longer needed " +
-  "or the user asks. Detaching allows idle spin-down, so keep a machine attached while its processes need to " +
-  "stay alive. Linux machines come with python3, uv, node and npm, gcc and make, ripgrep, fd, jq, sqlite3, git " +
+  "snapshots the machine's files. Don't spin machines down at the end of a reply: the user's next message " +
+  "usually needs the same machine, and a machine nobody uses for 15 minutes is spun down on its own. Use " +
+  "machine_spin_down only when the user asks, or on a machine this thread won't use again (a fork whose parallel " +
+  "work is done). Keep machines attached for user-requested dev servers, HMR, previews and ongoing work, including " +
+  "across replies and while awaiting feedback. Linux machines come with python3, uv, node and npm, gcc and make, ripgrep, fd, jq, sqlite3, git " +
   "and gh, curl and wget, zip, rsync, tmux and vim. For Python packages use uv (`uv venv` and `uv pip install`, or " +
   "`uv run --with <pkg>`): there's no pip outside a virtualenv, and uv's Python runs prebuilt wheels. Prebuilt " +
   "Linux binaries run as they are. Every machine has Nix with flakes: get anything else with " +
