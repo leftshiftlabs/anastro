@@ -479,6 +479,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if let Some(db) = &db {
         if let (Some(name), Some(id_file)) = (&args.node_name, &args.node_id_file) {
             crate::enrollment::register_node(db.clone(), name.clone(), id_file.clone());
+            tokio::spawn(anastro_api::cluster::integrations::record_reader(
+                db.clone(),
+                name.clone(),
+            ));
         }
         if let Some(name) = &args.node_name {
             tokio::spawn(anastro_db::hardware::publish_loop(

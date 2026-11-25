@@ -6,7 +6,8 @@
 //! app's private key and secrets, users' tokens, minted installation tokens)
 //! and agents' saves until they're written. 1Password service account tokens
 //! are sealed by `opd` with a key `apid` doesn't have. Without the key the
-//! endpoints answer 503.
+//! endpoints answer 503. An org's rows (everything but the app and users'
+//! GitHub tokens) are sealed with the org's own key, derived from it.
 
 mod agent;
 mod gh;
@@ -17,8 +18,10 @@ pub(crate) mod linear;
 pub mod mcp;
 pub(super) mod pulls;
 pub(crate) mod redirects;
+mod rewrap;
 mod secrets;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,15 +36,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use utoipa_axum::router::OpenApiRouter;
+use uuid::Uuid;
 
 use crate::{ApiError, AppState};
 
 pub(crate) use agent::placed;
 pub use agent::router as agent_router;
 pub use gh::REPO_HEADER as GH_REPO_HEADER;
+pub use rewrap::Rewrapped;
 
 /// `integrations/kek`'s HKDF purpose.
 pub const PURPOSE: &str = "anastro-integrations/1";
+
+/// The org-sealed format this release reads (`integrations.seal_readers`,
+/// §18.8): org keys from `integrations/kek` and `onepassword/kek`.
+pub const SEAL_FORMAT: i32 = 1;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -72,6 +81,9 @@ pub struct Integrations {
     /// given to them.
     gh_tokens: gh::TokenCache,
     enforce_branch_prefix: bool,
+    /// Every control-plane node reads org-sealed values: seal new ones per
+    /// org. Off until a check finds it so.
+    org_sealing: AtomicBool,
 }
 
 /// `[integrations.github]`.
@@ -124,7 +136,23 @@ impl Integrations {
             pr_tokens: Default::default(),
             gh_tokens: Default::default(),
             enforce_branch_prefix: false,
+            org_sealing: AtomicBool::new(false),
         }
+    }
+
+    /// Whether new org values are sealed with their org's key, as of the
+    /// last check.
+    pub(crate) fn org_sealing(&self) -> bool {
+        self.org_sealing.load(Ordering::Relaxed)
+    }
+
+    /// Check whether every control-plane node reads org-sealed values. A
+    /// node not yet upgraded, or upgraded but not yet blessed (so it may
+    /// still roll back), holds it off.
+    async fn check_org_sealing(&self, db: &Db) -> Result<bool, ApiError> {
+        let on = store::every_node_reads(db, SEAL_FORMAT).await?;
+        self.org_sealing.store(on, Ordering::Relaxed);
+        Ok(on)
     }
 
     /// Take loopback `http://` MCP servers, for tests and local development.
@@ -179,20 +207,28 @@ impl Integrations {
         self
     }
 
-    /// Seal bytes with `integrations/kek` under `context`: the wrapped key and the ciphertext.
-    pub(crate) fn seal_bytes(&self, context: &str, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let s = self.kek.seal(context, plain);
+    /// Seal an org's bytes under `context`, with its key from
+    /// `integrations/kek` once every node reads that ([`Self::org_sealing`]),
+    /// the cluster's until then: the wrapped key and the ciphertext.
+    pub(crate) fn seal_bytes(&self, org: Uuid, context: &str, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let s = if self.org_sealing() {
+            self.kek.seal_for_org(org, context, plain)
+        } else {
+            self.kek.seal(context, plain)
+        };
         (s.wrapped_dek, s.ciphertext)
     }
 
     pub(crate) fn open_bytes(
         &self,
+        org: Uuid,
         context: &str,
         dek: &[u8],
         ciphertext: &[u8],
     ) -> Option<Vec<u8>> {
         self.kek
-            .open(
+            .open_for_org(
+                org,
                 context,
                 &Sealed {
                     wrapped_dek: dek.to_vec(),
@@ -202,7 +238,9 @@ impl Integrations {
             .ok()
     }
 
-    fn seal<T: Serialize>(&self, context: &str, value: &T) -> SealedRow {
+    /// Seal what isn't an org's (the GitHub App's secrets, a user's token)
+    /// with the cluster's key.
+    fn seal_cluster<T: Serialize>(&self, context: &str, value: &T) -> SealedRow {
         let s = self.kek.seal_json(context, value);
         SealedRow {
             wrapped_dek: s.wrapped_dek,
@@ -210,7 +248,7 @@ impl Integrations {
         }
     }
 
-    fn open<T: serde::de::DeserializeOwned>(
+    fn open_cluster<T: serde::de::DeserializeOwned>(
         &self,
         context: &str,
         wrapped_dek: &[u8],
@@ -220,13 +258,41 @@ impl Integrations {
             wrapped_dek: wrapped_dek.to_vec(),
             ciphertext: ciphertext.to_vec(),
         };
-        self.kek.open_json(context, &sealed).map_err(|_| {
-            tracing::error!(context, "a sealed integration credential doesn't open");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "a stored credential doesn't decrypt with this cluster's integrations/kek",
-            )
-        })
+        self.kek
+            .open_json(context, &sealed)
+            .map_err(|_| unopened(context))
+    }
+
+    /// Seal an org's value with the org's key (§18.8), once every node
+    /// reads that; with the cluster's until then.
+    fn seal<T: Serialize>(&self, org: Uuid, context: &str, value: &T) -> SealedRow {
+        let s = if self.org_sealing() {
+            self.kek.seal_json_for_org(org, context, value)
+        } else {
+            self.kek.seal_json(context, value)
+        };
+        SealedRow {
+            wrapped_dek: s.wrapped_dek,
+            ciphertext: s.ciphertext,
+        }
+    }
+
+    /// Open an org's value, sealed with its key or, before org keys, the
+    /// cluster's ([`rewrap`] moves those).
+    fn open<T: serde::de::DeserializeOwned>(
+        &self,
+        org: Uuid,
+        context: &str,
+        wrapped_dek: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<T, ApiError> {
+        let sealed = Sealed {
+            wrapped_dek: wrapped_dek.to_vec(),
+            ciphertext: ciphertext.to_vec(),
+        };
+        self.kek
+            .open_json_for_org(org, context, &sealed)
+            .map_err(|_| unopened(context))
     }
 
     fn github(&self) -> Result<&GithubSettings, ApiError> {
@@ -271,7 +337,8 @@ impl Integrations {
         {
             return Ok(Some(app));
         }
-        let secrets: AppSecrets = self.open(APP_CONTEXT, &row.wrapped_dek, &row.ciphertext)?;
+        let secrets: AppSecrets =
+            self.open_cluster(APP_CONTEXT, &row.wrapped_dek, &row.ciphertext)?;
         let key = AppKey::new(row.app_id as u64, &secrets.private_key).map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -291,6 +358,14 @@ impl Integrations {
             )
         })
     }
+}
+
+fn unopened(context: &str) -> ApiError {
+    tracing::error!(context, "a sealed integration credential doesn't open");
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a stored credential doesn't decrypt with this cluster's integrations/kek",
+    )
 }
 
 fn integrations(state: &AppState) -> Result<(&Arc<Integrations>, &Db), ApiError> {
@@ -343,7 +418,8 @@ fn op_error(e: OpError) -> ApiError {
 
 /// The background work of §19 every `apid` runs, each pass safe on any
 /// number of nodes at once: revoking installation tokens whose access is
-/// gone, and writing queued saves to 1Password with backoff.
+/// gone, writing queued saves to 1Password with backoff, and, until none is
+/// left, moving org rows sealed before org keys under their org's.
 pub fn spawn(state: AppState) {
     let Some(i) = state.integrations.clone() else {
         return;
@@ -351,6 +427,44 @@ pub fn spawn(state: AppState) {
     let Some(db) = state.db.clone() else {
         return;
     };
+    {
+        let (i, db) = (i.clone(), db.clone());
+        tokio::spawn(async move {
+            // Whether every row is moved since sealing turned on.
+            let mut moved = false;
+            loop {
+                match i.check_org_sealing(&db).await {
+                    Ok(true) if !moved => match rewrap::run(&i, &db).await {
+                        Ok(r) => {
+                            if r.moved > 0 {
+                                tracing::info!(
+                                    rows = r.moved,
+                                    "sealed org integration rows with their orgs' keys"
+                                );
+                            }
+                            if r.left > 0 {
+                                tracing::warn!(
+                                    rows = r.left,
+                                    "org integration rows still sealed with the cluster's key"
+                                );
+                            } else {
+                                moved = true;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "sealing org integration rows with their orgs' keys")
+                        }
+                    },
+                    Ok(true) => {}
+                    Ok(false) => moved = false,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "checking whether every node reads org-sealed values")
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
     if i.github.is_some() {
         let (i, db) = (i.clone(), db.clone());
         tokio::spawn(async move {
@@ -373,6 +487,44 @@ pub fn spawn(state: AppState) {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
+    }
+}
+
+/// Check the switch and, if it's on, move org rows under their org's key
+/// once, for tests.
+pub async fn rewrap_once(state: &AppState) -> Result<Rewrapped, ApiError> {
+    let (i, db) = integrations(state)?;
+    if !i.check_org_sealing(db).await? {
+        return Ok(Rewrapped::default());
+    }
+    rewrap::run(i, db).await
+}
+
+/// Record, once this node's boot is blessed (so it can't roll back on its
+/// own), that its release reads org-sealed values: sealing per org starts
+/// when every control-plane node has (§18.8). `opd` is the same binary on
+/// the same node, so this speaks for it too.
+pub async fn record_reader(db: Db, node: String) {
+    while !crate::node::boot_complete().await {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    loop {
+        match store::record_seal_reader(&db, &node, SEAL_FORMAT).await {
+            Ok(true) => {
+                tracing::info!(
+                    node,
+                    format = SEAL_FORMAT,
+                    "this node reads org-sealed integration values"
+                );
+                return;
+            }
+            // Not registered yet (`auth.nodes`).
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "recording that this node reads org-sealed values")
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 

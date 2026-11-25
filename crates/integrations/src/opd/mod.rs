@@ -11,6 +11,11 @@
 //! - `POST /v1/resolve` ([`Resolve`] → [`Resolved`]): values for references.
 //! - `POST /v1/save` ([`Save`] → [`Saved`]): create (or replace) an item
 //!   (§19.7).
+//! - `POST /v1/rewrap` ([`Token`] → [`Rewrapped`]): a token sealed before org
+//!   keys, its data key wrapped again with its org's.
+//!
+//! A token with an org is sealed with the org's key from `onepassword/kek`
+//! (`seal::Kek::seal_for_org`); one sealed before org keys still opens.
 //!
 //! Errors are [`OpError`] as JSON with a non-2xx status.
 
@@ -35,6 +40,9 @@ pub fn token_context(connection: Uuid) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Connect {
     pub connection: Uuid,
+    /// The connection's org, whose key seals the token.
+    #[serde(default)]
+    pub org: Option<Uuid>,
     pub token: String,
 }
 
@@ -48,7 +56,16 @@ pub struct Connected {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Token {
     pub connection: Uuid,
+    #[serde(default)]
+    pub org: Option<Uuid>,
     pub sealed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rewrapped {
+    pub sealed: String,
+    /// It was sealed with the cluster's key, and `sealed` is new.
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -24,6 +24,7 @@ const HOST: &str = "0123456789abcdef0123456789abcdef.anastro.localhost:7480";
 
 struct Cluster {
     pool: PgPool,
+    state: AppState,
     /// The tunnel's hooks listener (§11.5), for `new_tunnel`.
     hooks: Router,
     db: Db,
@@ -131,7 +132,8 @@ impl Cluster {
         let host = HOST;
         Self {
             hooks: anastro_api::hooks::app(state.clone(), None),
-            api: app(state, ServeOptions { ui_dir: None }),
+            api: app(state.clone(), ServeOptions { ui_dir: None }),
+            state,
             pool,
             db,
             host,
@@ -674,6 +676,127 @@ async fn header_servers_and_project_restrictions(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn org_sealing_waits_for_every_node_then_moves_older_values(pool: PgPool) {
+    use anastro_api::cluster::integrations::{SEAL_FORMAT, rewrap_once};
+    use anastro_db::integrations::record_seal_reader;
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::Header("Bearer org-key".into())).await;
+    // Two control-plane nodes; only cp1 runs (and has blessed) this release.
+    for (name, key) in [("cp1", "node-a"), ("cp2", "node-b")] {
+        anastro_db::auth::register_node(&c.db, name, key)
+            .await
+            .unwrap();
+    }
+    assert!(record_seal_reader(&c.db, "cp1", SEAL_FORMAT).await.unwrap());
+    assert!(
+        !record_seal_reader(&c.db, "cp9", SEAL_FORMAT).await.unwrap(),
+        "not a registered node"
+    );
+    let add = |name: &'static str| {
+        let url = fake.mcp_url();
+        let c = &c;
+        async move {
+            let (status, s) = c
+                .add(json!({
+                    "name": name,
+                    "url": url,
+                    "header": { "name": "Authorization", "value": "Bearer org-key" },
+                }))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{s}");
+            s["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let sealed = |id: Uuid| {
+        let pool = c.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+                "select wrapped_dek, ciphertext from integrations.mcp_servers where id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let call = |server: &'static str| {
+        let c = &c;
+        async move {
+            let (t, token) = c.thread(c.project, c.carol.0).await;
+            c.as_thread(
+                Method::POST,
+                &format!("/v1/threads/{t}/mcp/call"),
+                &token,
+                Some(json!({ "server": server, "tool": "echo", "arguments": { "text": "hi" } })),
+            )
+            .await
+        }
+    };
+
+    // cp2 can't read org-sealed values yet: the old format, and no rewrap.
+    let r = rewrap_once(&c.state).await.unwrap();
+    assert_eq!((r.sealing, r.moved), (false, 0));
+    let first = add("first").await;
+    let (old_wrapped, old_ciphertext) = sealed(first).await;
+    assert_eq!(old_wrapped.len(), 72, "sealed with the cluster's key");
+    assert_eq!(rewrap_once(&c.state).await.unwrap().moved, 0);
+    let (status, r) = call("first").await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+
+    // Now every node reads them: older values move, new ones are the org's.
+    assert!(record_seal_reader(&c.db, "cp2", SEAL_FORMAT).await.unwrap());
+    let r = rewrap_once(&c.state).await.unwrap();
+    assert_eq!((r.sealing, r.moved, r.left), (true, 1, 0));
+    let (wrapped, ciphertext) = sealed(first).await;
+    assert_eq!(wrapped.len(), 73);
+    assert_ne!(wrapped, old_wrapped);
+    assert_eq!(
+        ciphertext, old_ciphertext,
+        "only the data key is wrapped again"
+    );
+    let (status, r) = call("first").await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let second = add("second").await;
+    assert_eq!(sealed(second).await.0.len(), 73);
+    assert_eq!(rewrap_once(&c.state).await.unwrap().moved, 0);
+
+    // cp2 is reinstalled (a new key), maybe with another release: back to
+    // the old format until it says again what it reads. Both still open.
+    anastro_db::auth::register_node(&c.db, "cp2", "node-c")
+        .await
+        .unwrap();
+    assert!(!rewrap_once(&c.state).await.unwrap().sealing);
+    let third = add("third").await;
+    assert_eq!(sealed(third).await.0.len(), 72);
+    for server in ["first", "second", "third"] {
+        let (status, r) = call(server).await;
+        assert_eq!(status, StatusCode::OK, "{server}: {r}");
+    }
+
+    // Sealed for its org: it doesn't open as another's.
+    let other = Uuid::now_v7();
+    sqlx::query("insert into auth.orgs (id, name) values ($1, 'other')")
+        .bind(other)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    sqlx::query("update integrations.mcp_servers set org_id = $1")
+        .bind(other)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    sqlx::query("update auth.projects set org_id = $1")
+        .bind(other)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let (status, r) = call("second").await;
+    assert_ne!(status, StatusCode::OK, "{r}");
+    let (status, r) = call("third").await;
+    assert_eq!(status, StatusCode::OK, "cluster-sealed: {r}");
 }
 
 /// `anastro_session=…` from a response's `Set-Cookie`s.

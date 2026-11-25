@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use super::backend::{Backend, ConnectApi, OpSdk, find_vault};
 use super::{
     Connect, Connected, GetItem, ItemFields, ItemSummary, ListItems, OpError, Resolve, Resolved,
-    Save, Saved, Token, Vault, token_context,
+    Rewrapped, Save, Saved, Token, Vault, token_context,
 };
 use crate::seal::{Kek, Sealed};
 
@@ -70,10 +70,12 @@ impl Opd {
     fn open(&self, t: &Token) -> Result<String, OpError> {
         let sealed = Sealed::from_text(&t.sealed)
             .map_err(|_| OpError::invalid("the connection's token doesn't open"))?;
-        let plain = self
-            .kek
-            .open(&token_context(t.connection), &sealed)
-            .map_err(|_| OpError::invalid("the connection's token doesn't open with opd's key"))?;
+        let context = token_context(t.connection);
+        let plain = match t.org {
+            Some(org) => self.kek.open_for_org(org, &context, &sealed),
+            None => self.kek.open(&context, &sealed),
+        }
+        .map_err(|_| OpError::invalid("the connection's token doesn't open with opd's key"))?;
         String::from_utf8(plain).map_err(|_| OpError::invalid("bad token"))
     }
 
@@ -116,6 +118,7 @@ pub fn router(opd: Arc<Opd>) -> Router {
         .route("/v1/item", post(item))
         .route("/v1/resolve", post(resolve))
         .route("/v1/save", post(save))
+        .route("/v1/rewrap", post(rewrap))
         .with_state(opd)
 }
 
@@ -134,10 +137,12 @@ async fn connect(State(opd): State<Arc<Opd>>, Json(req): Json<Connect>) -> Answe
         return Err(OpError::invalid("that isn't a service account token"));
     }
     let vaults = opd.backend.vaults(token).await?;
-    let sealed = opd
-        .kek
-        .seal(&token_context(req.connection), token.as_bytes())
-        .to_text();
+    let context = token_context(req.connection);
+    let sealed = match req.org {
+        Some(org) => opd.kek.seal_for_org(org, &context, token.as_bytes()),
+        None => opd.kek.seal(&context, token.as_bytes()),
+    }
+    .to_text();
     tracing::info!(connection = %req.connection, vaults = vaults.len(), "connected a 1Password token");
     Ok(Json(Connected { sealed, vaults }))
 }
@@ -174,6 +179,27 @@ async fn resolve(State(opd): State<Arc<Opd>>, Json(req): Json<Resolve>) -> Answe
         "resolved secrets"
     );
     Ok(Json(resolved))
+}
+
+async fn rewrap(State(opd): State<Arc<Opd>>, Json(t): Json<Token>) -> Answer<Rewrapped> {
+    let org = t
+        .org
+        .ok_or_else(|| OpError::invalid("rewrapping needs the connection's org"))?;
+    let mut sealed = Sealed::from_text(&t.sealed)
+        .map_err(|_| OpError::invalid("the connection's token doesn't open"))?;
+    let rewrapped = opd
+        .kek
+        .rewrap_for_org(org, &token_context(t.connection), &sealed.wrapped_dek)
+        .map_err(|_| OpError::invalid("the connection's token doesn't open with opd's key"))?;
+    let changed = rewrapped.is_some();
+    if let Some(w) = rewrapped {
+        sealed.wrapped_dek = w;
+        tracing::info!(connection = %t.connection, %org, "sealed a 1Password token with its org's key");
+    }
+    Ok(Json(Rewrapped {
+        sealed: sealed.to_text(),
+        changed,
+    }))
 }
 
 async fn save(State(opd): State<Arc<Opd>>, Json(req): Json<Save>) -> Answer<Saved> {

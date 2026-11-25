@@ -12,7 +12,7 @@ use tower::ServiceExt;
 
 use super::{
     Connect, Connected, GetItem, ItemFields, ItemSummary, ListItems, OpError, Resolve, Resolved,
-    Save, Saved, Token, Vault,
+    Rewrapped, Save, Saved, Token, Vault,
 };
 
 #[derive(Clone)]
@@ -106,5 +106,9 @@ impl OpdClient {
 
     pub async fn save(&self, req: &Save) -> Result<Saved, OpError> {
         self.call("/v1/save", req).await
+    }
+
+    pub async fn rewrap(&self, token: &Token) -> Result<Rewrapped, OpError> {
+        self.call("/v1/rewrap", token).await
     }
 }

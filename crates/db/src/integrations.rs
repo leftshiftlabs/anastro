@@ -894,6 +894,7 @@ pub async fn record_token(db: &Db, t: &NewToken) -> Result<(), sqlx::Error> {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct LiveToken {
     pub id: Uuid,
+    pub org_id: Uuid,
     pub machine_id: Uuid,
     pub repo: String,
     pub wrapped_dek: Vec<u8>,
@@ -904,21 +905,23 @@ pub struct LiveToken {
 /// repository out of the project, or the acting-as user no longer a member.
 pub async fn tokens_to_revoke(db: &Db) -> Result<Vec<LiveToken>, sqlx::Error> {
     let mut conn = db.read().await?;
-    let rows: Vec<(LiveToken, Uuid, Uuid, bool, bool)> = sqlx::query_as::<_, (Uuid, Uuid, String, Vec<u8>, Vec<u8>, Uuid, Uuid, bool, bool)>(
-        "select t.id, t.machine_id, t.repo, t.wrapped_dek, t.ciphertext, t.acting_as, t.project_id, \
+    let rows: Vec<(LiveToken, Uuid, Uuid, bool, bool)> = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, Vec<u8>, Vec<u8>, Uuid, Uuid, bool, bool)>(
+        "select t.id, p.org_id, t.machine_id, t.repo, t.wrapped_dek, t.ciphertext, t.acting_as, t.project_id, \
            m.state = 'destroyed' or m.desired_state = 'destroyed', \
            r.repo is null or (t.write and not r.write) \
          from integrations.git_tokens t join machines.machines m on m.id = t.machine_id \
+         join auth.projects p on p.id = t.project_id \
          left join integrations.project_repos r on r.project_id = t.project_id and r.repo = t.repo \
          where t.revoked_at is null and t.expires_at > now()",
     )
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|(id, machine_id, repo, wrapped_dek, ciphertext, acting_as, project, gone, repo_gone)| {
+    .map(|(id, org_id, machine_id, repo, wrapped_dek, ciphertext, acting_as, project, gone, repo_gone)| {
         (
             LiveToken {
                 id,
+                org_id,
                 machine_id,
                 repo,
                 wrapped_dek,
@@ -1718,7 +1721,7 @@ pub async fn created_items(
 /// Raw guest contents-write credentials minted before prefix enforcement was enabled.
 pub async fn guest_write_tokens(db: &Db) -> Result<Vec<LiveToken>, sqlx::Error> {
     let mut conn = db.read().await?;
-    sqlx::query_as("select id, machine_id, repo, wrapped_dek, ciphertext from integrations.git_tokens where guest_write and revoked_at is null and expires_at > now()")
+    sqlx::query_as("select t.id, p.org_id, t.machine_id, t.repo, t.wrapped_dek, t.ciphertext from integrations.git_tokens t join auth.projects p on p.id = t.project_id where t.guest_write and t.revoked_at is null and t.expires_at > now()")
         .fetch_all(&mut *conn).await
 }
 
@@ -1832,4 +1835,40 @@ pub async fn claim_redirect(
             taken.map_or(Claim::Unknown, Claim::Landed)
         }
     })
+}
+
+/// Record that `node`'s release reads org-sealed values up to `format`
+/// (§18.8). False while the node isn't registered yet.
+pub async fn record_seal_reader(db: &Db, node: &str, format: i32) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let done = sqlx::query(
+        "insert into integrations.seal_readers (node, format) \
+         select name, $2 from auth.nodes where name = $1 \
+         on conflict (node) do update set format = excluded.format, recorded_at = now() \
+           where integrations.seal_readers.format <> excluded.format",
+    )
+    .bind(node)
+    .bind(format)
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() > 0 {
+        return Ok(true);
+    }
+    sqlx::query_scalar("select exists (select from integrations.seal_readers where node = $1)")
+        .bind(node)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// Whether every control-plane node (`auth.nodes`) reads `format`: only
+/// then may values be sealed in it.
+pub async fn every_node_reads(db: &Db, format: i32) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select not exists (select from auth.nodes n where not exists \
+           (select from integrations.seal_readers r where r.node = n.name and r.format >= $1))",
+    )
+    .bind(format)
+    .fetch_one(&mut *conn)
+    .await
 }

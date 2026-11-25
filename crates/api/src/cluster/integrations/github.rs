@@ -122,7 +122,7 @@ async fn store_app(
         .await
         .map_err(github_error)?
         .map(|id| id as i64);
-    let sealed = i.seal(APP_CONTEXT, &secrets);
+    let sealed = i.seal_cluster(APP_CONTEXT, &secrets);
     let row = store::App {
         app_id: info.id as i64,
         slug: info.slug,
@@ -1137,7 +1137,7 @@ async fn link_github_user(
         .await
         .map_err(github_error)?;
     let gh_user: GithubUser = api.user(&token.access_token).await.map_err(github_error)?;
-    let sealed = i.seal(&user_context(me), &token);
+    let sealed = i.seal_cluster(&user_context(me), &token);
     let row = store::GithubUser {
         user_id: me,
         github_id: gh_user.id as i64,
@@ -1587,7 +1587,8 @@ async fn fresh_user_token(
         return Ok(None);
     };
     let api = &i.github()?.api;
-    let mut token: UserToken = i.open(&user_context(user), &row.wrapped_dek, &row.ciphertext)?;
+    let mut token: UserToken =
+        i.open_cluster(&user_context(user), &row.wrapped_dek, &row.ciphertext)?;
     let stale = token
         .expires_at
         .is_some_and(|t| t <= now() + time::Duration::minutes(1));
@@ -1605,7 +1606,7 @@ async fn fresh_user_token(
             .refresh_user_token(client_id, secret, refresh)
             .await
             .map_err(|_| forbidden("your GitHub link expired: link your GitHub account again"))?;
-        store::update_github_token(db, user, &i.seal(&user_context(user), &token)).await?;
+        store::update_github_token(db, user, &i.seal_cluster(&user_context(user), &token)).await?;
     }
     Ok(Some(token.access_token))
 }
@@ -1727,7 +1728,7 @@ pub(super) async fn mint(
             write: access == Access::Write,
             guest_write: contents == "write" && holder == Holder::Guest,
             installation: repo.installation_id,
-            sealed: i.seal(&format!("git_token:{id}"), &token.token),
+            sealed: i.seal(m.org_id, &format!("git_token:{id}"), &token.token),
             expires_at: token.expires_at,
         },
     )
@@ -1743,6 +1744,7 @@ pub(super) async fn mint(
 async fn revoke_guest_writes(i: &Integrations, db: &Db) -> Result<(), ApiError> {
     for row in store::guest_write_tokens(db).await? {
         let token: String = i.open(
+            row.org_id,
             &format!("git_token:{}", row.id),
             &row.wrapped_dek,
             &row.ciphertext,
@@ -1765,6 +1767,7 @@ pub(super) async fn revoke_lost(i: &Arc<Integrations>, db: &Db) -> Result<(), Ap
     let api = &i.github()?.api;
     for t in store::tokens_to_revoke(db).await? {
         let token: String = i.open(
+            t.org_id,
             &format!("git_token:{}", t.id),
             &t.wrapped_dek,
             &t.ciphertext,

@@ -303,13 +303,13 @@ fn hex(b: &[u8]) -> String {
 type SealedSecret = (Vec<u8>, Vec<u8>);
 
 /// A new secret for trigger `id`, and it sealed.
-fn new_secret(state: &AppState, id: Uuid) -> Result<(String, SealedSecret), ApiError> {
+fn new_secret(state: &AppState, org: Uuid, id: Uuid) -> Result<(String, SealedSecret), ApiError> {
     let i = state
         .integrations
         .as_ref()
         .ok_or_else(|| webhooks_off("a webhook trigger"))?;
     let secret = hex(&anastro_integrations::seal::random::<32>());
-    let sealed = i.seal_bytes(&format!("trigger:{id}"), secret.as_bytes());
+    let sealed = i.seal_bytes(org, &format!("trigger:{id}"), secret.as_bytes());
     Ok((secret, sealed))
 }
 
@@ -394,7 +394,7 @@ async fn create_trigger(
     let id = Uuid::now_v7();
     let (secret, sealed) = match req.on {
         TriggerOn::Webhook { .. } => {
-            let (s, sealed) = new_secret(&state, id)?;
+            let (s, sealed) = new_secret(&state, resource.org, id)?;
             (Some(s), Some(sealed))
         }
         _ => (None, None),
@@ -522,7 +522,7 @@ async fn update_trigger(
     }
     let mut secret = None;
     if matches!(on, TriggerOn::Webhook { .. }) && updated.secret.is_none() {
-        let (s, (dek, ct)) = new_secret(&state, t.id)?;
+        let (s, (dek, ct)) = new_secret(&state, resource.org, t.id)?;
         db_triggers::set_secret(db, t.id, &dek, &ct).await?;
         secret = Some(s);
     }
@@ -662,7 +662,7 @@ async fn rotate_trigger_secret(
     if !matches!(on_of(&t)?, TriggerOn::Webhook { .. }) {
         return Err(conflict("only a webhook trigger has a secret"));
     }
-    let (secret, (dek, ct)) = new_secret(&state, t.id)?;
+    let (secret, (dek, ct)) = new_secret(&state, resource.org, t.id)?;
     db_triggers::set_secret(db(&state)?, t.id, &dek, &ct).await?;
     Ok(Json(TriggerSecret { secret }))
 }
@@ -1607,8 +1607,13 @@ async fn ingress(
     else {
         return Err(StatusCode::NOT_FOUND);
     };
+    let org = anastro_db::orgs::get_project(db, t.project_id)
+        .await
+        .map_err(internal)?
+        .ok_or(StatusCode::NOT_FOUND)?
+        .org_id;
     let secret = match (state.integrations.as_ref(), &t.secret_dek, &t.secret) {
-        (Some(i), Some(dek), Some(ct)) => i.open_bytes(&format!("trigger:{id}"), dek, ct),
+        (Some(i), Some(dek), Some(ct)) => i.open_bytes(org, &format!("trigger:{id}"), dek, ct),
         _ => None,
     }
     .and_then(|b| String::from_utf8(b).ok())

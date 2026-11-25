@@ -34,9 +34,11 @@ fn client(backend: Backend) -> OpdClient {
 
 async fn exercise(opd: &OpdClient, token: &str) -> Token {
     let connection = Uuid::now_v7();
+    let org = Uuid::now_v7();
     let bad = opd
         .connect(&Connect {
             connection,
+            org: Some(org),
             token: "ops_wrong".into(),
         })
         .await
@@ -46,6 +48,7 @@ async fn exercise(opd: &OpdClient, token: &str) -> Token {
     let connected = opd
         .connect(&Connect {
             connection,
+            org: Some(org),
             token: token.into(),
         })
         .await
@@ -55,16 +58,62 @@ async fn exercise(opd: &OpdClient, token: &str) -> Token {
     assert_eq!(names, ["Anastro – acme", "Shared"]);
     let t = Token {
         connection,
+        org: Some(org),
         sealed: connected.sealed,
     };
 
-    // Sealed for its connection only.
-    let other = Token {
-        connection: Uuid::now_v7(),
-        sealed: t.sealed.clone(),
+    // Sealed for its connection only, and its org.
+    for other in [
+        Token {
+            connection: Uuid::now_v7(),
+            ..t.clone()
+        },
+        Token {
+            org: Some(Uuid::now_v7()),
+            ..t.clone()
+        },
+        Token {
+            org: None,
+            ..t.clone()
+        },
+    ] {
+        assert!(matches!(
+            opd.vaults(&other).await,
+            Err(OpError::Invalid { .. })
+        ));
+    }
+    let same = opd.rewrap(&t).await.unwrap();
+    assert!(!same.changed);
+    assert_eq!(same.sealed, t.sealed);
+
+    // One sealed before org keys opens, until it's rewrapped with its org's.
+    let old = opd
+        .connect(&Connect {
+            connection,
+            org: None,
+            token: token.into(),
+        })
+        .await
+        .unwrap();
+    let old = Token {
+        connection,
+        org: Some(org),
+        sealed: old.sealed,
     };
+    assert!(opd.vaults(&old).await.is_ok());
+    let new = opd.rewrap(&old).await.unwrap();
+    assert!(new.changed);
+    let new = Token {
+        sealed: new.sealed,
+        ..old.clone()
+    };
+    assert!(opd.vaults(&new).await.is_ok());
     assert!(matches!(
-        opd.vaults(&other).await,
+        opd.vaults(&Token {
+            org: Some(Uuid::now_v7()),
+            ..new.clone()
+        })
+        .await,
         Err(OpError::Invalid { .. })
     ));
 
@@ -184,6 +233,7 @@ async fn without_the_helper() {
     let err = opd
         .connect(&Connect {
             connection: Uuid::now_v7(),
+            org: None,
             token: SDK_TOKEN.into(),
         })
         .await

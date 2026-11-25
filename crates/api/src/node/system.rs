@@ -59,14 +59,19 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
             .ok()
             .map(|s| s.trim().to_owned()),
         image_version: image_version(),
-        // A boot systemd-boot isn't counting has nothing to bless.
-        boot_complete: !std::path::Path::new(BOOT_COUNT_VAR).exists()
-            || Command::new("systemctl")
-                .args(["is-active", "--quiet", "boot-complete.target"])
-                .status()
-                .await
-                .is_ok_and(|s| s.success()),
+        boot_complete: boot_complete().await,
     })
+}
+
+/// Whether this boot is blessed, so systemd-boot won't fall back to the
+/// previous slot (§9.3). A boot it isn't counting has nothing to bless.
+pub async fn boot_complete() -> bool {
+    !std::path::Path::new(BOOT_COUNT_VAR).exists()
+        || Command::new("systemctl")
+            .args(["is-active", "--quiet", "boot-complete.target"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
 }
 
 /// Degraded when any of the node's services isn't active.

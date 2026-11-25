@@ -307,14 +307,19 @@ fn suggest_name(url: &str, info: Option<&ServerInfo>) -> String {
 impl Integrations {
     fn open_row<T: serde::de::DeserializeOwned>(
         &self,
+        org: Uuid,
         context: &str,
         row: (&[u8], &[u8]),
     ) -> Result<T, ApiError> {
-        self.open(context, row.0, row.1)
+        self.open(org, context, row.0, row.1)
     }
 
     fn server_secrets(&self, s: &Server) -> Result<ServerSecrets, ApiError> {
-        self.open_row(&server_context(s.id), (&s.wrapped_dek, &s.ciphertext))
+        self.open_row(
+            s.org_id,
+            &server_context(s.id),
+            (&s.wrapped_dek, &s.ciphertext),
+        )
     }
 
     /// The credential to call `s` with, for `user`.
@@ -341,6 +346,7 @@ impl Integrations {
                     return Err(needs_reconnect(s));
                 }
                 let h: McpHeader = self.open_row(
+                    s.org_id,
                     &connection_context(s.id, user),
                     (&c.wrapped_dek, &c.ciphertext),
                 )?;
@@ -359,6 +365,7 @@ impl Integrations {
                     return self.refresh(db, s, user, &c.ciphertext).await;
                 }
                 let g: Grant = self.open_row(
+                    s.org_id,
                     &connection_context(s.id, user),
                     (&c.wrapped_dek, &c.ciphertext),
                 )?;
@@ -397,7 +404,7 @@ impl Integrations {
         if c.status != "connected" {
             return Err(needs_reconnect(s));
         }
-        let g: Grant = self.open_row(&context, (&c.wrapped_dek, &c.ciphertext))?;
+        let g: Grant = self.open_row(s.org_id, &context, (&c.wrapped_dek, &c.ciphertext))?;
         if c.ciphertext != seen {
             tx.commit().await?;
             return Ok(Credential::Bearer(g.access_token, c.ciphertext));
@@ -420,7 +427,7 @@ impl Integrations {
                     refresh_token: t.refresh_token.or(g.refresh_token),
                     ..g
                 };
-                let sealed = self.seal(&context, &grant);
+                let sealed = self.seal(s.org_id, &context, &grant);
                 let row = Connection {
                     server_id: s.id,
                     user_id: user,
@@ -915,7 +922,7 @@ async fn add_mcp_server(
         client_id,
         client_secret: req.client_secret.filter(|s| !s.is_empty()),
     };
-    let sealed = i.seal(&server_context(id), &secrets);
+    let sealed = i.seal(resource.id, &server_context(id), &secrets);
     let s = Server {
         id,
         org_id: resource.id,
@@ -1075,9 +1082,11 @@ async fn connect_mcp_server(
         None => {
             let context = client_context(s.id, &redirect_uri);
             let known = match store::oauth_client(db, s.id, &redirect_uri).await? {
-                Some((issuer, row)) if issuer == d.server.issuer => {
-                    Some(i.open_row::<Client>(&context, (&row.wrapped_dek, &row.ciphertext))?)
-                }
+                Some((issuer, row)) if issuer == d.server.issuer => Some(i.open_row::<Client>(
+                    s.org_id,
+                    &context,
+                    (&row.wrapped_dek, &row.ciphertext),
+                )?),
                 _ => None,
             };
             match known {
@@ -1089,7 +1098,7 @@ async fn connect_mcp_server(
                         .register(&d.server, &redirect_uri)
                         .await
                         .map_err(|e| upstream(&s, e))?;
-                    let sealed: SealedRow = i.seal(&context, &c);
+                    let sealed: SealedRow = i.seal(s.org_id, &context, &c);
                     store::save_oauth_client(db, s.id, &redirect_uri, &d.server.issuer, &sealed)
                         .await?;
                     c
@@ -1111,7 +1120,7 @@ async fn connect_mcp_server(
         client: client.clone(),
         resource: d.resource.clone(),
     };
-    let sealed = i.seal(&state_context(s.id, user), &pending);
+    let sealed = i.seal(s.org_id, &state_context(s.id, user), &pending);
     store::create_state(
         db,
         &hash,
@@ -1174,6 +1183,7 @@ async fn disconnect_mcp_server(
         .await?
         .and_then(|c| {
             i.open_row::<Grant>(
+                s.org_id,
                 &connection_context(s.id, user),
                 (&c.wrapped_dek, &c.ciphertext),
             )
@@ -1429,6 +1439,7 @@ async fn finish(
         .ok_or_else(|| fail(&to, "the server was removed"))?;
     let pending: Pending = i
         .open_row(
+            s.org_id,
             &state_context(s.id, p.user_id),
             (&p.wrapped_dek, &p.ciphertext),
         )
@@ -1470,7 +1481,7 @@ async fn finish(
         client: pending.client,
         resource: pending.resource,
     };
-    let sealed = i.seal(&connection_context(s.id, p.user_id), &grant);
+    let sealed = i.seal(s.org_id, &connection_context(s.id, p.user_id), &grant);
     let row = Connection {
         server_id: s.id,
         user_id: p.user_id,
@@ -1676,6 +1687,7 @@ impl Integrations {
         }
         futures::future::join_all(connections.into_iter().map(|c| async move {
             if let Ok(g) = self.open_row::<Grant>(
+                s.org_id,
                 &connection_context(s.id, c.user_id),
                 (&c.wrapped_dek, &c.ciphertext),
             ) {
@@ -1774,7 +1786,7 @@ async fn update_mcp_server(
             ProbeOutcome::Failed(e) => return Err(bad(e)),
         }
     }
-    let sealed = i.seal(&server_context(s.id), &secrets);
+    let sealed = i.seal(s.org_id, &server_context(s.id), &secrets);
     s.wrapped_dek = sealed.wrapped_dek;
     s.ciphertext = sealed.ciphertext;
     let grants = match store::update_server(db, &old, &s, reset, principal.user()).await {
@@ -1827,7 +1839,7 @@ async fn set_mcp_header(
         ProbeOutcome::Ok(_) => {}
         _ => return Err(bad("the server did not accept your header")),
     }
-    let sealed = i.seal(&connection_context(s.id, user), &h);
+    let sealed = i.seal(s.org_id, &connection_context(s.id, user), &h);
     let c = Connection {
         server_id: s.id,
         user_id: user,

@@ -104,12 +104,17 @@ async fn body(state: &AppState, w: &Workspace) -> Result<LinearWorkspace, ApiErr
 
 fn secrets(state: &AppState, w: &Workspace) -> Result<Secrets, ApiError> {
     let (i, _) = integrations(state)?;
-    i.open(&context(w.id), &w.wrapped_dek, &w.ciphertext)
+    i.open(w.org_id, &context(w.id), &w.wrapped_dek, &w.ciphertext)
 }
 
-fn seal(state: &AppState, id: Uuid, s: &Secrets) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
+fn seal(
+    state: &AppState,
+    org: Uuid,
+    id: Uuid,
+    s: &Secrets,
+) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
     let (i, _) = integrations(state)?;
-    let row = i.seal(&context(id), s);
+    let row = i.seal(org, &context(id), s);
     Ok((row.wrapped_dek, row.ciphertext))
 }
 
@@ -129,7 +134,7 @@ pub(crate) async fn token(state: &AppState, w: &Workspace) -> Result<String, Api
         .await
         .map_err(linear_error)?;
     s.access_token = t.access_token.clone();
-    store::set_secrets(db, w.id, &seal(state, w.id, &s)?, t.expires_at).await?;
+    store::set_secrets(db, w.id, &seal(state, w.org_id, w.id, &s)?, t.expires_at).await?;
     Ok(t.access_token)
 }
 
@@ -343,7 +348,7 @@ async fn connect_linear(
             name: &o.name,
             url_key: &o.url_key,
             client_id,
-            sealed: seal(&state, id, &s)?,
+            sealed: seal(&state, org.id, id, &s)?,
             token_expires_at: t.expires_at,
             by: user,
         },
@@ -351,7 +356,7 @@ async fn connect_linear(
     .await?;
     // A row connected before keeps its ID: seal for it.
     if w.id != id {
-        store::set_secrets(db, w.id, &seal(&state, w.id, &s)?, t.expires_at).await?;
+        store::set_secrets(db, w.id, &seal(&state, w.org_id, w.id, &s)?, t.expires_at).await?;
     }
     if let Some(url) = webhook_url(&state)
         && w.webhook != "manual"
@@ -360,7 +365,8 @@ async fn connect_linear(
         match i.linear.create_webhook(&t.access_token, &url).await {
             Ok(h) => {
                 s.webhook_secret = h.secret;
-                store::set_secrets(db, w.id, &seal(&state, w.id, &s)?, t.expires_at).await?;
+                store::set_secrets(db, w.id, &seal(&state, w.org_id, w.id, &s)?, t.expires_at)
+                    .await?;
                 store::set_webhook(db, w.id, "registered", Some(&h.id)).await?;
             }
             Err(e) => tracing::info!(workspace = %w.id, error = %e, "registering a Linear webhook"),
@@ -435,7 +441,13 @@ async fn set_linear_webhook_secret(
     let secret = req.secret.trim();
     let mut s = secrets(&state, &w)?;
     s.webhook_secret = (!secret.is_empty()).then(|| secret.to_owned());
-    store::set_secrets(db, w.id, &seal(&state, w.id, &s)?, w.token_expires_at).await?;
+    store::set_secrets(
+        db,
+        w.id,
+        &seal(&state, w.org_id, w.id, &s)?,
+        w.token_expires_at,
+    )
+    .await?;
     store::set_webhook(
         db,
         w.id,

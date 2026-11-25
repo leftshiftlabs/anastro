@@ -70,6 +70,7 @@ fn enabled_vault<'a>(vaults: &'a [StoredVault], key: &str) -> Option<&'a StoredV
 fn token(c: &Connection) -> Token {
     Token {
         connection: c.id,
+        org: Some(c.org_id),
         sealed: c.sealed.clone(),
     }
 }
@@ -187,6 +188,9 @@ async fn connect_onepassword(
         .opd()?
         .connect(&Connect {
             connection: id,
+            // Read either way; sealed with the org's key only once every
+            // node's `opd` reads that.
+            org: i.org_sealing().then_some(org.id),
             token: req.token,
         })
         .await
@@ -964,7 +968,7 @@ pub(super) async fn save(
     }
     let pending = settings.save_approval != "none" || req.replace;
     let id = Uuid::now_v7();
-    let sealed = i.seal(&save_context(id), &req.value);
+    let sealed = i.seal(m.org_id, &save_context(id), &req.value);
     let title = format!("{} · {}", m.project_name, req.name);
     let reference = format!("op://{vault_name}/{title}/{}", kind.field());
     store::add_save(
@@ -1029,7 +1033,7 @@ pub(super) async fn write_next(i: &Arc<Integrations>, db: &Db) -> Result<bool, A
             return Err(fail("its value is gone".into()));
         };
         let value: String = i
-            .open(&save_context(s.id), w, ct)
+            .open(c.org_id, &save_context(s.id), w, ct)
             .map_err(|e| fail(e.to_string()))?;
         let ctx = match s.machine_id {
             Some(m) => store::machine_context(db, m).await?,
