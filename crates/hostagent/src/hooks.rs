@@ -253,7 +253,10 @@ impl Shell for GuestShell {
     fn start<'a>(&'a self, command: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if !guest::sessions(&self.vsock).await {
-                let bg = format!("nohup bash -c {} >/dev/null 2>&1 </dev/null &", quote(command));
+                let bg = format!(
+                    "nohup bash -c {} >/dev/null 2>&1 </dev/null &",
+                    quote(command)
+                );
                 return match self.run(&bg, Duration::from_secs(30)).await? {
                     Ran { code: Some(0), .. } => Ok(()),
                     Ran { code, output } => anyhow::bail!("exited {code:?}: {}", tail(&output)),

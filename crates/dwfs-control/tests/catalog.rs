@@ -960,13 +960,22 @@ async fn a_runner_commits_its_own_seals_from_an_earlier_lease(pool: PgPool) {
     let a2 = acquire(&db, "a", ws.branch).await.unwrap();
     assert_eq!(a2.epoch, 2);
     assert_eq!(
-        commit_sealed_at(&db, &store, &a2, 1, Some(&s1), 2).await.unwrap(),
+        commit_sealed_at(&db, &store, &a2, 1, Some(&s1), 2)
+            .await
+            .unwrap(),
         CommitOutcome::Ok
     );
     let head = {
         let mut conn = db.write().await.unwrap();
-        let head = catalog::get_branch(&mut conn, ws.branch).await.unwrap().head.unwrap();
-        assert_eq!(catalog::get_snapshot(&mut conn, &head).await.unwrap().epoch, 1);
+        let head = catalog::get_branch(&mut conn, ws.branch)
+            .await
+            .unwrap()
+            .head
+            .unwrap();
+        assert_eq!(
+            catalog::get_snapshot(&mut conn, &head).await.unwrap().epoch,
+            1
+        );
         head
     };
     // And uploads it under that lease, after the head it started from.
@@ -1004,7 +1013,9 @@ async fn a_runner_commits_its_own_seals_from_an_earlier_lease(pool: PgPool) {
         Err(Error::Invalid(_))
     ));
     assert_eq!(
-        commit_sealed_at(&db, &store, &a6, 6, Some(&head), 6).await.unwrap(),
+        commit_sealed_at(&db, &store, &a6, 6, Some(&head), 6)
+            .await
+            .unwrap(),
         CommitOutcome::Ok
     );
 }

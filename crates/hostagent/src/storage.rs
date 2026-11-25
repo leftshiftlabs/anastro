@@ -1765,7 +1765,10 @@ done
             .arg(vms.join("later"))
             .status()
             .unwrap();
-        assert!(seen.success(), "the later mount isn't in the locked namespace");
+        assert!(
+            seen.success(),
+            "the later mount isn't in the locked namespace"
+        );
 
         // Mounted in the copy: the original never sees it.
         mount(&["-t", "tmpfs", "tmpfs"], &vms.join("inside"));
@@ -1776,7 +1779,10 @@ done
             .arg(vms.join("inside"))
             .status()
             .unwrap();
-        assert!(!status.success(), "a mount in the locked namespace leaked out");
+        assert!(
+            !status.success(),
+            "a mount in the locked namespace leaked out"
+        );
     }
 
     #[cfg(target_os = "linux")]
