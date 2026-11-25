@@ -360,6 +360,40 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
             Some(c.bob.id)
         ))
     );
+    // The usage record is the model call's; the host's request for the
+    // token is audited, each call it forwards isn't (§18.7).
+    let audited = |action: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from core.events \
+                 where type = 'audit.request' and payload->>'action' = $1",
+            )
+            .bind(action)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(audited("agent_inference_token").await > 0);
+    assert_eq!(audited("agent_inference_post").await, 0);
+
+    // Revoking the project's tokens refuses this one; the host agent's next
+    // one, even in the same second, works.
+    let (status, v) = c
+        .send(
+            &c.api,
+            Method::POST,
+            &format!("/v1/projects/{}/revoke-tokens", c.project),
+            Some(c.alice.key),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(c.models(&token).await.0, StatusCode::UNAUTHORIZED);
+    let token = c.token().await.unwrap();
+    assert_eq!(c.models(&token).await.0, StatusCode::OK);
 
     // Nothing else of apid's, whatever the token.
     for (method, rest, refused) in [

@@ -834,6 +834,12 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
         .gateway("/v1/inference/messages", &token, &[], plain.clone())
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked by its user");
+    // One made right after, in the same second, works: it waits for the next.
+    let token = personal().await;
+    let (status, _, _) = c
+        .gateway("/v1/inference/messages", &token, &[], plain.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "made after the revocation");
 
     // Removal deletes the credentials.
     let (status, _) = c

@@ -652,6 +652,21 @@ pub async fn revoke_before(db: &Db, subject: &str, at: OffsetDateTime) -> Result
     }
 }
 
+/// Postgres's clock, and `user`'s `revoked_before`: a personal token is
+/// issued by the clock its revocations are set by, and after them.
+pub async fn personal_token_clock(
+    db: &Db,
+    user: Uuid,
+) -> Result<(OffsetDateTime, Option<OffsetDateTime>), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(
+        "select clock_timestamp(), (select revoked_before from auth.users where id = $1)",
+    )
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// Why a token that verifies is still refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -866,7 +881,8 @@ pub struct MachineTokenContext {
     pub opted_in: bool,
     /// Postgres's clock as it read this.
     pub now: OffsetDateTime,
-    /// The machine's `revoked_before`: a token must be issued after it.
+    /// The latest `revoked_before` of the machine, its acting-as user and its
+    /// project: a token must be issued after it.
     pub revoked_before: Option<OffsetDateTime>,
 }
 
@@ -900,10 +916,13 @@ pub async fn machine_token_context(
     let (acting_as_user, now, revoked_before): (bool, OffsetDateTime, Option<OffsetDateTime>) =
         sqlx::query_as(
             "select exists (select from auth.users where id = $1), clock_timestamp(), \
-             (select revoked_before from inference.revocations where subject = $2)",
+             greatest((select revoked_before from inference.revocations where subject = $2), \
+                      (select revoked_before from auth.users where id = $1), \
+                      (select revoked_before from auth.projects where id = $3))",
         )
         .bind(acting_as)
         .bind(format!("machine:{machine}"))
+        .bind(project)
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;

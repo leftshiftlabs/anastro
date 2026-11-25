@@ -365,3 +365,28 @@ async fn user_changes_need_a_device(pool: PgPool) {
         StatusCode::OK
     );
 }
+
+/// Users are found by ID or name, so no name is an ID (§18.1).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn no_user_is_named_like_an_id(pool: PgPool) {
+    let id = Uuid::now_v7();
+    for name in [
+        id.to_string(),
+        id.simple().to_string(),
+        id.braced().to_string(),
+        id.urn().to_string(),
+        id.to_string().to_uppercase(),
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            anastro_db::auth::create_user(&mut tx, &name, None)
+                .await
+                .is_err(),
+            "{name}"
+        );
+    }
+    let mut tx = pool.begin().await.unwrap();
+    anastro_db::auth::create_user(&mut tx, "0123-abc", None)
+        .await
+        .unwrap();
+}

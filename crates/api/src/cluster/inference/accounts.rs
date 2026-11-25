@@ -977,9 +977,32 @@ async fn create_token(
             ));
         }
     }
-    let now = OffsetDateTime::now_utc()
-        .replace_nanosecond(0)
-        .expect("0 is valid");
+    // Tokens carry whole seconds, and one is refused when its user's
+    // `revoked_before` is later than its issue: one minted in the same second
+    // as a revocation waits for the next (as machine tokens do).
+    let mut tries = 0;
+    let now = loop {
+        let (clock, revoked) = store::personal_token_clock(&db, user).await?;
+        let at = clock.replace_nanosecond(0).expect("0 is valid");
+        match revoked {
+            Some(r) if r > at && tries == 3 => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "your tokens were revoked moments ago; try again",
+                ));
+            }
+            Some(r) if r > at => {
+                tries += 1;
+                let wait = at + time::Duration::seconds(1) - clock;
+                tokio::time::sleep(
+                    std::time::Duration::try_from(wait).unwrap_or_default()
+                        + std::time::Duration::from_millis(5),
+                )
+                .await;
+            }
+            _ => break at,
+        }
+    };
     let expires_at = now + time::Duration::seconds(ttl as i64);
     let id = Uuid::now_v7();
     let token = inf.signer.mint(&Claims {

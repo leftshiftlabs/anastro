@@ -399,6 +399,13 @@ pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> 
             "user_name must be 1-64 printable characters",
         ));
     }
+    // Users are found by ID or name, so a name is never an ID.
+    if name.parse::<uuid::Uuid>().is_ok() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "user_name can't be a UUID",
+        ));
+    }
     Ok(Some(name.to_owned()))
 }
 
