@@ -19,6 +19,7 @@ in
       [ -f /anastro-e2e/agents/main.js ] || exec ${lib.getExe agents} "$@"
       exec ${lib.getExe agents.nodejs} /anastro-e2e/agents/main.js "$@"
     '';
+    opSdkPackage = pkgs.callPackage ../op-sdk.nix { inherit (agents) nodejs; };
     # This machine's device key becomes the first admin.
     bootstrapAdminFile = "/anastro-e2e/bootstrap-admin";
   };

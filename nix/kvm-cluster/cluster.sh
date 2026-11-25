@@ -244,13 +244,13 @@ cmd_up() {
   local arch system node _
   arch=$(docker_arch)
   mkdir -p "$state"
-  ctl -C "$repo" cluster validate >/dev/null
   build_bin "$arch"
   log "building the node (kvmE2e.cluster)"
   system=$(nix build --no-link --print-out-paths "$root#legacyPackages.$arch-linux.kvmE2e.cluster")
   sync_store "$system"
   root_image
   seed
+  ctl -C "$share/repo" cluster validate >/dev/null
   docker network inspect "$net" >/dev/null 2>&1 ||
     docker network create --subnet "$subnet" "$net" >/dev/null
   for node in "${nodes[@]}"; do
