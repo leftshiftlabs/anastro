@@ -29,8 +29,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, AppState};
 
-/// How often host agents heartbeat. Three missed make a host unreachable.
-pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
+/// How often host agents heartbeat: how long a host may take to see a machine
+/// placed on it. They also heartbeat whenever a machine's state changes.
+/// `schedd` calls a host unreachable after 15 s without one.
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 1;
 
 /// A byte stream to a host agent's `anastro/host/1`, carrying one HTTP/1.1
 /// connection.

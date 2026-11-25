@@ -463,6 +463,56 @@ async fn an_org_gone_mid_sweep_doesnt_stop_it(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_new_lineage_rings_for_its_lmk(pool: PgPool) {
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1)")
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let watch = tokio::spawn(w.keyd.clone().watch(std::time::Duration::from_secs(3600)));
+    // The first sweep wraps the org's OCK last: the lineage comes after it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sqlx::query_scalar::<_, bool>(
+        "select wrapped_ock is not null from dwfs.orgs where org_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the first sweep");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let lineage = Uuid::now_v7();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(lineage)
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let wrapped: bool =
+            sqlx::query_scalar("select wrapped_lmk is not null from dwfs.lineages where id = $1")
+                .bind(lineage)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+        if wrapped {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the doorbell woke keyd for the lineage"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    watch.abort();
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn the_catalog_gets_its_wrapped_keys(pool: PgPool) {
     use data_encoding::BASE64;
     let w = world(pool).await;

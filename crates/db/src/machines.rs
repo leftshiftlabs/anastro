@@ -1154,7 +1154,8 @@ async fn observe(
     o: &proto::ObservedMachine,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "update machines.machines set last_activity = greatest(last_activity, $2) where id = $1",
+        "update machines.machines set last_activity = $2 \
+         where id = $1 and $2 > coalesce(last_activity, '-infinity')",
     )
     .bind(m.id)
     .bind(o.last_activity)

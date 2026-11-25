@@ -47,6 +47,8 @@ use crate::supervise::{Supervisor, Unit};
 const GUEST_READY: Duration = Duration::from_secs(120);
 /// How long a guest has to power off when asked, before it's stopped.
 const GRACE: Duration = Duration::from_secs(20);
+/// How long a mount `dwfsd` answers 503 is tried again before the start fails.
+const MOUNT_UNAVAILABLE: Duration = Duration::from_secs(10);
 const RECORD: &str = "machine.json";
 /// Where a machine saved across a reboot keeps its VM (§9.6).
 const SAVED: &str = "saved";
@@ -242,6 +244,8 @@ pub struct Machine {
     /// wait on it (§13.5, [`crate::hooks`]).
     pub hooks: Arc<tokio::sync::RwLock<()>>,
     hooks_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The manager's [`Manager::changed`].
+    changed: Arc<tokio::sync::Notify>,
 }
 
 static EXEC_IDS: AtomicU64 = AtomicU64::new(0);
@@ -339,7 +343,15 @@ impl Machine {
     }
 
     fn set(&self, f: impl FnOnce(&mut Status)) {
-        f(&mut self.status.lock().expect("status"));
+        let changed = {
+            let mut s = self.status.lock().expect("status");
+            let before = s.state;
+            f(&mut s);
+            s.state != before
+        };
+        if changed {
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) fn record(&self) -> Record {
@@ -372,6 +384,7 @@ impl Machine {
 
     pub(crate) fn report(&self, attempt: Uuid, outcome: MigrationOutcome) {
         *self.migration.lock().expect("migration") = Some(MigrationReport { attempt, outcome });
+        self.changed.notify_one();
     }
 
     pub(crate) fn set_running(&self, generation: u64) {
@@ -429,6 +442,9 @@ pub struct Manager {
     dialer: std::sync::OnceLock<Arc<dyn crate::migrate::Dial>>,
     /// The host is going down, its machines saved: nothing starts again.
     stopping: AtomicBool,
+    /// Rung when a machine's state or a live move's outcome changes, so the
+    /// agent heartbeats then rather than at its next interval.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl Manager {
@@ -448,6 +464,7 @@ impl Manager {
             secrets: std::sync::OnceLock::new(),
             dialer: std::sync::OnceLock::new(),
             stopping: AtomicBool::new(false),
+            changed: Arc::default(),
         });
         #[cfg(target_os = "linux")]
         if let Some(net) = &manager.settings.net {
@@ -465,7 +482,7 @@ impl Manager {
                     continue;
                 }
             };
-            let m = Arc::new(Machine::new(dir, record));
+            let m = Arc::new(Machine::new(dir, record, manager.changed.clone()));
             let alive = manager.alive(&m).await;
             if alive {
                 tracing::info!(machine = %m.id, "adopted a running VM");
@@ -572,6 +589,11 @@ impl Manager {
         }
     }
 
+    /// Rung when what [`Manager::observed`] says has changed.
+    pub fn changed(&self) -> Arc<tokio::sync::Notify> {
+        self.changed.clone()
+    }
+
     pub fn observed(&self) -> Vec<ObservedMachine> {
         let machines: Vec<_> = self
             .machines
@@ -665,7 +687,7 @@ impl Manager {
                         .vm_dir
                         .join("machines")
                         .join(d.machine_id.to_string());
-                    let m = Arc::new(Machine::new(dir, record));
+                    let m = Arc::new(Machine::new(dir, record, self.changed.clone()));
                     machines.insert(m.id, m.clone());
                     m
                 }
@@ -1075,10 +1097,19 @@ impl Manager {
             path: path.display().to_string(),
             staged,
         };
-        let mount = dwfsd
-            .mount(m.id, &req)
-            .await
-            .context("mounting the workspace")?;
+        // 503: not yet, e.g. `keyd` hasn't wrapped a new workspace's key.
+        let deadline = Instant::now() + MOUNT_UNAVAILABLE;
+        let mount = loop {
+            match dwfsd.mount(m.id, &req).await {
+                Err(e)
+                    if e.status == Some(hyper::StatusCode::SERVICE_UNAVAILABLE)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                r => break r.context("mounting the workspace")?,
+            }
+        };
         tracing::info!(machine = %m.id, branch = %mount.branch, head = ?mount.head, "workspace mounted");
         Ok(Some(mount.session))
     }
@@ -1963,7 +1994,7 @@ impl Manager {
 }
 
 impl Machine {
-    fn new(dir: PathBuf, record: Record) -> Self {
+    fn new(dir: PathBuf, record: Record, changed: Arc<tokio::sync::Notify>) -> Self {
         Self {
             id: record.machine_id,
             dir,
@@ -1984,6 +2015,7 @@ impl Machine {
             boots: AtomicU64::new(0),
             hooks: Arc::default(),
             hooks_task: Mutex::default(),
+            changed,
         }
     }
 }

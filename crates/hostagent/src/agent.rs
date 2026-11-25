@@ -25,6 +25,9 @@ use crate::vm::Manager;
 const CONNECT: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
+/// After a machine's state changes, how long to wait for others before the
+/// heartbeat that reports it.
+const CHANGE_SETTLES: Duration = Duration::from_millis(50);
 
 pub struct Agent {
     pub hardware: crate::hardware::Hardware,
@@ -154,13 +157,22 @@ impl Agent {
         tracing::info!(node = cp.name, host_id = %registered.host_id, "registered");
         self.hardware.reset();
         self.link.set(Some(client.clone()));
+        let changed = self.manager.changed();
         loop {
             let interval = match self.heartbeat(&client, proof, registered.host_id).await {
                 Ok(next) => next,
                 Err(e) if is_unknown(&e) => return End::Unknown,
                 Err(e) => return End::Failed(e.context("heartbeat")),
             };
-            tokio::time::sleep(Duration::from_secs(interval.clamp(1, 60))).await;
+            // A machine that changed state is reported at once: whoever waits
+            // for it to run (a bash call, a resume) needn't wait an interval.
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(interval.clamp(1, 60))) => {}
+                () = changed.notified() => {
+                    // Let a burst (several machines starting) go in one beat.
+                    tokio::time::sleep(CHANGE_SETTLES).await;
+                }
+            }
         }
     }
 

@@ -45,7 +45,8 @@ pub use crypto::Key;
 const SWEEP: Duration = Duration::from_secs(5);
 
 /// `pg_notify` channel a new org rings (migration 0120), with its ID: "when
-/// the org is created" (§13.13).
+/// the org is created" (§13.13). New DWFS orgs and lineages ring it too
+/// (migration 0123), for their OCK or LMK.
 pub const DOORBELL: &str = "anastro_keyd";
 
 #[derive(clap::Args)]
@@ -257,7 +258,7 @@ impl Keyd {
         Ok(())
     }
 
-    /// Sweep when a new org rings [`DOORBELL`], and every `every` besides;
+    /// Sweep when a new org or lineage rings [`DOORBELL`], and every `every` besides;
     /// without the doorbell, only every `every`. Runs until dropped.
     pub async fn watch(self: Arc<Self>, every: Duration) {
         let mut doorbell = None;
