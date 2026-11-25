@@ -1,36 +1,36 @@
 ---
 title: Cluster overview
-description: The shapes an Anastro cluster can take, what runs on each node, and what each shape survives.
+description: Cluster topologies, node roles, what runs on each node, and what failures each shape survives.
 sidebar:
   order: 1
 ---
 
-This section is for whoever installs and runs a cluster. This page covers how big it can be, which
-roles a node can have, and what each node runs. To install a single node first, follow the
+Anastro clusters scale from one box under a desk to a multi-node rack deployment with dedicated
+workers. If you just want to install a single node first, start with the
 [quickstart](/start/quickstart/).
 
 ## Cluster shapes
 
-A cluster has **1, 3 or 5 control-plane nodes**. Validation refuses an even number. Any of them can
-also have the `worker` role, so it runs machines too (a **converged** node), and you can add
-**worker-only nodes** that run machines and nothing else.
+Every cluster runs **1, 3, or 5 control-plane nodes** (even counts are rejected). Any control-plane
+node can also carry the `worker` role to run machines (a **converged** node), and you can add
+**worker-only nodes** at any time.
 
 | Control-plane nodes | Postgres | etcd | Survives |
 |---|---|---|---|
-| 1 | One instance, no Patroni | Not started | Nothing: rely on [backups](/operate/backups/) |
-| 3 | Patroni: a primary and 2 replicas, each commit waits for a replica | 3 members | 1 node failing |
-| 5 | As above, 4 replicas | 5 members | 2 nodes failing |
+| 1 | Standalone Postgres (no Patroni) | Not started | Nothing—rely on [backups](/operate/backups/) |
+| 3 | Patroni primary + 2 replicas (each commit waits for 1 replica) | 3 members | 1 node failing |
+| 5 | Patroni primary + 4 replicas | 5 members | 2 nodes failing |
 
-The control-plane count is fixed when you create the cluster: `cluster.control_plane` and
-`postgres.mode` can't change on a running cluster. Worker-only nodes can be added at any time.
+Control-plane size (`cluster.control_plane` and `postgres.mode`) is fixed at creation and can't be
+changed on a running cluster.
 
-Common shapes:
+Common layouts:
 
-- **One converged node.** Control plane, Postgres and machines on one box. Good for a first cluster
-  or a personal one. The [quickstart](/start/quickstart/) installs this.
-- **Three converged nodes.** High availability without separate worker hardware.
-- **Three or five control-plane nodes plus worker-only nodes.** Untrusted workloads run on the
-  workers, away from the database and keys.
+- **1 converged node:** control plane, Postgres, and microVMs on one server. Great for personal use
+  or trying Anastro out.
+- **3 converged nodes:** high availability without dedicated worker hardware.
+- **3 or 5 control-plane nodes + worker-only nodes:** isolates untrusted agent workloads away from
+  Postgres and cluster secrets.
 
 ```text
           anastroctl, anastroctl ui           (your workstation, over iroh)
@@ -39,9 +39,9 @@ Common shapes:
      |                 |                 |
 +----------+      +----------+      +----------+
 |   cp1    |      |   cp2    |      |   cp3    |    control plane
-| machined |      | machined |      | machined |    every node: node API, config, upgrades
-| apid     |      | apid     |      | apid     |    every node: cluster API, web UI
-| schedd   |      | schedd   |      | schedd   |    one leader schedules
+| machined |      | machined |      | machined |    node API, config, upgrades
+| apid     |      | apid     |      | apid     |    cluster API, web UI, gateway
+| schedd   |      | schedd   |      | schedd   |    one leader schedules & runs GC
 | Patroni  |<---->| Patroni  |<---->| Patroni  |    Postgres primary + replicas
 | etcd     |      | etcd     |      | etcd     |    (private network only)
 +----------+      +----------+      +----------+
@@ -52,61 +52,62 @@ Common shapes:
           |                         |
      +----------+              +----------+
      |    w1    |              |    w2    |       worker-only nodes
-     | hostagent|              | hostagent|       microVMs and their workspaces
+     | hostagent|              | hostagent|       microVMs and workspaces
      | dwfsd    |              | dwfsd    |
      +----------+              +----------+
 ```
 
 ## What runs on a node
 
-Every Linux cluster node runs the same OS image. Its config decides which services start.
-Dedicated macOS workers use the [nix-darwin Tart module](/operate/hosts/#apple-silicon-macos-workers)
-and a provisioned guest image instead.
+Every Linux node boots the same immutable OS image; its config determines which services start.
+(Dedicated Apple Silicon workers run macOS VMs via the
+[nix-darwin Tart module](/operate/hosts/#apple-silicon-macos-workers) instead.)
 
-| Service | Runs on | Does |
+| Service | Runs on | Role |
 |---|---|---|
-| `machined` | Every node | Applies config, starts services, upgrades, serves the node API |
-| `apid` | Control plane | The cluster API, the web UI, the inference gateway |
-| `schedd` | Control plane (one leads) | Places machines, workspace GC |
-| `postgres` | Control plane | Plain Postgres on one node; Patroni with `etcd` on 3 or 5 |
-| `agents` | Control plane, with `[pidurable] enabled` | Runs threads |
-| `secretd` | Control plane, with the cluster secret store | Holds the key that encrypts stored secrets |
-| `keyd` | Control plane, with `[filesystem] enabled` | Releases workspace keys to hosts |
-| `opd` | Control plane, with 1Password on | Reads project secrets from 1Password |
-| `op-sdk` | Control plane, with 1Password on and no Connect server | 1Password's SDK for `opd`, started on first use |
-| `relay` | Control plane, with `iroh.run_relay` | The node's iroh relay |
-| `hostagent` | Nodes with the `worker` role | Runs machines as Cloud Hypervisor microVMs |
-| `dwfsd` | Nodes with the `worker` role and the filesystem on | Mounts machines' workspaces |
+| `machined` | Every node | Applies signed config, manages services and upgrades, serves the node API |
+| `apid` | Control plane | Cluster API, embedded web UI, inference gateway |
+| `schedd` | Control plane (one leader) | Machine placement, idle spin-down, workspace GC |
+| `postgres` | Control plane | Standalone Postgres (1 node) or Patroni + `etcd` (3 or 5 nodes) |
+| `agents` | Control plane (`[pidurable] enabled`) | Runs agent threads |
+| `secretd` | Control plane (with secret store) | Holds the cluster KEK and serves the encrypted secret store |
+| `keyd` | Control plane (`[filesystem] enabled`) | Releases workspace encryption keys to workers |
+| `opd` | Control plane (with 1Password enabled) | Resolves project secrets from 1Password |
+| `op-sdk` | Control plane (1Password SDK mode) | Runs the 1Password SDK for `opd`, started on first use |
+| `relay` | Control plane (`iroh.run_relay`) | Cluster-owned iroh relay |
+| `hostagent` | Workers (`worker` role) | Runs Linux machines as Cloud Hypervisor microVMs |
+| `dwfsd` | Workers (with filesystem enabled) | Mounts machines' workspaces |
 
-`anastroctl node services` lists what a node runs and each service's state. A worker-only node runs only
-`machined`, `hostagent` and `dwfsd`: no Postgres, no API, no relay, and it holds none of the
-cluster's secrets.
+Run `anastroctl node services` to see what's active on each node. Worker-only nodes run only
+`machined`, `hostagent`, and `dwfsd`—no Postgres, no API, no relay, and none of the cluster's
+secrets.
 
 ## Converged nodes
 
-A converged node (`roles = ["controlplane", "worker"]`) keeps the control plane ahead of machines:
+When a node carries both roles (`roles = ["controlplane", "worker"]`), Anastro shields the control
+plane from workloads:
 
-- Control-plane services run in `system.slice` with a higher CPU and I/O weight, and Postgres gets a
-  memory reservation.
-- Machines run in `workloads.slice`, capped by `node.worker.max_cpu` and `max_memory`.
-- On a multi-node cluster, a converged node needs its own disk for machines (`node.worker.vm_disk`).
-- While the cluster has dedicated workers, converged nodes carry the taint
-  `controlplane:trusted-only` and take only machines that tolerate it. A cluster with no dedicated
-  workers drops the taint.
+- Control-plane services run in `system.slice` with higher CPU and I/O weight, and Postgres gets
+  reserved memory.
+- Machines run inside `workloads.slice`, capped by `node.worker.max_cpu` and `max_memory`.
+- Multi-node converged clusters require a separate `node.worker.vm_disk` for machines.
+- Once you add dedicated workers, converged nodes automatically pick up the
+  `controlplane:trusted-only` taint so ordinary machines steer clear of them.
 
 :::caution
-A VM escape on a converged node reaches the database and the keys in memory. Use converged nodes for
-trusted workloads, and run untrusted ones on worker-only nodes.
+A VM escape on a converged node reaches Postgres and the cluster's keys in memory. Reserve
+converged nodes for trusted workloads; put untrusted agent workloads on dedicated worker-only nodes.
 :::
 
-## How you manage it
+## Zero-SSH operations
 
-You don't log in to nodes: the image has no SSH, no shell and no package manager. You keep the
-cluster's config in a git repository and apply it with `anastroctl`, which reaches every node over
-iroh. Each node has its own API, which keeps working while Postgres or `apid` is down.
+Nodes ship with no SSH daemon, no interactive shell, and no package manager. You manage everything
+from your workstation through git and `anastroctl` over iroh. Because each node's `machined` API
+runs independently of `apid` and Postgres, you can inspect logs, check health, or recover a node
+even when the database is down.
 
 ## Next
 
-- [Build images](/operate/build-images/): the installer, Secure Boot keys and releases.
-- [The config repo](/operate/config-repo/): what goes in `anastro.toml` and the node files.
-- [Install nodes](/operate/install-nodes/): from installer to a running cluster.
+- [Build images](/operate/build-images/): create Secure Boot keys, installers, and upgrade releases.
+- [The config repo](/operate/config-repo/): structure `anastro.toml` and node files.
+- [Install nodes](/operate/install-nodes/): go from maintenance mode to a running cluster.

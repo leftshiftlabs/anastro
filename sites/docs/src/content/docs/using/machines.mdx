@@ -1,50 +1,49 @@
 ---
 title: Machines
-description: Create machines, run commands and terminals in them, and use their snapshots, from the UI or anastroctl.
+description: Create sandboxed Linux and macOS machines, run commands and terminals, use the shared browser, and manage workspace snapshots.
 sidebar:
   order: 3
 ---
 
-A **machine** is a sandbox where commands run: a Linux microVM or a macOS VM on one of the
-cluster's worker hosts, with its own disk and its own **workspace**. Threads create machines as they need
-them, and you can create and use them yourself, with or without a thread. This page covers both.
+A **machine** is an isolated sandbox where code runs: a Linux microVM under Cloud Hypervisor, or a
+macOS VM on a dedicated Apple Silicon Tart worker. Threads create machines automatically as needed,
+and you can also create and drive machines yourself—with or without a thread.
 
-A machine belongs to a project and has an owner (whoever created it, or the person whose thread
-did). It's attached to at most one thread at a time, so its files have a single writer.
+Every machine belongs to a project, has an owner (whoever created it or owns the thread that did),
+and attaches to at most one thread at a time so there is never more than one writer.
 
 ## What's kept where
 
-| Where | Kept | In snapshots |
+| Location | Survives moving hosts? | Included in snapshots? |
 |---|---|---|
-| Workspace: `/workspace` on Linux, `/Users/anastro/workspace` on macOS | Follows the machine to a compatible host | Yes: rollback, fork and restore bring it back |
-| Everything else, including installed tools | On the machine's own disk, on its host, across local restarts and spin-downs | No |
+| Workspace (`/workspace` on Linux, `/Users/anastro/workspace` on macOS) | Yes, across compatible hosts | Yes—rollback, fork, and restore bring it back |
+| Everywhere else (e.g. tools installed on the VM disk) | No—stays on the host's local disk across local restarts and spin-downs | No |
 
-Linux commands run as root in `/workspace`; macOS commands run as the non-admin `anastro` user
-in `/Users/anastro/workspace`. Keep anything you'd want back after a rollback in the
-workspace. Some regenerable directories inside it, such as `node_modules/` and `target/`, are kept
-out of snapshots too ([Environments](/using/environments/#workspace-settings)).
+Linux commands run as `root` in `/workspace`; macOS commands run as the non-admin `anastro` user in
+`/Users/anastro/workspace`. Put anything you want rollback to cover inside the workspace. Certain
+regenerable directories like `node_modules/` and `target/` are excluded from snapshots by default
+([Workspace settings](/using/environments/#workspace-settings)).
 
 ## Lifecycle
 
 | State | Meaning |
 |---|---|
 | `pending`, `starting` | Waiting for a host, then booting |
-| `running` | Holds CPU and memory on a host |
-| `stopped` | Holds nothing but its latest snapshot and its disk; costs only storage |
-| `failed` | Didn't start; it's retried, and **Resume** tries again at once |
-| `destroyed` | Gone; its files remain only in the snapshots that are still kept |
+| `running` | Actively holding CPU and memory on a host |
+| `stopped` | Freed compute; keeps only its disk and latest snapshot |
+| `failed` | Boot failed; retried automatically, or click **Resume** to retry now |
+| `destroyed` | Disk deleted; files exist only in retained snapshots |
 
-A running machine with no command, terminal or service activity for 15 minutes (your operator can
-change this) is snapshotted and stopped. The next command or terminal resumes it, possibly on
-another host; the thread shows "resuming *name* on *host*…" while it starts.
+After 15 minutes with no command, terminal, or service activity (configurable by your operator), a
+running machine snapshots itself and stops. The next command or terminal resumes it—possibly on a
+different compatible host—showing `resuming <name> on <host>…` in the thread.
 
 ## Create a machine
 
-In the web UI, open **Machines** and pick **New machine**. You choose the project, a name, the
-environment (the base image, or a Nix flake), CPUs, memory, disk, environment variables, a snapshot
-to start from, and optionally a thread to attach it to.
+In the web UI, open **Machines → New machine** and pick a project, name, environment, CPU/memory/disk
+sizing, environment variables, optional starting snapshot, and optional thread.
 
-From the CLI, naming the project (in the current org) or giving its ID:
+From the CLI:
 
 ```sh
 anastroctl machine create --project <project> --name scratch \
@@ -53,44 +52,45 @@ anastroctl machine create --project <project> --name scratch \
 
 | Option | Effect |
 |---|---|
-| `--nix <flake>` | Boot a Nix environment instead of the base image ([Environments](/using/environments/)) |
-| `--macos` | Use a macOS VM on a dedicated Apple Silicon Tart worker |
-| `--base` | Use base Linux even when the project has another default |
-| `--capability <name>` | Require a worker capability, such as `xcode`, `gpu:cuda` or `usb:lab`; repeat for more |
-| `--no-capabilities` | Override the project's required capabilities with an empty list |
-| `--from <fs_id>` | Start from a snapshot of another machine instead of an empty workspace |
-| `--thread <thread>` | Attach it to a thread |
-| `--env KEY=VALUE` | Add a variable to every command and terminal (repeat for more) |
+| `--nix <flake>` | Boot a Nix guest environment instead of the base image ([Environments](/using/environments/)) |
+| `--macos` | Boot a macOS VM on a dedicated Apple Silicon Tart worker |
+| `--base` | Force the base Linux image, ignoring the project's default environment |
+| `--capability <name>` | Require a worker capability (`xcode`, `gpu:cuda`, `usb:lab`); repeatable |
+| `--no-capabilities` | Clear the project's default required capabilities |
+| `--from <fs_id>` | Clone the workspace from an existing snapshot instead of starting empty |
+| `--thread <thread>` | Attach the new machine to a thread |
+| `--env KEY=VALUE` | Inject an environment variable into every command and terminal; repeatable |
 
-A machine's resources and environment are fixed once it's created; to change them, create another
-machine `--from` its latest snapshot.
+A machine's sizing and environment are fixed at creation. To resize or switch environments, create a
+new machine `--from` its latest snapshot.
 
-Omitted environments and capabilities inherit the project's defaults. An explicit environment or
-capability list overrides that field. See [Project defaults](/using/environments/#project-defaults).
+If you omit the environment or capabilities, the machine inherits the project's defaults
+([Project defaults](/using/environments/#project-defaults)).
 
-### Choose a specialized worker
+### Specialized workers (macOS, GPU, USB)
 
 ```sh
 anastroctl machine create --project ios --macos --capability xcode
 anastroctl machine create --project training --nix github:acme/envs#cuda --capability gpu:cuda
 ```
 
-macOS requires a provisioned Tart image on an Apple Silicon worker. GPU machines require a Nix
-guest image with the right drivers. Device capabilities assign exclusive PCI devices, including
-whole USB controllers, rather than arbitrary USB device paths. These machines cannot live-move
-or save VM memory across host restarts. See [Hosts](/operate/hosts/#dedicated-worker-capabilities)
-for setup and the remaining hardware checks.
+- **macOS** requires a provisioned Tart image on an Apple Silicon worker.
+- **GPU machines** need a Nix guest image containing the matching drivers.
+- **USB passthrough** assigns an entire PCI USB controller exclusively, not individual host USB
+  device paths.
+
+Mac and device-backed machines cannot live-move or save VM memory across host restarts. See
+[Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities) for setup details.
 
 ## Find machines
 
-The **Machines** page lists every machine in your projects with its state, host, environment,
-attached thread, owner, creator, last activity and running time. Filter it by project, attached or
-not, state, creator (a thread, or created directly) and owner.
+The **Machines** page lists every machine you can access with its state, host, environment,
+attached thread, owner, creator, last activity, and uptime, with filters for each.
 
 ```sh
 anastroctl machine list --project <project-id> --state running
 anastroctl machine list --unattached
-anastroctl machine get <machine>      # by ID or name: workspace, branch, latest snapshot
+anastroctl machine get <machine>      # accepts ID or name; shows workspace, branch, latest snapshot
 ```
 
 ## Run a command
@@ -99,15 +99,15 @@ anastroctl machine get <machine>      # by ID or name: workspace, branch, latest
 anastroctl machine exec <machine> "pnpm test"
 ```
 
-The command runs as `bash -lc` in the machine's workspace. A stopped machine is resumed first. Output streams
-as it comes, and `anastroctl` exits with the command's exit code. Afterwards the workspace is
-snapshotted, and the snapshots before and after (`fs_before`, `fs_after`) are printed on stderr.
+Commands run via `bash -lc` in the workspace (resuming a stopped machine first). Output streams
+live, `anastroctl` exits with the command's exit code, and stderr prints the `fs_before` and
+`fs_after` snapshot IDs.
 
-- `--no-commit` skips the snapshot; changes are picked up by the next one.
-- `--idempotency-key <key>`: retrying with the same key returns the first run's result and never
-  runs the command twice.
+- `--no-commit`: skip taking a snapshot after this command (changes roll into the next one).
+- `--idempotency-key <key>`: safe retries—reusing the key returns the original result without
+  re-running the command.
 
-To stop what's running, send a signal (2, SIGINT, by default):
+Send a signal to a running command (`2` / `SIGINT` by default):
 
 ```sh
 anastroctl machine signal <machine> 2
@@ -115,73 +115,65 @@ anastroctl machine signal <machine> 2
 
 ## Open a terminal
 
-In the web UI, `⌘J` opens the terminal drawer under the conversation, on the thread's machine (a
-picker chooses when it has several). You can open several terminals, split them side by side or
-stacked (`⌘D`, `⌘⇧D`; Ctrl+Alt+D and Ctrl+Alt+Shift+D off a Mac), and select output to
-**Add to chat**. The right panel's **Terminal** tab has terminals of its own. Shells keep running
-when you hide the drawer, and end when you leave the thread or the machine stops.
+In the web UI, press `⌘J` for the terminal drawer beneath the thread (or open the right panel's
+**Terminal** tab). Split panes side-by-side or stacked (`⌘D` / `⌘⇧D` on macOS; `Ctrl+Alt+D` /
+`Ctrl+Alt+Shift+D` elsewhere), or highlight output and click **Add to chat**. Drawer shells stay
+alive while hidden and close when you leave the thread or stop the machine.
 
-From the CLI, on a running machine:
+From the CLI (on a running machine):
 
 ```sh
 anastroctl machine shell <machine>
 ```
 
-Terminals get the same environment variables and secrets as commands. Changes you make in a
-terminal are snapshotted once it has been quiet for 30 seconds, and when it closes. If the machine
-is attached to a thread, each change is recorded in the thread's log, so the agent sees it at its
-next step and rollbacks include it.
+Terminals inherit the same environment variables and secrets as commands. File edits made in a
+terminal are snapshotted after 30 seconds of quiet and on close; if the machine is attached to a
+thread, those changes enter the thread log so the agent sees them and rollbacks include them.
 
 ## The browser
 
-Every machine has a headless Chromium. The right panel's **Browser** tab (`⌘⇧J`) shows it: type a
-URL or a port such as `localhost:5173` in its address bar, and click, scroll and type in the page
-as you would in your own browser. Its `localhost` is the machine's, so a dev server running in the
-machine shows here.
+Every machine includes a headless Chromium you and the agent share. Open the right panel's
+**Browser** tab (`⌘⇧J`), enter a URL or local port like `localhost:5173`, and interact with it
+normally—`localhost` resolves inside the machine, so dev servers running there load directly.
 
-Agents use the same browser. When an agent starts a dev server it opens the page with
-`browser_open`, and the Browser tab opens on that machine; you see its cursor move and click as it
-reads the page and acts on it. Ask it to "open the app in the browser" if it doesn't on its own.
-In supervised mode, running JavaScript in the page (`browser_evaluate`) asks you first.
+When an agent opens a page with `browser_open`, the Browser tab opens automatically and shows the
+agent's cursor as it navigates and clicks. In supervised mode, `browser_evaluate` (running
+JavaScript in the page) asks for your approval first.
 
-The **DevTools** button in the Browser tab's toolbar opens Chrome's DevTools under the page, with
-its console, debugger, elements, network and the rest, for the page the tab shows. Drag the line
-between them to resize. DevTools can be open on several devices at once, and each one sees the
-same page: console output shows up in all of them, and when the page stops at a breakpoint set
-from any of them, all of them show the pause, and any of them can step or resume it. Each device
-sees the breakpoints it set itself, though any of them can pause the page. Element inspection
-works through the page view: hover and click in the page to pick an element.
+Click **DevTools** in the Browser toolbar to open Chrome DevTools below the page (drag the divider
+to resize). Multiple devices can open DevTools on the same machine at once: console output streams
+to all of them, breakpoints pause the page for everyone (with anyone able to step or resume), and
+element inspection works directly on the page view. Each device sees the breakpoints it set.
 
-The browser starts the first time something opens it and keeps its cookies in the machine. A page
-that opens a new window or tab isn't shown yet.
+Chromium launches on first use and keeps its cookies inside the machine. Popups and new browser
+tabs aren't shown yet.
 
 ## Snapshots and history
 
-Every command that changes files snapshots the workspace. You can also take one by hand, list them,
-and go back to one:
+Every command that changes files creates a snapshot automatically. You can also checkpoint, browse,
+and restore by hand:
 
 ```sh
 anastroctl machine checkpoint <machine>
-anastroctl machine history <machine> --limit 20     # newest first, with each fs_id
+anastroctl machine history <machine> --limit 20     # newest first, with fs_id
 anastroctl machine restore <machine> <fs_id>
 ```
 
-A restore puts the machine on a new branch from that snapshot and boots it again; the branch it was
-on is kept, so you can restore forward too. If the machine is attached to a thread, the restore is
-recorded in the thread's log.
+Restoring boots the machine on a new branch from `<fs_id>` while preserving the old branch, so you
+can restore forward again too. If attached to a thread, the restore is recorded in its log.
 
-Read snapshots without a machine running:
+Inspect snapshots even while the machine is stopped:
 
 ```sh
-anastroctl machine diff <from-fs_id> [<to-fs_id>]     # to defaults to the machine's latest
-anastroctl machine diff <from-fs_id> --name-status    # paths only: A, D, M or R
+anastroctl machine diff <from-fs_id> [<to-fs_id>]   # defaults to latest snapshot
+anastroctl machine diff <from-fs_id> --name-status  # paths only: A, D, M, R
 anastroctl machine ls <fs_id> src/
 anastroctl machine cat <fs_id> src/auth.ts
 ```
 
-A machine keeps its last 50 snapshots and everything from the last 30 days, plus snapshots
-referenced by retained thread history, forks or user pins. The **Machine** tab in the right panel
-shows recent snapshots; click one to see its diff or pin it to keep it:
+By default, a machine keeps its last 50 snapshots and everything from the last 30 days, plus
+anything referenced by thread history, forks, or pins. Browse recent snapshots in the right panel's
+**Machine** tab to view diffs or pin one, or manage pins from the CLI:
 
 ```sh
 anastroctl machine pin <fs_id> --machine <machine> --note "Before dependency update"
@@ -189,93 +181,91 @@ anastroctl machine pins <machine>
 anastroctl machine unpin <fs_id> --machine <machine>
 ```
 
-Pins protect snapshots from garbage collection and prevent automatic expiry of the machine.
-You can also [mount a workspace on your workstation](/using/workspace-mounts/).
+Pins protect snapshots from garbage collection and keep the machine from expiring automatically. You
+can also [mount a workspace on your workstation](/using/workspace-mounts/).
 
 :::note[Not yet]
-Restoring a snapshot, taking a checkpoint and moving a machine from the web UI. Use `anastroctl`.
+Restoring a snapshot, taking a manual checkpoint, or moving a machine from the web UI—use
+`anastroctl` for now.
 :::
 
 ## Attach and detach
 
 | Where | Attach | Detach |
 |---|---|---|
-| Thread header | **Attach**, then pick an unattached machine | The machine chip's menu → **Detach from thread** |
-| Machines page | **Pick a thread** on the machine's row | **Detach** |
+| Thread header | **Attach** → pick an unattached machine | Machine chip menu → **Detach from thread** |
+| Machines page | **Pick a thread** on the row | **Detach** |
 | CLI | `anastroctl machine attach <machine> --thread <thread>` | `anastroctl machine detach <machine>` |
 
-A detached machine keeps running until it spins down, and stays in the project for any thread to
-attach. A machine attached to another thread must be detached there first; a project owner can take
-it with `machine attach --force`. Attaching, detaching, spinning down, resuming and destroying a
-thread's machine all appear in that thread's log.
+A detached machine stays running until its idle timeout and can be attached to another thread. If a
+machine is attached elsewhere, detach it first (or let a project owner steal it with
+`machine attach --force`). Lifecycle actions on an attached machine are logged in its thread.
 
-The chip's menu also has **Show in panel**, **Open terminal**, and **Spin down** or **Resume**.
+The machine chip menu also offers **Show in panel**, **Open terminal**, and **Spin down** /
+**Resume**.
 
 ## Files and diffs
 
-The right panel's **Files** tab shows the workspace at a snapshot: browse or search it, and see
-Markdown, CSV, HTML, images and PDFs rendered. `⌘P` opens a file by name and `⌘⇧F` searches inside
-files.
-
-Text files can be edited in place and saved with `⌘S` to the running machine, which takes a
-snapshot at once. If a command or terminal changed the file since you opened it, the save is
-refused and offers **Overwrite** or **Reload**.
-
-The **Diff** tab shows a turn's changes, or the workspace's between two snapshots. Pick lines with
-the gutter's **+** to comment on them; the comment goes into your message draft.
+- **Files tab:** browse or search the workspace (`⌘P` to open a file, `⌘⇧F` to search contents)
+  with rendered previews for Markdown, CSV, HTML, images, and PDFs. Edit text files in place and
+  save with `⌘S` to write to the running machine and snapshot immediately. If the file changed
+  on disk since you opened it, Anastro asks whether to **Overwrite** or **Reload**.
+- **Diff tab:** compare a turn's changes or any two snapshots. Click **+** in the gutter on any
+  lines to quote and comment on them directly in your composer draft.
 
 :::note[Not yet]
-Creating, renaming or deleting files from the Files tab.
+Creating, renaming, or deleting files from the Files tab.
 :::
 
 ## Installing packages
 
-On Linux workers, npm, PyPI, Cargo, Go, RubyGems and Maven installs go through the cluster's
-[package firewall](/operate/package-firewall/), which is on by default:
+On Linux workers, installs from npm, PyPI, Cargo, Go, RubyGems, and Maven Central pass through the
+cluster's [package firewall](/operate/package-firewall/) automatically:
 
-- Versions [OSV](https://osv.dev) lists as malware aren't offered, and downloading one fails with
-  `403` and a message naming the advisory.
-- Versions published in the last day (your operator can change this) aren't offered yet. Asking
-  for one fails as a missing version would, such as npm's `No matching version found`.
-- Nothing else changes: the registries' usual hostnames work, with no proxy settings.
-- What it refused shows in the machine's panel, under **Package firewall**.
+- Versions flagged as malware by [OSV](https://osv.dev) are hidden from package listings, and
+  direct downloads fail with `403` naming the advisory.
+- Brand-new releases (published within the last 24 hours by default) are held back so they appear
+  missing until the cooldown passes.
+- Everything uses the normal registry hostnames with no proxy configuration.
+- Blocked requests show up under **Package firewall** in the machine's right-panel tab.
 
-It can't be turned off for one machine. A Docker build inside a machine uses its own certificate
-list, so give its container `/etc/ssl/certs/ca-certificates.crt` for installs to work.
+The firewall is cluster-wide and can't be bypassed per machine. If you run a Docker build inside a
+machine, mount `/etc/ssl/certs/ca-certificates.crt` into the container so it trusts the machine's
+registry CA.
 
-## Spin down, resume, move or destroy
+## Spin down, resume, move, or destroy
 
 ```sh
 anastroctl machine spin-down <machine>   # snapshot and stop; resumes on next use
 anastroctl machine resume <machine>
 anastroctl machine move <machine> [<host>]
-anastroctl machine delete <machine>     # its disk goes; its files stay only in kept snapshots
+anastroctl machine delete <machine>      # deletes disk; files remain only in kept snapshots
 ```
 
-A live move keeps a compatible Linux machine running and carries its memory, disk and workspace
-to the other host in one short pause. Without a host, it goes to another compatible host with room.
-Use `machine move <machine> <host> --graceful` to checkpoint, stop and boot elsewhere instead.
-A graceful move transfers the workspace; the machine's own disk stays on its old host.
-Spin down, resume and destroy are in the UI as well.
+A **live move** migrates a compatible Linux machine's memory, disk, and workspace to another host
+in a brief pause (omit `<host>` to let the scheduler pick one). Pass `--graceful` to checkpoint,
+stop, and cold-boot on the target host instead—this moves the workspace, while the old host keeps
+the machine's private disk. Spin down, resume, and destroy are available in the UI too.
 
 ## Keep a machine after archive
 
-Archiving a thread stops and detaches its machines. By default, the scheduler destroys machines
-created by that thread after seven days, controlled by `[machines] destroy_after_archive`.
-Machines created directly do not expire through this rule. Keeping a machine, pinning its
-snapshots, attaching it to another thread or unarchiving its creator protects it from expiry.
-An interrupted workspace writer also blocks cleanup until recovery finishes.
+When you archive a thread, its machines stop and detach. Machines that the thread created are
+scheduled for deletion after 7 days by default (`[machines] destroy_after_archive`). Directly
+created machines aren't affected.
 
-Project editors can choose **Keep after archive** on the Machines page, or:
+A machine won't be deleted if you mark it to keep, pin any of its snapshots, attach it to another
+thread, unarchive its thread, or have an interrupted workspace upload waiting to recover. Project
+editors can toggle **Keep after archive** on the Machines page, or run:
 
 ```sh
 anastroctl machine keep <machine>
 anastroctl machine keep <machine> --retained false
 ```
 
-Releasing retention allows normal expiry again. It does not immediately delete the machine.
+Turning retention off makes the machine eligible for normal cleanup again; it doesn't delete it on
+the spot.
 
 ## Next
 
-- [Environments](/using/environments/): give machines the tools your project needs.
-- [Secrets](/using/secrets/) and [GitHub](/using/github/): what a machine gets from the project.
+- [Environments](/using/environments/): customize what's preinstalled and configure `.dwfs.toml`.
+- [Secrets](/using/secrets/) and [GitHub](/using/github/): connect project secrets and repos.

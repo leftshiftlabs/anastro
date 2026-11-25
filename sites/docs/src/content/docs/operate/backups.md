@@ -1,33 +1,37 @@
 ---
 title: Backups
-description: Back up the cluster's database to object storage, verify the backups, and restore to a point in time.
+description: Enable continuous encrypted Postgres backups to object storage, verify them automatically, and restore to any point in time.
 sidebar:
   order: 7
 ---
 
-All cluster state (users, projects, threads, machines, the workspace catalog, stored secrets) is in
-Postgres, and Postgres is what Anastro backs up: continuous WAL archiving plus scheduled base
-backups, with WAL-G, to the backups store. Workspace files aren't copied: they already live in the
-[workspaces store](/operate/storage/). This page covers turning backups on, checking them, and
-restoring.
+Every piece of cluster state—users, projects, threads, machines, the workspace catalog, and stored
+secrets—lives in Postgres. Anastro backs up Postgres using WAL-G: continuous WAL archiving plus
+scheduled base backups encrypted on the node before upload. Workspace files already live in your
+[workspaces store](/operate/storage/) and aren't duplicated here.
 
-## Turn backups on
+## Enable backups
+
+Add `[backup]` to `anastro.toml`, pointing at a dedicated `[storage.backups]` bucket:
 
 ```toml
 [backup]
 enabled = true
-store   = "backups"                 # a [storage.backups] store
+store   = "backups"
 
 [backup.policy]
-base_backup    = "daily 03:15"      # UTC, or "weekly sun 03:15"
-retain_full    = 7                  # base backups kept
-pitr_window    = "7d"               # at most filesystem.gc.delete_after
+base_backup    = "daily 03:15"   # UTC, or "weekly sun 03:15"
+retain_full    = 7               # number of full base backups to keep
+pitr_window    = "7d"            # must be <= filesystem.gc.delete_after
 encryption_key = "secret:backup/encryption_key"
 
 [backup.verify]
 enabled  = true
-schedule = "weekly sun 05:00"       # UTC
+schedule = "weekly sun 05:00"    # UTC
 ```
+
+Generate the 32-byte hex encryption key, unseal, test the bucket, apply, and take your first base
+backup:
 
 ```sh
 openssl rand -hex 32 | anastroctl cluster bundle set backup/encryption_key
@@ -37,86 +41,85 @@ anastroctl cluster apply
 anastroctl cluster backup now
 ```
 
-Backups are encrypted on the node with `encryption_key` (32 bytes, hex); the store sees only
-ciphertext. `backup.*` and `storage.*` changes apply live. Until backups are on, WAL is dropped
-rather than kept, so take a base backup with `backup now` as soon as they are: point-in-time restore
-covers nothing before the first one.
+`backup.*` and `storage.*` apply live without restarts. Take an immediate base backup right after
+enabling—point-in-time recovery only starts from the first base backup.
 
-A cluster without backups raises the `BackupsDisabled` alert. With one node, losing its disk loses
-everything.
+Clusters with backups disabled raise `BackupsDisabled`. On a single-node cluster, losing the disk
+without backups means losing everything.
 
 :::caution
-Keep `secrets.age` and an identity for it somewhere other than the cluster. Restoring needs the
-config repo, the bundle, and access to the backups bucket.
+Store `secrets.age` and a matching age private key off-cluster. Restoring requires your config repo,
+`secrets.age`, and access to the backups bucket.
 :::
 
-## What happens
+## How backups run
 
-- The Postgres primary archives WAL continuously, and takes base backups on `base_backup`. After a
-  failover the new primary takes over.
-- After each base backup, older ones beyond `retain_full` are deleted.
-- A node doesn't take base backups into a store that holds another database's backups, so a new
-  cluster pointed at an old cluster's store can't delete them.
+- The Postgres primary archives WAL continuously and takes base backups on schedule; if Patroni
+  fails over, the new primary takes over automatically.
+- After each successful base backup, backups older than `retain_full` are pruned.
+- A node refuses to write base backups into a bucket that already belongs to a different database,
+  protecting older cluster backups from accidental overwrite.
 
 ```sh
-anastroctl cluster backup status          # base backups in the store, and WAL archiving on the primary
-anastroctl cluster backup now             # a base backup now
+anastroctl cluster backup status   # list base backups and primary WAL archiving status
+anastroctl cluster backup now      # trigger a base backup immediately
 ```
 
-Alerts: `BaseBackupMissed` (none in the store, or the next one is an hour late) and
-`WalArchiveStalled` (archiving has failed for 5 minutes).
+Alerts: `BaseBackupMissed` (no backup yet, or overdue by an hour) and `WalArchiveStalled` (WAL
+archiving failing for 5 minutes).
 
-## Verify
+## Automated verification
 
-With `[backup.verify] enabled`, on `schedule`, a node (the first replica by name, else the primary)
-restores the newest base backup and its WAL into a scratch Postgres, then checks it: it recovers,
-`amcheck` finds no corrupt index or table, every table's row count is within 10% (or 100 rows) of
-the live database's, and its newest event is recent. The scratch instance is then dropped; it never
-writes to the store.
+When `[backup.verify] enabled = true`, a node (the first replica by name, or the primary on a
+single-node cluster) periodically restores the latest base backup and WAL into a scratch Postgres
+instance, runs `amcheck` on tables and indexes, checks that row counts match the live database
+within 10% (or 100 rows), confirms the newest event is recent, and tears down the scratch instance.
+
+Run a verification manually anytime:
 
 ```sh
-anastroctl cluster backup verify             # now, on the node it would pick
+anastroctl cluster backup verify
 anastroctl cluster backup verify -n cp3
 ```
 
-A failure raises `BackupVerifyFailed` until a verification passes.
+Any failure raises `BackupVerifyFailed` until a subsequent verification succeeds.
 
-## Restore to a point in time
+## Point-in-time restore
 
 ```sh
 anastroctl cluster backup restore -n cp1 --target-time 2026-11-02T13:55:00Z
-anastroctl cluster backup restore -n cp1                # to the end of the archive
+anastroctl cluster backup restore -n cp1   # restore to the latest archived WAL
 ```
 
-This **replaces the cluster's database** with the newest base backup finished by the target, plus
-the WAL after it. In a 3- or 5-node cluster every node is held while `cp1` restores, then copies the
-restored database from it; `cp1` leads. If the restore fails, every node gets its previous database
-back. Archiving carries on, on a new timeline, so a later restore can still reach any moment before
-or after this one. A target before a Postgres major upgrade restores that major's backups, and the
-node runs that major again.
+This **replaces the cluster's database** with the newest base backup prior to `--target-time` plus
+WAL up to that moment. In HA clusters, other nodes pause while `cp1` restores and then re-clone from
+`cp1`. If the restore fails, every node rolls back to its previous database. Restoring opens a new
+Postgres timeline so earlier and later restore points remain reachable, and targeting a time before
+a Postgres major upgrade restores that older major version automatically.
 
 ### Workspaces after a restore
 
-The database goes back to the target time, but the workspaces store keeps everything written since.
-After a restore, every machine's workspace lease is ended so hosts re-acquire them, and garbage
-collection waits until the next pass has reindexed what was uploaded after the target. Snapshots
-taken after it become **orphaned**: kept for `orphan_retention`, and adoptable.
+Rewinding Postgres does not delete objects uploaded to the workspaces store after `--target-time`.
+After a restore, Anastro revokes active workspace leases so hosts re-acquire cleanly, pauses
+garbage collection until a reindex scans objects uploaded after the target time, and marks newer
+snapshots **orphaned** (kept and adoptable for `orphan_retention`):
 
 ```sh
-anastroctl cluster fs status                               # is GC waiting for the reindex?
-anastroctl cluster fs reindex --since 2026-11-02T13:55:00Z # ask for one by hand
+anastroctl cluster fs status
+anastroctl cluster fs reindex --since 2026-11-02T13:55:00Z
 ```
 
-## Restore into a new cluster
+## Disaster recovery into a new cluster
 
-When every node is gone, install new nodes with the same config repo (with backups on), then:
+If you lose every node, install replacement nodes from the same config repo (with `[backup] enabled
+= true`) and restore during bootstrap:
 
 ```sh
 anastroctl cluster bootstrap --restore-from backups
 anastroctl cluster bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp2
 ```
 
-See [recovery](/operate/recovery/#lose-every-node) for the whole procedure.
+See [Lose every node](/operate/recovery/#lose-every-node) for the full runbook.
 
 ## Next
 

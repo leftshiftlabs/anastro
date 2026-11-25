@@ -1,143 +1,135 @@
 ---
 title: Testing
-description: Anastro's test lanes, from unit tests to whole clusters, what each proves, and what CI runs.
+description: Test lanes from fast unit tests to full KVM microVMs and NixOS cluster VMs, plus what CI runs and pre-release checks.
 sidebar:
   order: 3
 ---
 
-Tests run in lanes of increasing cost. Run the cheap ones on every change (`just check` covers
-them), and the lane that matches what you touched before you push.
+Tests are organized by cost: run `just check` on every change, then run the heavier lane that
+matches the subsystem you touched before pushing.
 
-| Lane | Command | Needs |
-| --- | --- | --- |
-| Rust unit and database tests | `just test` | The dev shell |
-| Linux-only Rust tests | `just linux-test` | Docker (Colima on a Mac) |
-| Web UI and sidecar | `pnpm test` in `web/` and in `agents/` | The dev shell |
-| UI end to end | `just web-e2e` | Chrome |
+| Lane | Command | Prerequisites |
+|---|---|---|
+| Rust unit & DB tests | `just test` | Dev shell |
+| Linux-only Rust tests | `just linux-test` | Docker (Colima on macOS) |
+| Web UI & agents sidecar | `pnpm test` in `web/` and `agents/` | Dev shell |
+| UI end-to-end | `just web-e2e` | Chrome |
 | Real S3 store | `just s3-test` | Docker |
-| Guest image in a microVM | `just kvm-test` | Docker with `/dev/kvm` |
-| Machines end to end | `just kvm-e2e` | Docker with `/dev/kvm` |
-| Before a release | `just preflight`, then `just kvm-e2e --dev --smoke --garage-store` | A Linux builder, Xcode, and Docker with `/dev/kvm` |
-| NixOS VM tests | `just vm-test single\|ha\|iso` | An `aarch64-linux` builder on macOS, or KVM on Linux |
+| Guest image microVM smoke | `just kvm-test` | Docker with `/dev/kvm` |
+| Machines end-to-end | `just kvm-e2e` | Docker with `/dev/kvm` |
+| NixOS cluster VM tests | `just vm-test single\|ha\|iso` | `aarch64-linux` builder on macOS, or KVM on Linux |
+| Pre-release gate | `just preflight` + `just kvm-e2e --dev --smoke --garage-store` | Linux builder, Xcode, Docker with `/dev/kvm` |
 
-## Rust tests
+## Rust unit and database tests
 
 ```sh
-just test                          # cargo test --workspace, with the local Postgres up
-just test -p anastro-api --test threads
+just test                               # full workspace against local Postgres
+just test -p anastro-api --test threads # single integration test file
 ```
 
-Database tests are `#[sqlx::test]`s: each gets a scratch database in the local Postgres
-(`.data/pg`), which `just test` starts and points `DATABASE_URL` at. Integration tests live in
-each crate's `tests/` directory; most API behavior is tested in `crates/api/tests`, against real
-Postgres, with `crates/fakehost` standing in for host agents.
+Database tests use `#[sqlx::test]`, giving each test an isolated scratch database inside `.data/pg`
+(started automatically by `just test`). Most API behavior lives in `crates/api/tests/` using
+`crates/fakehost` in place of real microVMs.
 
-Some tests only build on Linux (the host agent's network and VM code, the guest agent). From a
-Mac, run them in a privileged Linux container:
+For Linux-only crates (host networking, microVM launcher, guest agent), run inside a privileged
+Linux container from macOS:
 
 ```sh
-just linux-test                    # default: -p anastro-hostagent -p anastro-guest
-just linux-test -p anastro-hostagent   # or any cargo test arguments
+just linux-test                      # defaults to -p anastro-hostagent -p anastro-guest
+just linux-test -p anastro-hostagent # or any cargo test args
 ```
 
-## Web UI and sidecar
+## Web UI and agents sidecar
 
 ```sh
-cd web && pnpm typecheck && pnpm test        # Vitest and Testing Library
+cd web && pnpm typecheck && pnpm test      # Vitest + Testing Library
 cd agents && pnpm typecheck && pnpm test
 ```
 
-`just web-e2e` is the UI's end-to-end suite: Playwright against `machined` and `apid` serving the
-built UI, with the agents sidecar and a scratch database (`web/e2e/stack.ts`). Each browser signs in
-through its own `anastroctl ui`, as the first admin's device. It uses your installed Chrome; set
-`E2E_CHANNEL` to use another. The specs are in `web/e2e/`.
+`just web-e2e` runs Playwright (`web/e2e/`) against real `machined`, `apid`, the built UI, the
+agents sidecar, and a scratch Postgres (`web/e2e/stack.ts`), signing each browser in through
+`anastroctl ui`. Uses installed Chrome by default (override via `E2E_CHANNEL`).
 
-## A real S3 store
-
-`just s3-test` starts RustFS in Docker, makes a bucket, and runs the object store's checks and
-the workspace upload tests against it, STS included:
+## Real S3 store
 
 ```sh
 just s3-test
 ```
 
-The tests find the store through `ANASTRO_TEST_S3` (`"<endpoint> <bucket> <key> <secret>"`), so
-you can point them at another one.
+Spins up RustFS in Docker, creates a bucket, and exercises object store probes, STS scoped
+credentials, and workspace uploads. Set `ANASTRO_TEST_S3="<endpoint> <bucket> <key> <secret>"` to
+target another S3-compatible endpoint.
 
 ## Machines on KVM
 
-These lanes need Docker with `/dev/kvm`. On a Mac that's Colima with `vmType: vz` and
-`nestedVirtualization: true`; the images are built by the `aarch64-linux` builder.
+Requires Docker with `/dev/kvm` (Colima with `vmType: vz` and `nestedVirtualization: true` on
+macOS) and an `aarch64-linux` Nix builder.
 
 ```sh
-just kvm-test                  # boot the guest image under Cloud Hypervisor and check anastro-guest
-just kvm-run <dir> <cmd>...    # run a static Linux binary from <dir> in the KVM container
+just kvm-test               # boot guest image under Cloud Hypervisor and check anastro-guest
+just kvm-run <dir> <cmd>... # run a static Linux binary from <dir> inside the KVM container
 ```
 
-`just kvm-e2e` runs the node image's real services for a converged node and a worker-only node,
-each a container, and drives them with `anastroctl` through real machines: placement, `bash`,
-terminals, isolation, spin-down and resume, live moves between the two, workspaces on S3
-(RustFS) with checkpoints, history, restores and forks, and threads against a fake model. It
-takes a long time; allow up to two hours.
+`just kvm-e2e` (`nix/kvm-e2e/`) boots a converged node and a worker-only node in containers and
+exercises real machines end to end: scheduling, `bash`, terminals, network isolation, spin-down and
+resume, live migration between hosts, S3 workspaces with checkpoints/history/restores/forks, and
+threads against a fake model. A full run takes up to two hours.
 
-| Command | Does |
-| --- | --- |
-| `just kvm-e2e` | Boot the nodes, run the tests, remove the nodes |
-| `just kvm-e2e --dev` | Use the `anastrod` from `cargo zigbuild` rather than the Nix package: no package rebuild after a change |
-| `just kvm-e2e --local-store` | A directory both nodes mount as the workspaces store, instead of S3 |
-| `just kvm-e2e --garage-store` | Garage on node1 as the workspaces store, which node2 reaches through its forwarder |
-| `just kvm-e2e --smoke` | Only a machine's boot, a checkpoint into the store and a restore: minutes rather than 90 |
-| `just kvm-e2e --keep` | Keep the nodes after the run |
-| `just kvm-e2e up` / `test` / `shell [-n <node>]` / `down` / `clean` | Run the steps separately |
+| Flag / subcommand | Effect |
+|---|---|
+| `just kvm-e2e` | Boot, run full suite, tear down |
+| `--dev` | Use `cargo zigbuild`'s `anastrod` instead of rebuilding the Nix package |
+| `--local-store` | Use a shared host directory instead of RustFS S3 |
+| `--garage-store` | Run in-cluster Garage on `node1`, reached by `node2` via forwarder |
+| `--smoke` | Boot, checkpoint to store, and restore only (minutes instead of ~90 min) |
+| `--keep` | Leave containers running afterward |
+| `up` / `test` / `shell [-n <node>]` / `down` / `clean` | Drive lifecycle steps manually |
 
-The test scripts are in `nix/kvm-e2e/` (`test.sh` and the `test-*.sh` it runs).
+## NixOS cluster VM tests
 
-## NixOS VM tests
-
-The VM tests boot the config repos in `nix/clusters/` as QEMU VMs running the real node module,
-with the Nix-built package. Each run gets its own temporary directory, so several can run at once.
+Boots the real NixOS node image as QEMU VMs (`nix/clusters/`), using a fresh temp directory per run
+so suites can run in parallel:
 
 ```sh
 just vm-test single
 just vm-test ha
 just vm-test iso
-just vm-repl ha                # the same VMs with the NixOS test driver's Python REPL
+just vm-repl ha   # interactive NixOS test driver Python REPL
 ```
 
-| Test | Covers |
-| --- | --- |
-| `single` | Installing onto an empty disk, migrations, applying configs (and refusing bad ones), backups, restart, restore to a moment and into a new database, backup verification, alerts, OTLP export to a collector, the secret store, `/var`'s TPM sealing, and a full reset |
-| `ha` | Bootstrap, enrollment, relay-only paths, revocation, the node API, switchover, rolling config apply, backups to S3, failover, rejoin, restore, verification on a replica, replacing a node's disk (unsealed by its peers), resetting a replica into maintenance mode and back, the etcd quorum alert, upgrades, and losing every node then restoring the cluster from S3 (`bootstrap --restore-from`) |
-| `iso` | Installing from the ISO as a CD-ROM (BMC virtual media), then booting the installed disk with the ISO still in the drive and without it |
+| Suite | Exercises |
+|---|---|
+| `single` | Empty-disk install, migrations, config apply/reject, backups, PITR restore, backup verification, alerts, OTLP export, secret store, TPM `/var` sealing, full reset |
+| `ha` | 3-node bootstrap, device enrollment, relay-only paths, revocation, node API, switchover, rolling apply, S3 backups, failover, rejoin, disk replacement + peer unseal, node reset, `etcd` quorum alert, A/B upgrades, total-loss rebuild via `bootstrap --restore-from` |
+| `iso` | Installing from virtual CD-ROM ISO, then booting installed disk with and without ISO still attached |
 
-In the REPL, `start_all()`, `cp1.shell_interact()`, `cp1.crash()` and `test_script()` drive the
-VMs. On Linux the VM tests are also flake checks (`vm-single`, `vm-ha`, `vm-iso`). On macOS,
-`just vm-test` keeps the computer awake for the run, since VM clocks drift apart across a sleep.
+In `vm-repl`, drive VMs with `start_all()`, `cp1.shell_interact()`, `cp1.crash()`, and
+`test_script()`. On Linux these are also flake checks (`vm-single`, `vm-ha`, `vm-iso`). On macOS,
+`just vm-test` keeps the machine awake so VM clocks don't drift during sleep.
 
-## CI
+## What CI runs
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
-| Job | Runs |
-| --- | --- |
+| Job | Checks |
+|---|---|
 | `rust` | `cargo fmt --check`, `clippy -D warnings`, `cargo xtask codegen --check`, `cargo test --workspace` |
-| `web` | `pnpm codegen` with no diff, `pnpm typecheck`, `pnpm test`, `pnpm build` |
-| `agents` | `pnpm codegen` with no diff, `pnpm typecheck`, `pnpm test`, `pnpm build` |
+| `web` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
+| `agents` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
 
-CI doesn't run the S3, KVM or VM test lanes, the UI's end-to-end tests, or the sites' checks: run
-the ones your change touches yourself.
+CI does not run `s3-test`, `kvm-*`, `vm-test`, `web-e2e`, or the sites' checks—run whichever match
+your changes locally.
 
-## Before a release
+## Pre-release checks
 
-Unit tests pass while a release can still fail on a real node: a unit missing a program on its
-`PATH`, a systemd sandbox option that changes a syscall's answer, a Nix build that can't vendor a
-dependency, an iOS-only compile error. Two steps catch what has broken a rollout before:
+Unit tests don't catch runtime packaging bugs like a missing binary on a systemd unit's `PATH`, a
+tight sandbox syscall failure, a Nix vendoring break, or an iOS-only compile error. Run two gates
+before cutting a release:
 
-1. `just preflight` builds the node system and guest image (the kernel config check and the Nix
-   vendoring included), runs the config tests (every config key must have an apply mode), and
-   checks the iOS app's library.
-2. `just kvm-e2e --dev --smoke --garage-store` boots the node image's real services with
-   `/dev/kvm`, starts a machine, checkpoints into the store and restores.
+1. `just preflight` — builds the node OS and guest image (verifying kernel config and Nix
+   vendoring), runs config apply-mode tests, and checks the iOS library build.
+2. `just kvm-e2e --dev --smoke --garage-store` — boots real node services with `/dev/kvm`, starts a
+   machine, checkpoints to Garage, and restores.
 
-Neither replaces trying the release on one node first: upgrade a replica (`cluster upgrade -n
-<node>`) and check it before the rest.
+Even after both pass, always upgrade one replica first (`anastroctl cluster upgrade -n <node>`) and
+verify it before rolling out to the rest of the cluster.

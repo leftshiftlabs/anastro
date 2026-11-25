@@ -1,98 +1,93 @@
 ---
 title: Desktop and iPhone apps
-description: Build the native apps, sign in with a device or pairing link, and receive thread notifications.
+description: Build the native desktop and iOS apps, enroll them with a device key or pairing link, and enable push notifications.
 sidebar:
-  order: 11
+  order: 12
 ---
 
-Anastro's native apps put the web UI in a window on macOS, Linux and Windows, and on an iPhone.
-They connect over iroh using an enrolled device key. A public HTTPS endpoint is not required
-for this connection. There are no published app downloads yet; build from source.
+Anastro's native apps wrap the web UI for macOS, Linux, Windows, and iPhone, connecting directly to
+your cluster over iroh using an enrolled device key—no public HTTPS endpoint needed. There are no
+prebuilt downloads yet; build them from source.
 
 ## Run or build the desktop app
 
-From a repository checkout with the [development tools](/contributing/development/):
+From a checkout with the [development tools](/contributing/development/):
 
 ```sh
-just desktop             # use the cluster selected in your client file
-just desktop web         # use a local web UI build against that cluster
-just desktop-bundle      # package the app with the Tauri CLI
+just desktop          # launch against your active CLI context
+just desktop web      # run with a local web UI build against that cluster
+just desktop-bundle   # package the app with tauri-cli
 ```
 
-Install `tauri-cli` with `cargo install tauri-cli` for packaging. Linux builds also need Tauri's
-GTK and WebKit dependencies. The flake's `desktop` package provides a Linux build. macOS signing
-and notarization settings are in `desktop/.env.example`; Windows packaging uses the Tauri build
-from a Windows environment. Packaging is not a published release channel.
+Packaging requires `cargo install tauri-cli`, plus GTK and WebKit libraries on Linux (the Nix flake's
+`desktop` package builds Linux directly). macOS signing and notarization env vars are documented in
+`desktop/.env.example`; Windows packaging runs from a Windows machine.
 
-The desktop app shares `anastroctl`'s client file and device key. If you are already signed in
-with the CLI, select that cluster in the app. Otherwise, open a link: a sign-in link from a
-signed-in browser or device, an invite or a recovery link. The app handles `anastro://enroll` links,
-redeems the link for its own key, and saves the cluster in its client file.
+The desktop app shares `anastroctl`'s client file and device key—if you're already signed in via the
+CLI, just pick your cluster. Otherwise, open an enrollment link (invite, recovery, or device
+sign-in link): the app handles `anastro://enroll`, registers its own device key, and saves the
+cluster.
 
-The desktop app is also an MCP server for clients such as Claude Code: point them at its
-binary with `mcp serve` (see [MCP server](/using/mcp/#from-the-desktop-app)).
-
-Linking your GitHub account or connecting a [connector](/using/connectors/) opens the provider's
-page. On macOS and iPhone it opens in a sign-in sheet that only the app receives the result from,
-with the browser's existing sign-ins; on Windows and Linux it opens in the browser and comes back to
-the app through an `anastro://` link, which carries nothing a provider sent.
-
-Native notifications can open the thread that finished, failed or needs input. Enable them in
-**Settings → Notifications**. The desktop tray also shows cluster connection and waiting work.
+- **Built-in MCP server:** point local MCP clients at the desktop binary with `mcp serve`
+  ([From the desktop app](/using/mcp/#from-the-desktop-app)).
+- **OAuth sign-ins:** linking GitHub or an OAuth [connector](/using/connectors/) opens a native
+  sign-in sheet on macOS and iPhone (reusing your existing browser sessions), or your system browser
+  with an `anastro://` return link on Windows and Linux.
+- **Notifications and tray:** enable native notifications in **Settings → Notifications** to jump
+  straight to threads that finish, fail, or need input. The tray icon shows connection status and
+  waiting threads.
 
 ## Pair an iPhone
 
-Build and install the iOS app using Xcode and the Tauri CLI:
+Build and install the iOS app with Xcode, `tauri-cli`, and your own Apple Developer signing setup
+(the bundle embeds the UI, so no dev server is needed after installation):
 
 ```sh
-just ios                 # development in a simulator
-just ios build           # build the bundled app
+just ios         # run in the iOS Simulator
+just ios build   # build the bundled app
 ```
 
-The build bundles the UI. An installed app does not need a Mac or development server to launch.
-Signing and installation require your own Apple development setup.
+1. On a signed-in computer, open **Settings → Devices → Connect a device**, or run:
 
-1. On a signed-in computer, open **Settings → Devices → Connect a device**.
-2. In the iPhone app's welcome screen, scan the QR code, or open the pairing link on the phone.
-3. Wait for enrollment. The phone creates its own device key and stores it in the iOS Keychain.
+   ```sh
+   anastroctl account device connect-phone --name "My iPhone"
+   ```
 
-You can also generate a code from the CLI:
+2. On the iPhone welcome screen, scan the QR code or open the pairing link.
+3. The phone generates its own device key in the iOS Keychain and finishes enrollment.
 
-```sh
-anastroctl account device connect-phone --name "My iPhone"
-```
+Pairing links expire after 10 minutes and can only enroll that device key—treat them like a sign-in
+credential. Browser pairing requires a configured relay, and the phone must be able to reach either
+that relay or a node directly. Revoke a phone anytime in **Settings → Devices** or with
+`anastroctl account device revoke <device>`.
 
-The pairing credential lasts ten minutes and can only enroll the app's device key. Treat the
-code or link as a sign-in credential. The browser pairing dialog requires a configured relay. The phone must be able to reach
-that relay or a node's direct address; the link does not create a network path. Revoke the phone from **Devices** or
-with `anastroctl account device revoke <device>`.
+## iPhone push notifications
 
-## Notifications on the iPhone
+Your cluster can push notifications to your iPhone—even when the app is closed—whenever a thread
+needs approval, asks a question, finishes, fails, or hits a usage limit. Tapping a notification
+opens that thread, and the app badge shows how many threads are waiting on you. (Nothing fires while
+the app is in the foreground.)
 
-The cluster notifies your phone when one of your threads needs your approval or an answer,
-fails, finishes, or reaches its usage limit, with the app running or not. Tapping a
-notification opens its thread. The app's icon shows how many threads are waiting on you.
-Nothing is shown while the app is in front, where the UI tells you itself.
+The app prompts for notification permission once connected. To check or test later, open **Settings
+→ Notifications → This phone** (or run `anastroctl account device test-push`):
 
-The app asks to notify once it has connected. To check or change it later, open
-**Settings → Notifications → This phone**:
+- **Turn on notifications** re-prompts if you haven't chosen yet.
+- **Open iOS Settings** appears if notifications are disabled for Anastro.
+- **Send a test notification** pings your phones and shows Apple's response.
 
-- **Turn on notifications** asks again if you haven't answered yet.
-- **Open iOS Settings** appears once notifications are turned off for Anastro: allow them there
-  and come back.
-- **Send a test notification** sends one to each of your phones and says what Apple made of it.
+Cluster setup: configure [`[push.apns]`](/reference/configuration/#pushapns) with your Apple
+Developer team ID, key ID, app bundle ID, and store the `.p8` key via
+`anastroctl cluster bundle set push/apns_key < AuthKey_XXXX.p8`. The iOS app must be signed with
+that same team and bundle ID.
 
-The cluster needs an APNs key to notify anyone: [`[push.apns]`](/reference/configuration/#pushapns)
-with your Apple Developer team, the key's ID, the app's bundle ID and the `.p8` key as a secret
-(`anastroctl cluster bundle set push/apns_key < AuthKey_XXXX.p8`). The app must be signed with
-that team and bundle ID. `anastroctl account device test-push` sends the same test from a
-terminal.
+## Small-screen layout
 
-## Work on a small screen
+On iPhone, the sidebar becomes a slide-out drawer and the right panel opens as a full-width sheet,
+with touch-friendly controls for thread menus, approvals, and model selection. Returning from
+another app reconnects in place without losing your view; if iOS reclaims the web process, the app
+reloads and re-authenticates automatically.
 
-The sidebar becomes a drawer and the right panel becomes a full-width sheet. Thread menus,
-approvals and model selection have touch controls. After you return from another app, Anastro
-reconnects while preserving the page and open controls. If iOS discards the web process, the app
-reloads the UI and signs it in again.
+## Next
 
-See the [web UI guide](/using/web-ui/) for the panels and [Threads](/using/threads/) for daily work.
+- [The web UI](/using/web-ui/): panels, tabs, and keyboard shortcuts.
+- [Threads](/using/threads/): daily work with agents.

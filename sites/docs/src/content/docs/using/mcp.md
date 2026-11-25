@@ -1,24 +1,24 @@
 ---
 title: MCP server
-description: Use Anastro's projects, threads and machines from an MCP client such as Claude Code or Cursor, through anastroctl.
+description: Drive Anastro's projects, threads, and machines from an MCP client like Claude Code or Cursor.
 sidebar:
-  order: 10
+  order: 11
 ---
 
-Anastro is an MCP server: an MCP client on your computer, such as Claude Code, Cursor or a desktop
-app, can use your projects, threads and machines as tools. This page is about clients using
-Anastro. To give Anastro's threads tools from other MCP servers, see [Connectors](/using/connectors/).
+Anastro can act as a local MCP server so tools like Claude Code, Cursor, or other desktop clients
+can inspect projects, create threads, send messages, and drive machines. To give Anastro's own
+threads access to external MCP servers instead, see [Connectors](/using/connectors/).
 
-## Add it to a client
+## Connect a client
 
-The client launches `anastroctl mcp serve`, which speaks MCP on stdin and stdout and reaches the
-cluster over iroh as this device. Sign the device in first with `anastroctl login`.
+Your MCP client runs `anastroctl mcp serve`, which speaks MCP over stdio and connects to your
+cluster over iroh as your enrolled device (sign in first with `anastroctl login`).
 
 ```sh
 claude mcp add anastro -- anastroctl mcp serve
 ```
 
-Clients configured with JSON take the same command:
+For clients configured via JSON:
 
 ```json
 {
@@ -28,16 +28,16 @@ Clients configured with JSON take the same command:
 }
 ```
 
-With several clusters, choose one with `--context`, or `ANASTRO_CONTEXT` in the client's
-environment.
+If you have multiple clusters in your client file, pick one with `--context` or `ANASTRO_CONTEXT`.
 
 ### From the desktop app
 
-Without `anastroctl`, point the client at the [desktop app](/using/apps/)'s binary instead:
-`mcp serve` runs the same server, with no window, as the device the app signs in as and the
-cluster it last showed (or `ANASTRO_CONTEXT`). On macOS:
+If you have the [desktop app](/using/apps/) installed instead of `anastroctl`, point your MCP client
+at the app binary with `mcp serve`—it runs headless using the app's enrolled device and last-selected
+cluster (or `ANASTRO_CONTEXT`):
 
 ```sh
+# macOS
 claude mcp add anastro -- /Applications/Anastro.app/Contents/MacOS/anastro mcp serve
 ```
 
@@ -52,24 +52,23 @@ claude mcp add anastro -- /Applications/Anastro.app/Contents/MacOS/anastro mcp s
 }
 ```
 
-On Linux and Windows, use the installed `anastro` binary's path. If the app isn't signed in to a
-cluster, the command prints why and exits, and the client shows the server as failed.
+On Linux and Windows, use the path to your installed `anastro` executable. If the app isn't signed
+into a cluster yet, the command prints why and exits.
 
-## What it can do
+## What clients can do
 
-- The tools are the API's project, thread and machine operations: `get_project`,
-  `list_threads`, `create_thread`, `send_message`, `create_machine` and others.
-- Each call is a request by your device, checked against your current roles and audited like any
-  other.
-- A tool call never counts as your device's own request for sensitive actions, which are refused,
-  and a client can't make credentials such as tokens or devices.
+- Exposes Anastro's project, thread, and machine operations (`get_project`, `list_threads`,
+  `create_thread`, `send_message`, `create_machine`, and more).
+- Every call runs with your current roles and is recorded in the audit log as `via mcp`.
+- MCP calls are never trusted for sensitive actions (like approving devices or revealing secrets)
+  and cannot mint tokens or keys.
 
 ## Hosted clients
 
-Hosted clients, such as connectors on claude.ai or ChatGPT, can't use Anastro yet. They need a
-public HTTPS endpoint, which is planned as an option. See [Limitations](/reference/limitations/).
+Cloud-hosted MCP clients (like claude.ai or ChatGPT connectors) aren't supported yet because
+Anastro has no public HTTPS API endpoint. See [Known limitations](/reference/limitations/).
 
 ## Next
 
-- [Connectors](/using/connectors/): tools from Linear, Sentry and other MCP servers, for threads.
-- [CLI](/using/cli/): signing in a device and choosing a context.
+- [Connectors](/using/connectors/): bring external MCP servers into Anastro threads.
+- [The CLI](/using/cli/): enroll a device and manage cluster contexts.

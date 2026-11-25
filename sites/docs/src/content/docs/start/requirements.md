@@ -1,59 +1,60 @@
 ---
 title: Requirements
-description: The hardware, network and tools you need to install an Anastro node.
+description: Hardware, network, and workstation tools needed to install an Anastro node.
 sidebar:
   order: 3
 ---
 
 ## Nodes
 
-Each node is a whole machine (bare metal, or a VM) that Anastro takes over. Its install disk is
-erased.
+Each Linux node is a dedicated machine (bare metal or VM) that Anastro owns completely. Its install
+disk is wiped during installation.
 
 | | Requirement |
 |---|---|
-| Architecture | x86_64 or aarch64 |
-| Firmware | UEFI. Secure Boot with your own keys is required for production; explicit development images can run without it |
-| TPM | TPM 2.0. The node's data partition is encrypted with a key sealed to it; a machine without a TPM can't be installed |
-| Virtualization | `/dev/kvm`, for a node that runs machines (the `worker` role). In a VM, turn on nested virtualization |
-| Memory | Enough for Postgres, the control plane and the machines you want to run. A worker's machine cap plus Postgres's share must leave at least 2 GiB for the OS |
-| Disks | One install disk. For a node that runs machines, a second disk for their files is recommended, and required on multi-node clusters |
-| Network | A LAN address that your workstation can reach over UDP (port 7444), or a relay it can reach |
+| Architecture | `x86_64` or `aarch64` |
+| Firmware | UEFI. Production requires Secure Boot with your own keys; unsigned dev images can run without it |
+| TPM | TPM 2.0. The node seals its `/var` disk encryption key to the TPM—install fails without one |
+| Virtualization | `/dev/kvm` on any node with the `worker` role (enable nested virtualization in VMs) |
+| Memory | Enough for Postgres, the control plane, and your machines, leaving at least 2 GiB for the OS |
+| Disks | One install disk. A second disk for machine files is recommended for workers, and required on multi-node converged nodes |
+| Network | A LAN address reachable from your workstation over UDP 7444, or a reachable relay |
 
-A virtual machine works well for a first try: in Proxmox, for example, use OVMF (UEFI), add a TPM
-state disk, and set the CPU type to `host` so the node gets `/dev/kvm`.
+A VM is a great way to try Anastro first. In Proxmox, for instance, use OVMF (UEFI), attach a TPM
+state disk, and set the CPU type to `host` so `/dev/kvm` is exposed.
 
-Clusters have 1, 3 or 5 control-plane nodes; even numbers are refused. You can add worker-only
-nodes to any of them. Dedicated Apple Silicon macOS workers use a separate nix-darwin module
-and Tart VMs, rather than the node OS image. Linux GPU and USB-controller assignments require
-dedicated workers with IOMMU isolation and devices already bound to VFIO.
-See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
+Clusters need **1, 3, or 5** control-plane nodes; even counts are rejected. You can attach
+worker-only nodes to any cluster size:
+
+- **macOS workers** run on dedicated Apple Silicon machines using a separate `nix-darwin` module and
+  Tart VMs instead of the Linux node image.
+- **GPU and USB passthrough** requires dedicated Linux workers with IOMMU enabled and devices bound
+  to VFIO. See [Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities).
 
 ## Your workstation
 
-- **Nix**, with flakes, to build the node image. Building needs a Linux builder for the node's
-  architecture: on macOS, nix-darwin's `nix.linux-builder` builds aarch64 images; build x86_64
-  images on an x86_64 Linux machine.
-- **anastroctl**, the CLI, built from the repository (see the [quickstart](/start/quickstart/)).
-  It runs on macOS and Linux.
-- **git**, for the config repository.
+- **Nix** with flakes enabled, to build the node image. You need a Linux builder matching your
+  nodes' architecture: on macOS, `nix-darwin`'s `nix.linux-builder` builds `aarch64` images; build
+  `x86_64` images on an `x86_64` Linux machine.
+- **`anastroctl`**, built from this repository (see the [quickstart](/start/quickstart/)). Runs on
+  macOS and Linux.
+- **`git`**, for your cluster's config repo.
 
-## Optional
+## Optional services
 
-| For | You need |
+| If you want | You'll need |
 |---|---|
-| Backups | An S3-compatible bucket, such as Cloudflare R2 |
-| Workspaces that survive losing a node | An S3-compatible bucket for workspaces (a single node can keep them on its own disk) |
-| Models | A ChatGPT or Claude subscription, or an OpenAI or Anthropic API key |
-| Git access for agents | A GitHub App you create for the cluster |
+| Backups | An S3-compatible bucket (such as Cloudflare R2) |
+| Workspaces that survive node loss | An S3-compatible bucket (a single node can use its own disk, or a multi-node cluster can run built-in Garage) |
+| Model access | A ChatGPT, Claude, or Antigravity plan, or an OpenAI / Anthropic API key |
+| Git access inside machines | A GitHub App created for the cluster |
 | Project secrets | A 1Password service account |
 
 :::note[Not yet]
-Nodes don't serve the web UI to other machines yet: you open it with `anastroctl ui` from a
-workstation or the desktop app. The optional Cloudflare Tunnel carries GitHub's webhooks and
-relays, not the UI.
+Nodes don't serve the web UI over public HTTPS. Open it with `anastroctl ui` or the desktop app.
+The optional Cloudflare Tunnel only handles GitHub webhooks, OAuth redirects, and relays.
 :::
 
 ## Next
 
-[Quickstart](/start/quickstart/): install a single node.
+[Quickstart](/start/quickstart/): install your first node.

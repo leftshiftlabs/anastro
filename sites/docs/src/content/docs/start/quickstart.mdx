@@ -7,20 +7,20 @@ sidebar:
 
 import { Steps } from "@astrojs/starlight/components";
 
-This guide installs Anastro on one machine that runs everything: the control plane, Postgres and
-the microVMs agents work in. It takes about an hour, most of it building the image. Check the
-[requirements](/start/requirements/) first.
+This guide installs a single converged node—control plane, Postgres, and microVMs on one box. Plan
+on about an hour, most of it spent building the Nix image. Check
+[Requirements](/start/requirements/) before starting.
 
-:::tip[Just want to look around?]
-Contributors can run a whole cluster in local VMs with one command. See
+:::tip[Just kicking the tires?]
+Contributors can spin up a full local cluster in VMs or containers with one command. See
 [Local clusters](/contributing/local-clusters/).
 :::
 
-## 1. Build the tools
+## 1. Build the tools and installer
 
 <Steps>
 
-1. Clone the repository and enter its dev shell:
+1. Clone the repo and enter the dev shell:
 
    ```sh
    git clone https://github.com/leftshiftlabs/anastro
@@ -28,78 +28,75 @@ Contributors can run a whole cluster in local VMs with one command. See
    nix develop
    ```
 
-2. Build `anastroctl` and put it on your `PATH`:
+2. Install `anastroctl` onto your `PATH`:
 
    ```sh
    cargo install --path crates/anastroctl
    ```
 
-3. Build and sign a production installer following [Build images](/operate/build-images/).
-   Production builds require your public Secure Boot keys and an external signing step.
-   The ISO boots from a USB stick or a server's virtual media.
+3. Build the installer image.
 
-   For a local VM experiment only, build the explicitly unsigned development installer:
+   For production, follow [Build images](/operate/build-images/) to build and sign an installer
+   with your own Secure Boot keys.
+
+   For a quick unsigned local VM test only, build the development ISO:
 
    ```sh
    nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso
    # Use dev-node-aarch64 for an ARM node.
    ```
 
-   The result is in `./result`. A development image needs `secure_boot = false` under
-   `[node.boot]` in the node config below. It cannot become a production upgrade release.
+   The ISO lands in `./result`. Development images require `secure_boot = false` in the node config
+   below and can never be promoted to production upgrades.
 
 </Steps>
 
-## 2. Write the cluster's config
-
-A cluster is described by a config repository: `anastroctl cluster init` writes a single-node one.
+## 2. Initialize the config repo
 
 <Steps>
 
-1. Create the repository, with `--cidr` set to the LAN the node is on:
+1. Generate a single-node config repo, passing the LAN CIDR your node lives on:
 
    ```sh
    anastroctl cluster init ~/my-cluster --cidr 10.10.0.0/24
    cd ~/my-cluster && git init
    ```
 
-   This writes `anastro.toml`, `nodes/node1.toml`, and `secrets.age`, the encrypted secrets
-   bundle. The config gets your operator key and your age recipient, both created in
-   `~/.config/anastro/` the first time, and a random cluster ID. The bundle gets the cluster's
-   own secrets (database passwords, encryption keys, the recovery key). Then the result is
-   validated. Each file's first line (`#:schema https://anastro.dev/schema/…`) gives editors with
-   [Taplo](https://taplo.tamasfe.dev) or Even Better TOML completion and validation for it.
+   This creates `anastro.toml`, `nodes/node1.toml`, and an encrypted `secrets.age` bundle (database
+   passwords, encryption keys, and the admin recovery key). On first run it also creates your
+   operator key and age identity in `~/.config/anastro/`, wires them into the config, and validates
+   the repo. The `#:schema` header on each TOML file gives editors with
+   [Taplo](https://taplo.tamasfe.dev) or Even Better TOML instant autocomplete and validation.
 
-2. If you built the development installer, add this to `nodes/node1.toml`:
+2. If you built the unsigned development ISO, add this to `nodes/node1.toml`:
 
    ```toml
    [node.boot]
    secure_boot = false
    ```
 
-   Production nodes keep the default `true` and use the signed installer.
+   Production nodes keep the default (`true`).
 
 </Steps>
 
-Keep `~/.config/anastro/` safe and backed up: the operator key controls the cluster, and the age
-identity is the only way to open `secrets.age`.
+Back up `~/.config/anastro/` somewhere safe: your operator key controls the cluster, and your age
+identity is the only key that can decrypt `secrets.age`.
 
 ## 3. Install the node
 
 <Steps>
 
-1. Boot the node from the installer. It starts in **maintenance mode** and prints a ticket, a
-   line like `<endpoint id>@<address>`, on its console, with a QR code of it.
+1. Boot the machine from the installer. It comes up in **maintenance mode** and prints a ticket
+   (`<endpoint id>@<address>`) plus a QR code on its console.
 
-2. Ask the node what it has. This lists its disks and network interfaces:
+2. Inspect its hardware to get disk IDs and MAC addresses:
 
    ```sh
    anastroctl node inspect <ticket>
    ```
 
-3. In `nodes/node1.toml`, set `install_disk` to the disk to install to, by its
-   `/dev/disk/by-id/…` path. To give the node a fixed address, add an interface; otherwise it
-   uses DHCP.
+3. Edit `nodes/node1.toml` to set `install_disk` to your target `/dev/disk/by-id/…` path. To assign
+   a static IP instead of DHCP, add an interface block:
 
    ```toml
    [[node.network.interfaces]]
@@ -110,9 +107,8 @@ identity is the only way to open `secrets.age`.
    dns       = ["10.10.0.1"]
    ```
 
-4. Hand the node its first config. It installs itself to `install_disk`, encrypts its data
-   partition with a key sealed to its TPM, and reboots into the installed system. Remove the
-   installer once it has.
+4. Push the first config. The node installs itself to `install_disk`, seals its `/var` encryption
+   key to the TPM, and reboots into the installed OS (remove the installer media afterward):
 
    ```sh
    anastroctl cluster apply -n node1 --maintenance <ticket>
@@ -120,15 +116,14 @@ identity is the only way to open `secrets.age`.
 
 </Steps>
 
-Anyone who can reach a node in maintenance mode can claim it this way, so keep new machines on a
-network you control until they're installed.
+Anyone who can reach a node in maintenance mode can claim it, so keep fresh machines on a trusted
+network until they're installed.
 
 ## 4. Bring the cluster up
 
 <Steps>
 
-1. Tell `anastroctl` where the node is. `apply --maintenance` printed an entry for the node;
-   put it in `~/.config/anastro/config.toml`, which looks like this:
+1. Add the node entry that `apply --maintenance` printed to `~/.config/anastro/config.toml`:
 
    ```toml
    current = "test"
@@ -139,13 +134,13 @@ network you control until they're installed.
    ]
    ```
 
-2. Send the node its secrets and wait until everything is running:
+2. Unseal the node with its secrets and wait for all services to start:
 
    ```sh
    anastroctl cluster bootstrap
    ```
 
-3. Check on it. `--as-operator` connects with your operator key, which every node trusts:
+3. Verify the node is healthy (`--as-operator` authenticates with your operator key):
 
    ```sh
    anastroctl --as-operator node status
@@ -155,9 +150,8 @@ network you control until they're installed.
 
 ## 5. Sign in and start a thread
 
-`anastroctl cluster bootstrap` names the device that ran it as the first admin through the
-operator-authenticated node API. The cluster accepts that device only while it has no users.
-Running bootstrap again does not replace an existing admin.
+When a cluster has no users yet, `anastroctl cluster bootstrap` automatically enrolls the device
+you ran it from as the first admin. Re-running bootstrap later won't replace an existing admin.
 
 <Steps>
 
@@ -167,35 +161,31 @@ Running bootstrap again does not replace an existing admin.
    anastroctl ui
    ```
 
-   It opens signed in as this device. Run it again whenever you want the UI; there's no
-   separate browser sign-in.
-
-2. Link a model account to your org. A ChatGPT plan links with a one-time code; OpenAI and
-   Anthropic API keys are read from a prompt. A Claude subscription takes a `claude setup-token`
-   token in **Settings → Inference**:
+2. Link a model account for your org. ChatGPT (`codex`) uses a one-time device code; OpenAI and
+   Anthropic API keys prompt for the key; Claude subscriptions take a `claude setup-token` token in
+   **Settings → Inference** (or via CLI):
 
    ```sh
    anastroctl inference account add codex
    ```
 
-3. Start a one-off thread, or create a project for related work:
+3. Start a one-off thread, or create a project for ongoing work:
 
    ```sh
    anastroctl thread create --one-off "Help me explore this cluster"
-   # Or group work in a project:
+   # Or group related work in a project:
    anastroctl project create demo
    anastroctl thread create --project demo "Write a hello world web server in Go and run it"
    ```
 
-   The agent creates a machine, works in it, and asks before running commands in supervised
-   mode. Follow along in the UI.
+   The agent spins up a machine and gets to work, pausing for approval before commands in
+   supervised mode. Follow along in the UI.
 
 </Steps>
 
 ## Next steps
 
-- [Threads](/using/threads/): steering, approvals, rollback and forks.
-- [Machines](/using/machines/) and [environments](/using/environments/): give machines the tools
-  your project needs.
-- [Backups](/operate/backups/): turn them on before you keep anything important.
-- [Overview](/operate/overview/): grow to three nodes for high availability.
+- [Threads](/using/threads/): steering, approvals, rollback, and forks.
+- [Machines](/using/machines/) and [Environments](/using/environments/): give machines the tools your project needs.
+- [Backups](/operate/backups/): set these up before putting real work on the cluster.
+- [Cluster overview](/operate/overview/): scale up to three nodes for high availability.

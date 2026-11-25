@@ -1,63 +1,63 @@
 ---
 title: Environments
-description: What a machine boots with, how to add tools with Nix, and the workspace settings in .dwfs.toml.
+description: What Linux machines ship with, how to add tools via Nix, project defaults, and workspace settings in .dwfs.toml.
 sidebar:
   order: 4
 ---
 
-Linux machines boot a base image with common developer tools. You add more in two ways: install
-them inside the machine with Nix, or boot the machine from a **Nix environment** that already has
-them. A `.dwfs.toml` file in the workspace then says what to keep out of snapshots, what to
-rebuild and what to run at boot.
+Linux machines boot a read-only base image packed with common developer tools. When a project needs
+more, you can install packages ad hoc with Nix inside the machine, or build a reusable **Nix guest
+environment** so every machine boots ready to go. A `.dwfs.toml` file in your repo controls
+snapshot exclusions, rebuild hooks, background services, and declared secrets.
 
-macOS machines use a separately provisioned Tart image. Their command user and workspace path
-differ from Linux; see [Machines](/using/machines/).
+macOS machines boot a separately provisioned Tart image—see [Machines](/using/machines/) for their
+user and workspace path differences.
 
 ## The base image
 
-The base image is a read-only Linux root with:
+The Linux base image includes:
 
-- `bash`, coreutils, `findutils`, `diffutils`, `grep`, `sed`, `gawk`, `tar`, `gzip`, `xz`, `less`,
-  `procps`, `which` and `ncurses`
-- `git`, `git-lfs`, brokered `gh`, Chromium, `curl` and `wget`, with CA certificates
-- `python3` and `uv`, `node` and `npm`, `gcc`, `make` and `pkg-config`
-- `ripgrep`, `fd`, `jq`, `sqlite3`, `tree`, `file`, `patch`, `zip`, `unzip`, `zstd`, `bzip2` and
-  `rsync`
-- `ssh`, `nc`, `dig`, `ip`, `ss`, `lsof`, util-linux (`mount`, `lsblk`), `tmux`, `vim` and
-  `nano`
-- Nix, single-user, with flakes on and `https://cache.nixos.org` as its cache
-- `git-credential-anastro` ([GitHub](/using/github/)) and `anastro-secret` ([Secrets](/using/secrets/))
+- **Core shell and utilities:** `bash`, coreutils, `findutils`, `diffutils`, `grep`, `sed`, `gawk`,
+  `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `zip`, `unzip`, `rsync`, `patch`, `file`, `tree`, `less`,
+  `procps`, `which`, `ncurses`, `util-linux` (`mount`, `lsblk`)
+- **Developer & search tools:** `git`, `git-lfs`, brokered `gh`, Chromium, `curl`, `wget`, CA
+  certificates, `ripgrep`, `fd`, `jq`, `sqlite3`, `tmux`, `vim`, `nano`
+- **Runtimes & build tools:** `python3`, `uv`, `node`, `npm`, `gcc`, `make`, `pkg-config`
+- **Networking:** `ssh`, `nc`, `dig`, `ip`, `ss`, `lsof`
+- **Nix:** single-user Nix with flakes enabled and `https://cache.nixos.org` configured
+- **Anastro helpers:** `git-credential-anastro` ([GitHub](/using/github/)) and `anastro-secret`
+  ([Secrets](/using/secrets/))
 
-There's no system-wide `pip`. Use uv: `uv venv && uv pip install <pkg>`, or
-`uv run --with <pkg> <cmd>`. uv uses its own Python, so prebuilt wheels work. Prebuilt Linux
-binaries (from a release page, npm or a wheel) run as they are: the image has
-[nix-ld](https://github.com/nix-community/nix-ld) with common libraries.
+There is no system-wide `pip`—use `uv` instead (`uv venv && uv pip install <pkg>`, or
+`uv run --with <pkg> <cmd>`). Prebuilt wheels and standard Linux binaries (from npm, GitHub
+releases, or wheels) work out of the box thanks to
+[nix-ld](https://github.com/nix-community/nix-ld).
 
-Commands run as root in `/workspace`. Changes outside the workspace go to the machine's own disk:
-they survive restarts and spin-downs, but they aren't in snapshots.
+Commands run as `root` in `/workspace`. Anything installed outside `/workspace` lives on the
+machine's own disk—it survives local restarts and spin-downs, but isn't captured in snapshots.
 
 ## Install tools inside a machine
 
-Every machine has Nix, so you or the agent can add packages on the spot:
+Because every Linux machine includes Nix (with its built-in `nixpkgs` already cached locally), you
+or an agent can install tools on the fly:
 
 ```sh
-nix profile install nixpkgs#go          # stays installed across restarts
-nix shell nixpkgs#rustc -c rustc -V     # just for one command
-nix develop                             # a flake's dev shell, from the workspace
+nix profile install nixpkgs#go          # persists across local restarts
+nix shell nixpkgs#rustc -c rustc -V     # one-off command
+nix develop                             # enter the workspace flake's dev shell
 nix-shell -p jq
 ```
 
-What Nix installs lives on the machine's disk, not in the workspace, so a rollback or fork doesn't
-bring it back. `nixpkgs` is the nixpkgs the image was built from, already in the image, so it
-isn't downloaded.
+Because Nix installs live on the machine's private disk rather than `/workspace`, they aren't
+replayed across rollbacks, forks, or graceful moves to another host.
 
 ## Boot from a Nix environment
 
-When every machine for a project should start with the same tools, build an environment: the base
-image with more packages in it. Anastro's flake provides `lib.guestEnvironment` for this.
+To make every machine for a project boot with the same toolchain already baked in, define a guest
+environment using `anastro.lib.guestEnvironment`:
 
 ```nix
-# flake.nix in a repository of your own
+# flake.nix in your own repository
 {
   inputs.anastro.url = "github:leftshiftlabs/anastro";
 
@@ -75,13 +75,13 @@ image with more packages in it. Anastro's flake provides `lib.guestEnvironment` 
 }
 ```
 
-Build it for the architecture of your cluster's hosts.
+Target the CPU architecture of your cluster's worker hosts.
 
-### Build it in CI and push it to a cache
+### Build in CI and push to a binary cache
 
-Hosts never build environments: they only fetch them, already built, from the binary caches your
-operator lists in `[machines.nix]` (see [Configuration](/reference/configuration/)), signed by a key
-the cluster trusts. So build each environment in CI and push it there:
+Worker hosts never build guest environments—they only fetch signed closures from the binary caches
+your operator configured in `[machines.nix]` ([Configuration](/reference/configuration/)). Build
+and push from CI:
 
 ```sh
 nix build .#python
@@ -89,53 +89,51 @@ nix store sign --key-file cache-key.sec --recursive ./result
 nix copy --to 's3://acme-nix-cache' ./result
 ```
 
-Ask your operator which cache to push to and which signing key the cluster trusts.
+Ask your operator which binary cache URL to push to and which signing key the cluster trusts.
 
-### Use it
+### Launch a machine with it
 
-In the web UI, pick **Nix flake** under **Environment** in **New machine** and enter the reference.
-From the CLI:
+In the web UI, choose **Nix flake** under **Environment** in **New machine**. From the CLI:
 
 ```sh
 anastroctl machine create --project <project> --nix github:acme/envs#python
 ```
 
-The agent's `machine_create` tool takes an environment too, so you can tell it which one to use.
+Agents can pass an environment to `machine_create` too—just tell them which flake to use.
 
-- A reference the host fetched within the last hour boots as it is. After that the host fetches it
-  again, so a branch that moved is picked up; if that fails, it boots the copy it has. Pin a commit
-  (`github:acme/envs/<rev>#python`) for the same environment every time.
-- A fetch that fails (not in a cache, an evaluation error) is the machine's error, retried with
-  backoff.
-- A reference into nixpkgs, such as `nixpkgs#python3`, is refused: it isn't a guest image. Leave
-  the environment unset and install the package inside the machine instead.
+- Hosts cache a fetched flake reference for an hour. After that they re-fetch so updated branches
+  are picked up (falling back to the cached copy if the fetch fails). Pin a commit
+  (`github:acme/envs/<rev>#python`) for strict reproducibility.
+- Fetch or evaluation errors surface on the machine and retry with backoff.
+- Plain package references like `nixpkgs#python3` are rejected because they aren't guest images;
+  use the base image and install single packages inside the machine instead.
 
 ## Project defaults
 
-A project owner can save the default environment and required worker capabilities on the
-**Machines** page, or through the CLI:
+Project owners can set a default environment and required worker capabilities on the **Machines**
+page or from the CLI:
 
 ```sh
 anastroctl project machine-defaults --project api --nix github:acme/envs#python
 anastroctl project machine-defaults --project ios --macos --capability xcode
-anastroctl project machine-defaults --project api               # show defaults
-anastroctl machine create --project api --base --no-capabilities # explicit override
+anastroctl project machine-defaults --project api                  # inspect current defaults
+anastroctl machine create --project api --base --no-capabilities   # override defaults
 ```
 
-UI, CLI and agent-created machines inherit omitted fields. Defaults apply to new machines;
-changing them does not rebuild existing machines. `--base` selects base Linux, and
-`--no-capabilities` clears required capabilities.
+New machines created from the UI, CLI, or an agent inherit any fields you don't specify. Changing
+defaults doesn't rebuild existing machines.
 
 ## Workspace settings
 
-A `.dwfs.toml` in the workspace root, committed with your code, configures the workspace:
+Drop a `.dwfs.toml` at your workspace root (and commit it with your repo) to configure snapshot
+exclusions, rebuild hooks, background services, and secrets:
 
 ```toml
 format = 1
 
 [exclude]
-add     = ["coverage/", "*.log"]   # keep these out of snapshots
-include = ["dist/"]                # snapshot a directory that's excluded by default
+add     = ["coverage/", "*.log"]   # keep out of snapshots
+include = ["dist/"]                # opt back into snapshotting a default-excluded path
 
 [[rebuild]]
 name    = "deps"
@@ -155,19 +153,19 @@ env  = "STRIPE_KEY"
 
 | Section | What it does |
 |---|---|
-| `[exclude]` | Excluded paths stay on the machine but aren't snapshotted. By default: `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/` and `DerivedData/`. |
-| `[[rebuild]]` | After each boot (create, resume, restore, rollback), runs the hook if its `when` files changed since it last succeeded. Commands wait for the hooks; terminals don't. |
-| `[[service]]` | Starts in the background after each boot, waits up to 2 minutes for its `ready` check (`tcp` or `http`), and restarts after either a successful or failed exit with bounded backoff. Linux logs go to `/var/log/anastro/<name>.log`; macOS logs go to `/Users/anastro/Library/Logs/anastro/<name>.log`. |
-| `[[secret]]` | Declares a secret the code needs ([Secrets](/using/secrets/)). |
+| `[exclude]` | Keeps regenerable files on disk but out of snapshots. Excluded by default: `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/`, and `DerivedData/`. |
+| `[[rebuild]]` | Runs after any boot (create, resume, restore, rollback) whenever a `when` file changed since the hook last succeeded. Commands wait for hooks to finish; terminals don't. |
+| `[[service]]` | Starts in the background after boot, waits up to 2 minutes for its `ready` check (`tcp` or `http`), and restarts with backoff if it exits. Logs go to `/var/log/anastro/<name>.log` on Linux and `/Users/anastro/Library/Logs/anastro/<name>.log` on macOS. |
+| `[[secret]]` | Declares a secret your project expects from 1Password ([Secrets](/using/secrets/)). |
 
-Because excluded directories aren't in snapshots, a restored or forked machine doesn't have them;
-a `[[rebuild]]` hook is how they come back.
+Because excluded paths aren't stored in snapshots, restored or forked machines won't have them until
+your `[[rebuild]]` hook recreates them.
 
 :::note[Not yet]
-Caching rebuilt directories between machines.
+Sharing cached rebuild directories across machines.
 :::
 
 ## Next
 
-- [Machines](/using/machines/): create and use them.
-- The full design: [Layers, exclusions and `.dwfs.toml`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#135-layers-exclusions-and-dwfstoml) in the spec.
+- [Machines](/using/machines/): create machines, run commands, and manage snapshots.
+- Full design: [Layers, exclusions and `.dwfs.toml`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#135-layers-exclusions-and-dwfstoml) in the spec.

@@ -1,143 +1,128 @@
 ---
 title: Recovery
-description: Replace a dead node, reset one, rebuild a cluster from backups, and recover a locked-out admin.
+description: Replace a failed node, reset a node, manage etcd members, rebuild a cluster from backups, and recover a locked-out admin.
 sidebar:
   order: 12
 ---
 
-This page covers bringing nodes and clusters back: replacing a node, resetting one, managing etcd
-members, rebuilding from backups, and recovering an admin who lost every device. It ends with what
-the cluster does on its own when things fail.
+Runbooks for replacing hardware, resetting nodes, disaster recovery from backups, and recovering
+admin access—plus a quick reference of how Anastro handles failures automatically.
 
 ## Replace a dead node
 
-In a 3- or 5-node cluster, a node with new hardware, or a new disk, rejoins under its old name.
+In a 3- or 5-node cluster, replacement hardware (or a fresh disk) rejoins under the same node name:
 
-1. If the old node won't come back, remove its etcd member so it stops counting towards quorum:
-
+1. If the dead node won't return, remove its `etcd` member so it stops counting toward quorum:
    ```sh
    anastroctl cluster etcd remove-member cp2 --as-operator
    ```
-
-2. Boot the new hardware from the installer, and read its ticket from the console.
-3. Update `nodes/cp2.toml` with its disk IDs and MAC address:
-
+2. Boot the replacement from the installer and read its maintenance ticket from the console.
+3. Inspect its hardware and update `nodes/cp2.toml` with the new disk IDs and MAC address:
    ```sh
    anastroctl node inspect <ticket>
    ```
-
-4. Give it its config:
-
+4. Install it:
    ```sh
    anastroctl cluster apply -n cp2 --maintenance <ticket>
    ```
-
-5. Replace cp2's entry in your client file with the one `apply` printed (it has a new endpoint ID),
-   then apply every node, so each one's config names the new endpoint:
-
+5. Update `cp2`'s entry in your client file with the new endpoint ID that `apply` printed, then
+   apply the cluster so peers learn the new ID:
    ```sh
    anastroctl cluster apply
    ```
 
-The new node gets its secrets from its peers, replaces its own etcd member if it's still listed,
-and copies the database from the Postgres leader. Watch it with `anastroctl node status --as-operator`.
+The replacement unseals automatically from its peers, rejoins `etcd`, and clones Postgres from the
+primary. Watch progress with `anastroctl node status --as-operator`.
 
-A single node can't be replaced this way: install it again and [restore](#lose-every-node).
+On a single-node cluster, reinstall and [restore from backups](#lose-every-node) instead.
 
 ## Reset a node
 
-`reset` makes a node forget its cluster and reboot into maintenance mode:
+`node reset` drains a node's machines, wipes its cluster state (config, secrets, `etcd`, Patroni,
+Postgres, `apid` state, and local object stores), and reboots it into maintenance mode:
 
 ```sh
-anastroctl node reset -n cp2              # say what it would erase
-anastroctl node reset -n cp2 --yes        # erase it
+anastroctl node reset -n cp2        # dry run: shows what will be erased
+anastroctl node reset -n cp2 --yes  # erase and reboot into maintenance mode
 ```
 
-It drains the node's machines first. It erases the node's config and secrets, its etcd, Patroni and
-Postgres data, what `apid` keeps, and `local` stores' objects. It keeps the node's key, so the node
-comes back as the same endpoint and prints its ticket. Bring it back with:
+By default, the node keeps its keypair (same endpoint ID) and ignores any attached `ANASTROCFG`
+disk until a config arrives over the network. Bring it back with:
 
 ```sh
 anastroctl cluster apply -n cp2 --maintenance <ticket>
-anastroctl cluster host uncordon cp2 --as-operator     # if it's a host
+anastroctl cluster host uncordon cp2 --as-operator   # if it's a worker
 ```
-
-In a 3- or 5-node cluster it rejoins like a replaced node. Until a config arrives over the network,
-it ignores any `ANASTROCFG` disk still attached.
 
 | Flag | Effect |
 |---|---|
-| `--yes` | Erase; without it, only report |
-| `--full` | Also destroy `/var`'s encryption key and the node's key: it comes back as a new machine, with a new endpoint ID |
-| `--force` | Reset even if the other etcd members would lose quorum, or the Postgres primary can't be handed off |
-| `--allow-stop` | Stop machines that can't move rather than hold the drain |
+| `--yes` | Actually perform the reset (omitting it is a dry run) |
+| `--full` | Also wipe `/var`'s LUKS key and the node's keypair (boots with a brand-new endpoint ID) |
+| `--force` | Proceed even if `etcd` would lose quorum or the Postgres primary can't hand off |
+| `--allow-stop` | Stop machines that can't live-move instead of blocking the drain |
 
-## etcd members
+## Manage `etcd` members
 
 ```sh
 anastroctl cluster etcd members --as-operator
 anastroctl cluster etcd remove-member <name> --as-operator
 ```
 
-`remove-member` refuses while that member's etcd still answers. A node that comes back with its etcd
-data gone joins as a new member on its own.
+`remove-member` refuses while that member's `etcd` still responds. Any node returning with empty
+`etcd` data rejoins automatically.
 
 ## Lose every node
 
-To rebuild a cluster from its backups you need the config repo, `secrets.age` with an identity for
-it, your operator key, and access to the backups bucket.
+To rebuild an entire cluster from backups, you need your config repo, `secrets.age` plus an age
+private key, an operator key, and access to the backups bucket.
 
-1. Install every node from the installer with `apply -n <node> --maintenance <ticket>`, with
-   `[backup] enabled = true` and the same `backup.store` in the config.
-2. Put the new endpoints in your client file.
-3. Bring the cluster up and restore into it:
-
+1. Install each replacement node with `anastroctl cluster apply -n <node> --maintenance <ticket>`,
+   keeping `[backup] enabled = true` and the original `backup.store` in `anastro.toml`. (If you
+   also lost your old operator key, put a new one in `cluster.operator_keys` before installing—each
+   fresh node trusts the key in its initial config.)
+2. Update your client file with the new node endpoint IDs.
+3. Bootstrap and restore:
    ```sh
    anastroctl cluster bootstrap --restore-from backups
    anastroctl cluster bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp1
    ```
 
-`bootstrap` first brings up an empty cluster, checks the store holds another database's base
-backups, then restores them on `-n <node>` (default: the first node in the client file), which leads
-the restored cluster. It waits for every node and takes a base backup. Worker-only nodes listed in the
-client file learn the new control-plane endpoints from the same `bootstrap`. You lose at most the WAL that wasn't archived
-yet, about a minute.
-
-If you lost the operator key too, put a new one in `cluster.operator_keys` before installing:
-a node's first config only has to be signed by a key it lists.
+`bootstrap` brings up an empty cluster, verifies the store contains valid backups, restores them on
+`-n <node>` (defaulting to the first node in your client file), clones the other control-plane
+nodes from it, updates any worker-only nodes in your client file, and takes a fresh base backup.
+Data loss is bounded to whatever WAL hadn't shipped yet—typically around a minute.
 
 ## A locked-out admin
 
-A cluster admin who lost every device can sign a new one in with the bundle's recovery key, from any
-machine with `secrets.age`, an identity for it and a client file naming the nodes:
+If a cluster admin loses every enrolled device, enroll a new one from any computer holding
+`secrets.age`, a matching age identity, and the client file:
 
 ```sh
-anastroctl cluster recover                    # the first admin
+anastroctl cluster recover                  # recover the first admin
 anastroctl cluster recover --user <admin>
 ```
 
-It reaches the cluster over iroh as the recovery key itself, which the nodes and relays admit only
-for this, signs the request with it, and enrolls the device it runs on for that admin. No node holds
-the key's private half. Other users are recovered by an admin with
-`anastroctl org member recover <user>`.
+`anastroctl` connects over iroh using the bundle's `auth/recovery_key` (which nodes never hold the
+private half of) and enrolls the current computer as that admin. For non-admin users, a cluster
+admin issues a recovery link with `anastroctl org member recover <user>`.
 
-## When things fail
+## How Anastro handles failures
 
-| Failure | What happens | Data lost |
+| Failure | What happens automatically | Data lost |
 |---|---|---|
-| A replica node dies | The cluster carries on | None |
-| The primary dies | Patroni fails over to a replica; clients reconnect | None |
-| 2 of 3 nodes die | etcd loses quorum; Postgres stops taking writes until a node returns | None |
-| An upgrade doesn't get healthy | The node falls back to the version before; the rollout stops | None |
-| The TPM won't open `/var` (new TPM, firmware or Secure Boot database change) | The node can't boot its data; reinstall it and it rejoins | None in HA; restore a single node |
-| The backups store is unreachable | WAL waits on disk; `WalArchiveStalled` after 5 minutes | None unless the disk fills |
-| A workload starves a converged node | The `workloads.slice` caps hold | None |
-| A host agent restarts | Machines keep running; the new agent adopts them | None |
-| A host loses the control plane | Machines keep running as they were; one that exits is started again | None |
-| The workspaces store is unreachable | Machines keep working; snapshots wait to upload | None while the host lives |
-| `keyd` is down | Mounted workspaces carry on; new mounts and moves fail; `KeyProviderUnavailable` | None |
-| The threads runtime crashes on a node | Another node picks up its threads | None |
-| Every node is lost | [Rebuild from backups](#lose-every-node) | About a minute of writes |
+| Replica node dies | Cluster keeps running | None |
+| Postgres primary dies | Patroni fails over to a replica; clients reconnect | None |
+| 2 of 3 control-plane nodes die | `etcd` loses quorum; Postgres pauses writes until a node returns | None |
+| Bad OS upgrade | Node rolls back to previous slot after 3 failed boots; rollout stops | None |
+| TPM won't unlock `/var` (hardware/firmware/dbx change) | Node can't boot data; reinstall and let it rejoin | None in HA; restore single node |
+| Backups bucket unreachable | WAL buffers on disk; `WalArchiveStalled` fires after 5 min | None unless disk fills |
+| Runaway workload on a converged node | Capped by `workloads.slice` | None |
+| `hostagent` restarts | Running microVMs keep going and are re-adopted | None |
+| Worker loses contact with control plane | Running machines continue; exited ones restart | None |
+| Workspaces store unreachable | Machines keep working; checkpoints queue locally | None while host survives |
+| `keyd` is down | Already-mounted workspaces keep running; new mounts/moves fail; `KeyProviderUnavailable` fires | None |
+| Agents sidecar crashes on a node | Another control-plane node picks up its threads | None |
+| Every node is destroyed | [Rebuild from backups](#lose-every-node) | ~1 minute of unarchived WAL |
 
 ## Next
 

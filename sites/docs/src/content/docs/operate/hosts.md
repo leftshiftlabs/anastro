@@ -1,15 +1,14 @@
 ---
 title: Hosts
-description: Run machines on converged and worker-only nodes, cap what they take, and drain or rebalance hosts without stopping machines.
+description: Configure Linux and Apple Silicon workers, assign GPU and USB capabilities, drain or rebalance hosts, and remove workers safely.
 sidebar:
   order: 9
 ---
 
-A **host** runs machines. Linux hosts use the `worker` role, either on a converged node that also
-runs the control plane, or on a worker-only node. Dedicated Apple Silicon hosts run macOS VMs
-through Tart. This page covers host setup, capabilities, draining and removal.
+A **host** runs agent machines. Linux hosts are cluster nodes with the `worker` role (either
+worker-only or converged with `controlplane`). Dedicated Apple Silicon Macs run macOS VMs via Tart.
 
-## Configure a host
+## Configure a Linux worker
 
 ```toml
 # nodes/w1.toml
@@ -19,169 +18,176 @@ roles        = ["worker"]              # or ["controlplane", "worker"]
 install_disk = "/dev/disk/by-id/nvme-…"
 
 [node.worker]
-max_cpu    = "90%"                     # a share, or a number of CPUs
-max_memory = "85%"                     # a share, or an amount such as "48GiB"
-vm_disk    = "/dev/disk/by-id/nvme-…"  # machines' disks and saved state
+max_cpu    = "90%"                     # percentage or CPU count
+max_memory = "85%"                     # percentage or size, e.g. "48GiB"
+vm_disk    = "/dev/disk/by-id/nvme-…"  # dedicated disk for machine disks and saved state
 taints     = ["gpu:dedicated"]         # optional
 ```
 
 | Key | Meaning |
 |---|---|
-| `max_cpu`, `max_memory` | What machines may use, together. They also cap `workloads.slice`, which machines run in. Unset, machines may use whatever Postgres and the OS's 2 GiB leave |
-| `vm_disk` | A disk for machines, formatted if it has no filesystem. Without it, machines use a file of half the node's disk. Required on converged nodes in multi-node clusters |
-| `taints` | Machines land here only if they tolerate every taint |
+| `max_cpu`, `max_memory` | Total cap for all machines on the host (also enforced on `workloads.slice`). Unset defaults to everything left after Postgres and 2 GiB for the OS. |
+| `vm_disk` | Dedicated disk for VM state (formatted if empty). Without it, machines share a disk image taking half the install disk. Required on multi-node converged nodes. |
+| `taints` | Only machines with matching tolerations schedule here. |
 
-The node must have `/dev/kvm`, and `max_memory` plus Postgres's share of memory must leave 2 GiB for
-the OS; the node refuses a config that breaks either. Changing `[node.worker]` applies live: the
-host agent restarts, and its machines keep running.
+Nodes refuse worker configs if `/dev/kvm` is missing or if `max_memory` plus Postgres leaves less
+than 2 GiB for the OS. Updates to `[node.worker]` apply live—`hostagent` restarts while existing
+machines keep running.
 
 ## Add a worker-only node
 
-1. Write `nodes/w1.toml` as above. Set `[node.iroh] relay_url` to one of the control-plane nodes'
-   relays, so the worker can reach the control plane when it can't connect directly.
-2. Boot it from the installer and run `anastroctl cluster apply -n w1 --maintenance <ticket>`.
-3. Add its printed entry to your client file, then apply every node:
-
+1. Write `nodes/w1.toml` as above, setting `[node.iroh] relay_url` to one of your control-plane
+   nodes' relays so the worker can always reach the control plane even without a direct UDP path.
+2. Boot it from the installer and install it:
+   ```sh
+   anastroctl cluster apply -n w1 --maintenance <ticket>
+   ```
+3. Paste the printed node entry into your client file, then apply the cluster so control-plane
+   nodes trust the new worker's endpoint:
    ```sh
    anastroctl cluster apply
    ```
+4. Confirm it registered with `anastroctl cluster host list`.
 
-   Each control-plane node's config names the workers' endpoints, which is how they accept the
-   worker. The worker's host agent then registers, and `anastroctl cluster host list` shows it.
-
-A worker-only node runs no Postgres or API and admits only your operator key: reach its node API
-with `--as-operator`, for example `anastroctl node status -n w1 --as-operator`.
+Worker-only nodes don't run Postgres or `apid` and accept only operator keys on their node API—pass
+`--as-operator` when querying them (e.g. `anastroctl node status -n w1 --as-operator`).
 
 ## Dedicated worker capabilities
 
-Machines can require named worker capabilities. The scheduler places them only on hosts that
-advertise every required capability. Projects can set [defaults](/using/environments/#project-defaults),
-and a machine can override them at creation.
+Machines can request named worker capabilities (`--capability xcode`, `gpu:cuda`, `usb:lab`), and
+the scheduler only places them on hosts advertising every requested capability. Projects can set
+[machine defaults](/using/environments/#project-defaults) that individual machines can override.
 
 ### Linux GPU and USB controllers
 
-Device assignments require a dedicated Linux worker, not a converged node. Enable IOMMU in the
-firmware and host, bind devices to `vfio-pci` before starting the host agent, and map each
-capability to its PCI sysfs path:
+PCI passthrough requires a **dedicated Linux worker** (not a converged node). Enable IOMMU in
+firmware and Linux, bind every device in the target IOMMU group to `vfio-pci` before `hostagent`
+starts, and map capabilities to their sysfs PCI paths:
 
 ```toml
 [node.worker.devices]
 "gpu:cuda" = "/sys/bus/pci/devices/0000:01:00.0"
-"usb:lab" = "/sys/bus/pci/devices/0000:02:00.0"
+"usb:lab"  = "/sys/bus/pci/devices/0000:02:00.0"
 ```
 
-Use paths discovered on your host, not these example addresses. Every member of an IOMMU group
-must be included and bound to VFIO. USB assigns a whole PCI controller; `/dev/bus/usb` device
-paths are refused. Devices stay reserved exclusively, including while a failed machine awaits
-retry. GPU requests require a Nix guest image with suitable drivers.
+Use your actual host PCI addresses. Notes:
 
-GPU and USB capabilities must come from `devices`, rather than merely being listed in
-`node.worker.capabilities`. Device-backed machines cannot live-move or save VM memory for a
-host restart. Test with the actual device and guest driver before relying on it.
+- GPU and USB capabilities must be declared under `[node.worker.devices]` (not just listed in
+  `node.worker.capabilities`).
+- USB passthrough assigns an entire PCI USB controller—individual `/dev/bus/usb` paths are refused.
+- Assigned devices stay reserved exclusively, even while a failed machine waits to retry.
+- GPU machines need a Nix guest image containing matching drivers.
+- Device-backed machines cannot live-move or save VM memory across host restarts.
 
 ### Apple Silicon macOS workers
 
-The flake exports `darwinModules.worker`, implemented in `nix/macos/worker.nix`. Configure
-`services.anastro-tart-worker` on a dedicated Apple Silicon host with:
+The Anastro flake exports `darwinModules.worker` (`nix/macos/worker.nix`). On a dedicated Apple
+Silicon Mac, configure `services.anastro-tart-worker` with:
 
-- the native `anastrod` package, a provisioned local Tart image and a node name;
-- a node key pinned in the cluster's signed config, and a `controlPlaneFile` containing a JSON
-  `ControlPlaneNode` array;
-- an SSH identity and pinned guest host key under alias `anastro-tart-guest`;
-- capabilities such as `xcode` or `ios-simulator`, matching the tools installed in the image.
+- The native `anastrod` package, a provisioned local Tart guest image, and a node name.
+- A node key pinned in the cluster's signed config, plus a `controlPlaneFile` JSON array of
+  `ControlPlaneNode` entries.
+- An SSH identity and pinned guest host key under alias `anastro-tart-guest`.
+- Capabilities matching the guest image (such as `xcode` or `ios-simulator`).
 
-Use `nix/macos/guest.nix` to provision the base image. It installs a root-owned workspace daemon,
-a non-admin command agent and git helpers. The worker requires Tart built with Softnet enabled
-and isolated networking; the module supplies that build. Unlike the Linux node appliance, this
-worker needs host and guest provisioning, including guest SSH for the VM control connection.
+Provision the base macOS guest image with `nix/macos/guest.nix` (which sets up the root-owned
+workspace daemon, non-admin command agent, and git helpers). The worker module supplies a Tart build
+with Softnet enabled for isolated networking. Unlike the Linux appliance, Mac workers require host
+and guest setup, including guest SSH for VM control.
 
-Workspaces mount through loopback NFS inside the guest. Shutdown checkpoints and hands over the
-workspace before stopping the VM; failed handovers keep the clone for recovery. Mac VMs do not
-support passthrough, live migration or saved VM memory. Native daemon and contract tests pass,
-but real Tart/Softnet boots, kernel NFS and FSEvents still need hardware verification. See the
-[integration notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/machine-lifecycle-validation.md).
+Workspaces mount inside macOS guests via loopback NFS; shutdown checkpoints and hands over the
+workspace before stopping the VM (preserving the clone on failure for recovery). Mac VMs do not
+support device passthrough, live migration, or saved VM memory. Some physical Tart/Softnet, kernel
+NFS, and FSEvents hardware checks are still pending—see the
+[lifecycle validation notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/machine-lifecycle-validation.md).
 
-## Where machines go
+## Scheduling and placement
 
-Of the hosts a machine fits on (its tolerations, and each host's caps), the scheduler prefers
-dedicated workers, then hosts that already have its environment, then the host with the most memory
-left. Converged nodes carry `controlplane:trusted-only` while the cluster has a dedicated worker;
-a machine lands on one only if it's created with `--toleration controlplane:trusted-only`.
+Among hosts that match a machine's capabilities, tolerations, and resource limits, the scheduler
+prefers:
 
-## Cordon, drain and rebalance
+1. Dedicated workers over converged nodes.
+2. Hosts that already have the machine's environment cached.
+3. The host with the most free memory.
+
+Whenever at least one dedicated worker exists, converged nodes automatically carry the
+`controlplane:trusted-only` taint; machines only schedule there with
+`--toleration controlplane:trusted-only`.
+
+## Cordon, drain, and rebalance
 
 ```sh
-anastroctl cluster host list                  # hosts, their state, and what their machines take
-anastroctl cluster host cordon w1             # no new machine lands on w1
+anastroctl cluster host list        # hosts, status, and resource usage
+anastroctl cluster host cordon w1   # stop placing new machines on w1
 anastroctl cluster host uncordon w1
-anastroctl cluster host drain w1              # cordon, then move every machine off, live
-anastroctl cluster host rebalance             # even out hosts with live moves
+anastroctl cluster host drain w1    # cordon and live-move all machines off w1
+anastroctl cluster host rebalance   # spread running machines evenly with live moves
 ```
 
-A **drain** keeps each machine running on the host until another host has room for it, then
-live-moves it there, a few at a time. A machine that can't live-move holds the drain; nothing is
-stopped unless you allow it.
+By default, `drain` live-moves machines off the host a few at a time without interrupting them. If a
+machine cannot live-move, the drain waits rather than stopping it unless you pass a flag:
 
-| Flag | Effect |
+| Flag | Behavior |
 |---|---|
-| `--graceful` | Move machines by checkpointing, stopping and starting them elsewhere |
-| `--allow-stop` | A machine that can't live-move moves gracefully; one no host has room for is stopped, and resumes on next use |
-| `--no-wait` | Return once the moves are asked for |
-| `--timeout <seconds>` | How long to wait (default 1800) |
+| `--graceful` | Checkpoint, stop, and cold-boot machines on another host instead of live-moving |
+| `--allow-stop` | Move non-migratable machines gracefully; stop machines that don't fit anywhere (they resume on next use) |
+| `--no-wait` | Trigger moves and return immediately |
+| `--timeout <seconds>` | Max wait time (default `1800`) |
 
-`anastroctl cluster apply --reboot`, `upgrade` and `reset` drain each node the same way before it reboots,
-and uncordon it once it's back. Their drains follow `[machines.drain]`:
+`cluster apply --reboot`, `cluster upgrade`, and `node reset` drain workers automatically before
+rebooting and uncordon them once healthy, using `[machines.drain]`:
 
 ```toml
 [machines.drain]
-parallel       = 2        # live moves at a time per host
-max_pause      = "1s"     # longest a machine may pause in a live move
-timeout        = "30m"    # the rollout stops if the node still runs machines then
-on_no_capacity = "wait"   # or "stop": stop what doesn't fit
-rebalance      = true     # after a rollout, even out the hosts
+parallel       = 2      # concurrent live moves per host
+max_pause      = "1s"   # max freeze time during a live move
+timeout        = "30m"  # fail rollout if machines remain after this
+on_no_capacity = "wait" # or "stop" to stop machines that can't fit
+rebalance      = true   # rebalance hosts after a rollout
 ```
 
-A cluster's only host has nowhere to move machines: across a reboot, each running machine is paused
-and saved to `vm_disk`, and resumes where it was. A machine without a workspace can't move and holds
-the drain.
+On a single-host cluster, running machines pause and save to `vm_disk` across reboots instead of
+moving. A machine with no workspace cannot move and blocks drains.
 
 ## Remove a worker
 
-Drain it, then remove its enrollment as a cluster admin:
+Drain the host, then remove its enrollment as a cluster admin (or use **Fleet** in the UI):
 
 ```sh
 anastroctl cluster host drain w1
 anastroctl cluster host remove w1
 ```
 
-Removal refuses active machines, moves involving the host, and unexpired filesystem leases.
-Stop the runner and wait for lease release or expiry. If stopped machines have DWFS workspaces,
-`remove w1 --detach-stopped` permits them to resume elsewhere once their head checkpoints are portable.
-Unuploaded checkpoints block removal even after their leases expire. Machines whose files exist only on
-the host's local disks must be preserved or deliberately destroyed before removal.
+Removal fails safely if the host still has running machines, active moves, unexpired filesystem
+leases, or unuploaded workspace checkpoints. Once the runner stops and leases clear:
 
-The host's filesystem grants and agent enrollment are revoked. Old signed config cannot register
-it again until `anastroctl cluster host admit w1`. A converged node keeps its control-plane,
-Postgres and etcd membership. Fleet offers the same actions, and requires the node name before removal.
+- Pass `--detach-stopped` if stopped DWFS machines remain on the host and their latest checkpoints
+  are already **Portable**—they will resume on other hosts next time they're used.
+- Any machine whose files live only on the host's local disk must be migrated or explicitly deleted
+  first.
 
-## What a live move keeps
+Removal revokes the host's filesystem grants and agent enrollment so old signed configs can't
+re-register it (re-admit later with `anastroctl cluster host admit w1`). Removing a converged node's
+worker enrollment leaves its control-plane, Postgres, and `etcd` membership intact.
 
-| | Across a live move |
+## What survives a live move
+
+| Resource | Across a live move |
 |---|---|
-| Processes, memory, open files | Kept: the machine pauses briefly, at most `max_pause` |
-| A running command, terminals | Kept: they carry on from the new host |
-| The machine's address, inbound traffic | Kept |
-| The workspace | Kept, with the paths kept out of snapshots (`node_modules/`, `target/`, …) |
-| Workspace files deleted while still open | Lost: the process holding one gets errors reading it after the move |
-| The machine's own outbound TCP connections | Reset. Clients that retry (git, package managers) carry on |
+| Running processes, memory, open files | Preserved (pauses briefly, within `max_pause`) |
+| Active commands and terminals | Preserved seamlessly |
+| Machine IP and inbound traffic | Preserved |
+| Workspace (including excluded paths like `node_modules/`, `target/`) | Preserved |
+| Unlinked (deleted-while-open) workspace files | Lost—open readers get errors after the move |
+| Outbound TCP connections | Reset (retry-capable clients like `git` and package managers recover automatically) |
 
-Machines move only between hosts with the same CPU model, features and architecture (a **migration
-group**), and never to a host with an older Cloud Hypervisor than their own.
+Live moves require hosts in the same **migration group** (matching CPU architecture, model, and
+features) and never move to a host running an older Cloud Hypervisor.
 
 :::note[Not yet]
-Restoring saved machines across an upgrade that changes the guest image or Cloud Hypervisor.
-They boot again from their disk and last checkpoint instead. Mac and device-backed machines
-cannot use live moves or saved VM state.
+Restoring saved VM memory across an upgrade that changes the guest image or Cloud Hypervisor—those
+machines cold-boot from their disk and last checkpoint instead. Mac and device-backed machines
+cannot live-move or save VM memory.
 :::
 
 ## Next

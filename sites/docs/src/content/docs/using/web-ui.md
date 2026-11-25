@@ -1,170 +1,162 @@
 ---
 title: The web UI
-description: Open the UI from a device, find your way around the three panels, and the keyboard shortcuts that exist today.
+description: Open the UI from a signed-in device, navigate its three panels, and learn the keyboard shortcuts.
 sidebar:
   order: 1
 ---
 
-The web UI is where most work with agents happens: you start threads, watch and steer them, approve
-what they ask for, and look at the files their machines changed. This page covers opening it, the
-layout, and the keyboard shortcuts. [Threads](/using/threads/) and [Machines](/using/machines/) cover
-what you do there.
+Most day-to-day work happens in the web UI: starting and steering threads, approving commands,
+inspecting diffs, and using terminals or the shared browser. See [Threads](/using/threads/) and
+[Machines](/using/machines/) for the workflows themselves.
 
 ## Open the UI
 
-Use the [desktop and iPhone apps](/using/apps/), or a browser through `anastroctl`. Browsers don't sign
-in on their own: the UI is always opened through a signed-in device, which forwards every request
-as itself.
+Use the [desktop or iPhone app](/using/apps/), or launch the UI in your browser through
+`anastroctl`. Browsers never authenticate on their own—every request travels through an enrolled
+device over iroh.
 
-- **From `anastroctl`.** On a device that's signed in ([The CLI](/using/cli/)), run:
+```sh
+anastroctl ui
+```
 
-  ```sh
-  anastroctl ui
-  ```
+This starts a local proxy on a fresh `http://anastro-<random>.localhost:<port>` origin and opens
+your browser already signed in. Pass `--no-open` to print the URL instead, or `--listen` to choose
+a loopback address with port `0`. Each sign-in link is single-use and bound to that exact origin.
 
-  It forwards the cluster's API to a fresh `http://anastro-<random>.localhost:<port>` origin and opens your browser there, already
-  signed in as you. `--no-open` prints the link instead, and `--listen` picks a loopback interface
-  with port 0. The
-  sign-in link is single-use, and its HTTP credential is bound to that exact browser origin.
-  Each launch changes both the hostname and port.
-
-Signing out in the UI ends that browser's turn; run `anastroctl ui` again to open it. Sensitive
-actions, such as linking an inference account or approving a device, work only from a device, which
-the UI always is.
+Signing out ends that browser session; run `anastroctl ui` again to reopen it. Because the UI
+proxies through your enrolled device, sensitive actions (like linking model accounts or approving
+devices) work directly from it.
 
 ## Layout
 
-The UI has three panels: the sidebar on the left, the conversation in the middle, and a tabbed panel
-on the right.
+The UI has three panels: the sidebar on the left, the conversation in the middle, and a tabbed
+workspace panel on the right.
 
 ### Sidebar
 
-- **Org menu**, to create an org, switch orgs and open org settings.
-- **Projects**, each with its threads. Hover a project for **New thread**, rename and delete. New
-  projects are created inline with **New project**.
-- **Threads**, sorted into shelves: your pinned threads, then active ones by latest activity, then
-  **Working** and **Snoozed**. **Settled** threads share one shelf at the bottom of the sidebar. A row shows a status when it needs you or has news
-  (Working, Waiting, Approval, Input, Failed, Woke, Done). See
+- **Org menu:** create an org, switch orgs, or open org settings.
+- **Projects:** expand to see threads, or hover for **New thread**, rename, and delete. Click
+  **New project** to create one inline.
+- **Threads:** grouped into shelves—**Pinned**, active threads by latest activity, **Working**,
+  **Snoozed**, and a shared **Settled** shelf at the bottom. Rows show status badges when a thread
+  needs you or has news (`Working`, `Waiting`, `Approval`, `Input`, `Failed`, `Woke`, `Done`). See
   [Organize your thread list](/using/threads/#organize-your-thread-list).
-- **Search**, over thread titles and messages in the open project.
-- **Machines** for the open project, and links to **Machines** (every machine you can see),
-  **Fleet** (the cluster's hosts, for operators) and **Settings**.
+- **Search:** search thread titles and messages in the current project.
+- **Machines, Fleet, and Settings:** project machines, all machines you can see, cluster hosts
+  (for operators), and settings.
 
 ### Conversation
 
-The middle panel shows the thread: your messages, the agent's answers, and each tool call as a row
-you can open. The header has the thread's breadcrumb and title (double-click to rename), **Retry**
-when a run ended without an answer, a chip for each attached machine, and **Attach** to hand the
-thread an unattached machine. The composer is at the bottom.
+The center pane shows your messages, the agent's replies, and collapsible tool calls. The header
+holds the breadcrumb and title (double-click to rename), **Retry** if a run stopped without an
+answer, a chip for each attached machine, and **Attach** to connect an unattached machine.
 
-Under the conversation is the **terminal drawer** (`⌘J`), a shell on one of the thread's machines.
+Press `⌘J` to toggle the **terminal drawer** beneath the composer.
 
 ### Right panel
 
-The right panel shows tabs about the selected machine and the thread. Open one with **+**, or press
-its letter while no tab is open.
+Click **+** (or press a tab's letter while no tab is open) to open tools for the thread and its
+selected machine:
 
-| Tab | Letter | What it shows |
+| Tab | Key | What it shows |
 |---|---|---|
-| Diff | `D` | A turn's changes, or the workspace's between two snapshots |
-| Files | `F` | The workspace at a snapshot; text files can be edited and saved, images open in a gallery |
-| Terminal | `T` | Terminals of its own on the machine |
-| Browser | `B` | The machine's browser, which you and the agent share ([The browser](/using/machines/#the-browser)) |
-| Machine | `M` | The machine's details, actions and recent snapshots |
-| Notes | `N` | The project's shared notes |
-| Pull request | `P` | One pull request linked to the thread |
-| Linked pull requests | `L` | Every pull request linked to the thread |
-| Side chat | `S` | A side question beside the thread ([Side chats](/using/threads/#side-chats)) |
+| Diff | `D` | Changes from one turn, or between any two snapshots |
+| Files | `F` | Browse, search, and edit workspace files; view Markdown, CSV, HTML, images, and PDFs |
+| Terminal | `T` | Standalone terminals on the machine |
+| Browser | `B` | The machine's shared Chromium browser and DevTools ([The browser](/using/machines/#the-browser)) |
+| Machine | `M` | Machine details, actions, package firewall refusals, and recent snapshots |
+| Notes | `N` | Live-edited shared project notes |
+| Pull request | `P` | Details, review form, timeline, and diff for one linked PR |
+| Linked pull requests | `L` | Every PR linked to the thread, plus merge stack ordering |
+| Side chat | `S` | A side question running alongside the thread ([Side chats](/using/threads/#side-chats)) |
 
-Each thread remembers its own tabs, their order, the machine shown and the panel's width.
+Each thread remembers its open tabs, tab order, selected machine, and panel width.
 
-**Project notes** are one shared document per project, edited live by everyone who has it open.
-Agents can read them only after an editor turns on **Agents can read these notes** in the tab.
+**Project notes** are a single shared document per project, edited collaboratively in real time.
+Agents can only read them if an editor toggles **Agents can read these notes** inside the tab.
 
 ### Settings
 
 | Group | Pages |
 |---|---|
-| You | Account, Devices, API keys, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
-| Your org | General, Members, GitHub, Inference, MCP servers, Secrets |
+| You | Account, Devices, API keys, Appearance, Interface, Notifications, Assistant, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
+| Your org | General, Members, GitHub, Linear, Inference, Connectors, Secrets |
 
-Settings has its own search (`/` or `⌘F` on a settings page). **Notifications** are off by default;
-turn them on to hear when a thread finishes, fails, or needs your approval or an answer while the tab
-is in the background. **Interface → Follow-ups** chooses whether `↵` steers or queues while the agent
-works.
+Press `/` or `⌘F` inside Settings to search. **Notifications** are off by default; turn them on
+for desktop alerts when a background thread finishes, fails, or needs approval. **Interface →
+Follow-ups** controls whether `↵` steers or queues while an agent is working.
 
-Drafts and attachments are stored by cluster and authenticated account. Signing out or changing
-accounts closes terminals and clears the previous account's live state, including in other open
-tabs. Drafts are local browser data, not shared project notes.
+Drafts and attachments are local browser storage keyed to your cluster and account (unlike shared
+project notes). Signing out or switching accounts closes terminals and clears live state across
+every open tab.
 
 ## Command palette
 
-`⌘K` opens the command palette: actions (new thread, find in thread, go to file, search project
-contents, toggle the right panel, change appearance, open settings and more), your 12 newest threads,
-and a search across the org's projects and threads. Type `>` to list only actions.
+Press `⌘K` to open the command palette: run actions, jump to your 12 most recent threads, or
+search across projects and threads in the org. Prefix with `>` to filter to actions only.
 
 ## Keyboard shortcuts
 
-`⌘` means Ctrl on Linux and Windows. You can change most of these in **Settings → Keybindings**; your
-changes are kept in that browser.
+On Linux and Windows, use `Ctrl` in place of `⌘`. Most shortcuts can be customized in **Settings →
+Keybindings** (saved per browser).
 
 ### Navigation
 
 | Keys | Action |
 |---|---|
 | `⌘K` | Command palette |
-| `⌘B` | Hide or show the sidebar |
-| `⌘P` | Go to a file on the thread's machine |
-| `⌘⇧F` | Search the machine's files |
-| `⌘U` | Usage |
-| `F6`, `⇧F6` | Move focus between the sidebar, the chat and the right panel |
-| `j`, `k` | Next and previous thread in the list |
-| `⌘⇧]`, `⌘⇧[` | Next and previous thread, from anywhere |
+| `⌘B` | Toggle sidebar |
+| `⌘P` | Jump to a file on the thread's machine |
+| `⌘⇧F` | Search inside the machine's files |
+| `⌘U` | Open Usage |
+| `F6`, `⇧F6` | Cycle focus between sidebar, conversation, and right panel |
+| `j`, `k` | Next / previous thread in the list |
+| `⌘⇧]`, `⌘⇧[` | Next / previous thread from anywhere |
 
 ### Threads
 
 | Keys | Action |
 |---|---|
 | `⌘⇧O` | New thread |
-| `⌘F` | Find in the thread |
+| `⌘F` | Find in thread |
 | `⌘⇧P` | Pin or unpin |
 | `⌘⇧S` | Settle or un-settle |
-| `⌘Z` | Undo the last settle, snooze, unpin or discarded draft (for 5 seconds) |
-| `⌘⇧C` | Copy the thread's reference, `[title](link)` |
-| `⌘⇧B` | Thread details: changes, lineage, side chats, usage |
+| `⌘Z` | Undo the last settle, snooze, unpin, or discarded draft (within 5 seconds) |
+| `⌘⇧C` | Copy a Markdown reference (`[title](link)`) |
+| `⌘⇧B` | Thread details (changes, lineage, side chats, usage) |
 
 ### Composer
 
 | Keys | Action |
 |---|---|
-| `↵` | Send; while the agent works, steer it |
-| `⌘↵` | Queue the message for after the current work (or steer, if your follow-up setting is Queue) |
+| `↵` | Send—or steer while the agent is working |
+| `⌘↵` | Queue for after the current run (swapped with `↵` if Follow-ups is set to Queue) |
 | `⌥↵` | Interrupt the running command, then steer |
-| `⌘⇧↵` | Send the first queued message now |
-| `⌥↑` | Edit the last queued message (with the caret at the start) |
+| `⌘⇧↵` | Send the first queued message immediately |
+| `⌥↑` | Edit the last queued message (when caret is at the start) |
 | `⌘⇧M` | Model picker |
 | `⌘⇧E` | Effort and fast mode |
 | `⌘⇧A` | Access mode |
-| `⌘S` | Stash the draft, or bring a stashed one back |
-| `⌘⇧D` | Dictation, where the browser supports speech recognition |
+| `⌘S` | Stash draft or restore stashed draft |
+| `⌘⇧D` | Dictation (where supported by the browser) |
 
 ### Panel and terminal
 
 | Keys | Action |
 |---|---|
-| `⌘⌥B` | Hide or show the right panel |
-| `⌘D` | Toggle the Diff tab |
-| `⌘⇧J` | Toggle the Browser tab |
-| `⌘⌥N` | Toggle project notes |
+| `⌘⌥B` | Toggle right panel |
+| `⌘D` | Toggle Diff tab |
+| `⌘⇧J` | Toggle Browser tab |
+| `⌘⌥N` | Toggle Project notes |
 | `⌘⌥T` | Open a tab |
-| `⌘⌥W` | Close the tab |
-| `⌘⌥⇧T` | Reopen the last closed tab |
-| `⌘J` | Hide or show the terminal drawer |
+| `⌘⌥W` | Close current tab |
+| `⌘⌥⇧T` | Reopen last closed tab |
+| `⌘J` | Toggle terminal drawer |
 
-Shortcuts that would clash with the browser's own (`⌘N`, `⌘W`, `⌘T`) take `⌥` as well. Some browsers
-keep `⌘⇧[`, `⌘⇧]` and `⌘⇧A` for themselves.
+Shortcuts that conflict with browser defaults (`⌘N`, `⌘W`, `⌘T`) add `⌥`. Some browsers still
+intercept `⌘⇧[`, `⌘⇧]`, and `⌘⇧A`.
 
 ## Next
 
-- [Threads](/using/threads/): start one, steer it, roll it back.
-- [The CLI](/using/cli/): sign in a device and use `anastroctl`.
+- [Threads](/using/threads/): start, steer, approve, roll back, and fork threads.
+- [The CLI](/using/cli/): enroll a device and script workflows with `anastroctl`.

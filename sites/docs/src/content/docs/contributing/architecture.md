@@ -1,96 +1,77 @@
 ---
 title: Architecture for contributors
-description: The services on a node, how a request travels through them, where the code for each lives, and how to read the spec.
+description: Map of node services, request paths, node lifecycle, and how to read docs/spec.md.
 sidebar:
   order: 4
 ---
 
-A short map of the system, so you know where to look. The design in full is in
-[`docs/spec.md`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md).
+A quick map of where everything lives in the codebase and how requests flow through it. For the full
+design, see [`docs/spec.md`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md).
 
-## Services on a node
+## Node services
 
-Everything we write in Rust is one binary, `anastrod`, whose roles each run as their own systemd
-unit (`crates/anastrod/src/main.rs` dispatches them). `machined` decides which a node runs, from
-its config.
+All Rust node services compile into one multi-call binary, `anastrod` (`crates/anastrod/src/main.rs`),
+running as separate systemd units managed by `machined`:
 
-| Service | Does | Where it runs | Code |
-| --- | --- | --- | --- |
-| `machined` | Owns the node's iroh endpoint and serves the node API; stores the signed config, renders every other service's settings into `/run/anastro`, starts what the node needs and keeps it that way; upgrades, backups, unseal | Every node | `crates/anastrod/src/machined.rs`, `crates/api/src/node` |
-| `apid` | The cluster API, `dwfs/1`, the inference gateway and the embedded web UI; follows enrolled endpoints from Postgres | Control-plane nodes, active-active | `crates/anastrod/src/apid.rs`, `crates/api/src/cluster`, `crates/api/src/auth` |
-| `schedd` | Places machines on hosts, runs the reconcilers, idle spin-down, workspace GC and repacking | Control-plane nodes; one leads, by a Postgres advisory lock | `crates/anastrod/src/schedd.rs`, `crates/scheduler`, `crates/dwfs-control` |
-| `secretd` | Holds the cluster KEK and serves the cluster secret store on a local socket | Control-plane nodes with the KEK | `crates/secretd` |
-| `keyd` | The built-in workspace key provider | Control-plane nodes, with the filesystem on | `crates/keyd` |
-| `opd` | Reads and saves project secrets in 1Password, for `apid` only | Control-plane nodes, with 1Password on | `crates/integrations` |
-| `relay` | An iroh relay for enrolled endpoints | Control-plane nodes, with `iroh.run_relay` | `crates/anastrod/src/relay.rs`, `crates/iroh-transport` |
-| `hostagent` | Runs machines as Cloud Hypervisor microVMs | Nodes with the `worker` role | `crates/hostagent` |
-| `dwfsd` | Mounts machines' workspaces with FUSE | Nodes with the `worker` role, with the filesystem on | `crates/dwfsd`, `crates/dwfs-engine`, `crates/dwfs-frontends` |
-| `anastro-agents` | The Pi Durable sidecar (TypeScript) that runs threads, claimed through Postgres leases | Control-plane nodes, with `[pidurable]` on | `agents/` |
+| Service | Responsibility | Runs on | Code |
+|---|---|---|---|
+| `machined` | Owns UDP 7444 iroh endpoint and node API; persists signed config, renders `/run/anastro`, manages units, upgrades, backups, and unseal | Every node | `crates/anastrod/src/machined.rs`, `crates/api/src/node` |
+| `apid` | Cluster API, `dwfs/1`, inference gateway, embedded web UI; watches enrolled peers in Postgres | Control plane (active-active) | `crates/anastrod/src/apid.rs`, `crates/api/src/cluster`, `crates/api/src/auth` |
+| `schedd` | Machine placement, reconcilers, idle spin-down, workspace GC, repacking | Control plane (one leader via Postgres advisory lock) | `crates/anastrod/src/schedd.rs`, `crates/scheduler`, `crates/dwfs-control` |
+| `secretd` | Holds cluster KEK in locked memory and serves encrypted secret store on local Unix socket | Control plane (with KEK) | `crates/secretd` |
+| `keyd` | Built-in DWFS workspace key provider | Control plane (with filesystem on) | `crates/keyd` |
+| `opd` | Resolves and saves 1Password secrets for `apid` | Control plane (with 1Password on) | `crates/integrations` |
+| `relay` | Private iroh relay for enrolled endpoints | Control plane (`iroh.run_relay`) | `crates/anastrod/src/relay.rs`, `crates/iroh-transport` |
+| `hostagent` | Runs Linux machines under Cloud Hypervisor | Workers (`worker` role) | `crates/hostagent` |
+| `dwfsd` | Mounts machine workspaces via FUSE | Workers (with filesystem on) | `crates/dwfsd`, `crates/dwfs-engine`, `crates/dwfs-frontends` |
+| `anastro-agents` | Pi Durable sidecar (TypeScript) driving threads via Postgres leases | Control plane (`[pidurable]` on) | `agents/` |
 
-Alongside them, pinned third-party components: PostgreSQL (with Patroni and etcd in HA mode),
-WAL-G for backups, Cloud Hypervisor and virtiofsd for machines. Inside each machine,
-`anastro-guest` (`crates/guest`) is the agent the host agent talks to.
+Alongside `anastrod`, the image ships pinned third-party binaries: PostgreSQL (plus Patroni and
+`etcd` in HA), WAL-G, Cloud Hypervisor, and `virtiofsd`. Inside every Linux microVM, `anastro-guest`
+(`crates/guest`) runs as PID 1.
 
-## How a request travels
+## Request flows
 
-**From `anastroctl`.** The CLI dials a node's iroh endpoint (UDP 7444) as your device key.
-`machined` owns that endpoint: it drops peers that aren't enrolled right after the handshake,
-serves `anastro/node/1` itself, and passes `anastro/api/1` streams to `apid` over a Unix socket,
-prefixed with the peer's endpoint ID. Each stream is one HTTP/1.1 connection into the same axum
-router `apid` serves over HTTP. The auth gate turns the endpoint ID into a principal, resolves the
-resource to its org and project, and asks Cedar; then the handler runs against Postgres.
+- **`anastroctl` → API:** dials a node's UDP 7444 iroh endpoint using the device key. `machined`
+  drops un-enrolled peers after the handshake, handles `anastro/node/1` directly, and forwards
+  `anastro/api/1` streams over a Unix socket to `apid` (prefixing the peer endpoint ID). Each stream
+  is one HTTP/1.1 connection into `apid`'s axum router, where the auth gate resolves caller → org →
+  project → Cedar before running against Postgres.
+- **Browser → API:** `anastroctl ui` (and native apps) bind a random `.localhost` loopback port and
+  proxy requests over iroh as your device—`apid` never accepts browser cookies.
+- **Control plane → machine:** `apid` doesn't hold an iroh endpoint. It asks `machined` over a local
+  socket to dial the worker's `hostagent` (`anastro/host/1`), which forwards commands/terminals to
+  `anastro-guest` over `vsock`. Workers also hold a persistent `anastro/agent/1` stream to the
+  control plane, heartbeating status and receiving desired machine state.
+- **Threads:** `apid` dispatches threads over loopback to `anastro-agents`, which calls back into
+  `apid` for tools and routes model calls through the inference gateway.
+- **Config updates:** `anastroctl cluster apply` signs per-node configs and pushes them to
+  `machined`, which verifies the signature, saves `/var/lib/anastro-node/config.json`, renders
+  service configs, restarts only affected units, and reconciles every 10 seconds.
 
-**From a browser.** `anastroctl ui` listens on loopback and forwards each request over iroh as
-your device, so the browser takes the same path. `apid`'s HTTP listener takes no cookies: browsers
-have no other way in.
+## Node lifecycle
 
-**To a machine.** `apid` has no iroh endpoint of its own. To run a command, it asks `machined`
-over a local socket to dial the machine's host agent (`anastro/host/1`), and the host agent passes
-the command to the guest agent over vsock. Host agents keep a stream open to the control plane
-(`anastro/agent/1`): they heartbeat every 5 seconds with what runs, and get back the whole set of
-machines they should run.
+Every node boots the same unconfigured Nix image (`.#nixosConfigurations.node-<arch>.config.system.build.{image,installer,iso,release}`).
+Without a config, `machined` starts in **maintenance mode**, prints a ticket, and accepts a
+self-signed initial config over the network (`cluster apply --maintenance`) or via an `ANASTROCFG`
+disk (`cluster config sign`). Booted from the installer, it writes itself to `node.install_disk`,
+seals `/var` to the TPM, and reboots keeping its key.
 
-**Threads.** `apid` hands threads to the agents sidecar on its own node over loopback; the
-sidecar calls back into the cluster API for the thread's tools, and its model calls go through the
-inference gateway.
+If required secrets are missing, the node stays **sealed** (node API only) until `cluster unseal` or
+a control-plane peer supplies them. All subsequent updates must be signed by a key in the running
+`cluster.operator_keys`.
 
-**Config.** `anastroctl cluster apply` signs each node's config and sends it to the node API. `machined`
-checks the signature, keeps the config on `/var`, renders the services' settings, and restarts
-only what reads a changed field. Every 10 seconds it checks the node against the config again.
+The test and dev harnesses exercise every bootstrap path: `single` VM test installs over the
+network, `iso` installs from CD-ROM, `ha` boots from `ANASTROCFG` disks, and local dev clusters
+seed configs via `ANASTRO_CONFIG_SEED`.
 
-## A node's life
+## Reading `docs/spec.md`
 
-The image carries no cluster config. A node without one is in **maintenance mode**: it prints a
-ticket on its console and takes a first config signed by an operator key that config lists,
-over the network (`anastroctl cluster apply -n <node> --maintenance <ticket>`) or from a read-only disk
-labeled `ANASTROCFG` (`anastroctl cluster config sign`). Booted from the installer, it first installs the
-image to the config's `node.install_disk` and reboots into it, keeping its key.
+[`docs/spec.md`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md) covers both built
+behavior and planned design. Most sections end with two short blocks:
 
-The flake builds the image per architecture as
-`.#nixosConfigurations.node-<arch>.config.system.build.{image,installer,iso,release}`; see
-[Build images](/operate/build-images/).
+- **What's built so far:** ground truth for what exists today (often down to endpoints, migrations,
+  and tests). Trust this over earlier design prose whenever they differ.
+- **Not yet:** parts of the design not implemented yet.
 
-A node whose config needs secrets it doesn't hold starts **sealed**, serving only the node API,
-until `anastroctl cluster unseal` (or a peer) sends them. Later configs go through `anastroctl cluster apply`,
-signed by a key in the running config's `cluster.operator_keys`. Those keys are also admins of
-the node API whatever state Postgres is in (`anastroctl --as-operator`), which is how you reach a
-node before anyone has logged in. The node keeps its config in
-`/var/lib/anastro-node/config.json`.
-
-The test and dev clusters take each route: the `single` VM test installs over the network onto
-an empty disk, the `iso` test from the ISO, the `ha` test from `ANASTROCFG` disks, and the dev
-clusters from a signed seed file (`ANASTRO_CONFIG_SEED`). See
-[Local clusters](/contributing/local-clusters/) and [Testing](/contributing/testing/).
-
-## Reading the spec
-
-[`docs/spec.md`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md) describes the
-design, including parts that aren't built. Most sections end with notes that say where the code
-stands:
-
-- **What's built so far:** what exists today and how it works, often down to the endpoints,
-  tables and tests. Trust these over the design text above them when the two differ.
-- **Not yet:** the parts of the section's design that don't exist.
-
-When a change alters what's built, update the matching note in the same change. The user docs
-cover only what's built, so they follow those notes too.
+When your PR changes what's built, update those notes in the same commit—the user docs follow them.

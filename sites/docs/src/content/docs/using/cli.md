@@ -1,57 +1,17 @@
 ---
 title: The CLI
-description: Install anastroctl, sign in a device, switch contexts and orgs, and make tokens for scripts and CI.
+description: Install anastroctl, enroll your device, switch clusters and orgs, and create API keys for scripts and CI.
 sidebar:
   order: 5
 ---
 
-`anastroctl` does everything the web UI does, and more: it's how you sign in new devices, script
-threads and machines, and open the UI as yourself. This page covers setting it up. Every command
-and option is listed in the [CLI reference](/reference/cli/).
+`anastroctl` does everything the web UI does and more: enrolling devices, scripting threads and
+machines, managing clusters, and launching the web UI as your device. For every subcommand and flag,
+see the [CLI reference](/reference/cli/).
 
-## Find a command
+## Install
 
-Start with the thing you're working on:
-
-- `thread`, `machine`, `project` and `org` cover daily work.
-- `account` manages your devices and API tokens.
-- `inference`, `github` and `mcp` manage integrations.
-- `cluster` manages the config repo, secrets bundle, database, backups and worker hosts.
-- `node` shows node health, versions, services and logs.
-
-Use `anastroctl <command> --help` to see its subcommands. For example,
-`anastroctl account device --help` lists device actions. Operator options such as `-C` and
-`--operator-key` appear in `cluster` and `node` help.
-
-Commands use singular nouns and explicit verbs, such as `account device list` and
-`inference token create`. Project commands take `--project <name-or-id>`; set
-`ANASTRO_PROJECT` or the client context's `project` to avoid repeating it.
-
-### Updating existing scripts
-
-The old top-level account and operator commands have moved. Update scripts to use these paths:
-
-| Previous command | Current command |
-| --- | --- |
-| `devices`, `tokens` | `account device`, `account key` |
-| `apply`, `bootstrap`, `unseal`, `upgrade`, `backup`, `postgres`, `storage` | The same command under `cluster` |
-| `secret identity`, `operator-key id` | `cluster key age`, `cluster key operator` |
-| `secret init`, `secret set`, `secret ls`, `secret rm` | `cluster bundle init`, `cluster bundle set`, `cluster bundle list`, `cluster bundle delete` |
-| `secret store` | `cluster secret` |
-| `health`, `status`, `version` | `node status` |
-| `bash`, `terminal`, `fs diff`, `fs cat`, `fs ls` | `machine exec`, `machine shell`, `machine diff`, `machine cat`, `machine ls` |
-| `machine destroy` | `machine delete` |
-| `inference add`, `inference token`, `inference tokens` | `inference account add`, `inference token create`, `inference token list` |
-| `project members <project> list` | `project member list --project <project>` |
-| `secrets bind <project>` | `project secret bind --project <project>` |
-| `thread rename`, `thread pin`, `thread snooze` | `thread set --title`, `thread set --pinned`, `thread set --snooze` |
-
-`node status` includes health, version, API health and git revision in one table. Scripts that read
-its output should select the named columns. Thread deletion now uses `--delete-machines`.
-
-## Install it
-
-Build it from a clone of the repository, with a stable Rust toolchain:
+Build from source with a stable Rust toolchain:
 
 ```sh
 git clone https://github.com/leftshiftlabs/anastro
@@ -59,80 +19,92 @@ cd anastro
 cargo install --path crates/anastroctl
 ```
 
-Or build it with Nix, which puts it in `./result-ctl/bin/anastroctl`:
+Or build with Nix (binary lands at `./result-ctl/bin/anastroctl`):
 
 ```sh
 nix build 'github:leftshiftlabs/anastro#default^ctl'
 ```
 
-It runs on Linux and macOS.
+Runs on macOS and Linux.
+
+## Find your way around
+
+Commands are grouped by resource, using singular nouns and clear verbs (`account device list`,
+`inference token create`):
+
+- **Daily work:** `thread`, `machine`, `project`, `org`, `board`, `trigger`, `assistant`, `ui`
+- **Your account:** `login`, `whoami`, `account` (devices and API keys)
+- **Integrations:** `inference`, `apps` (GitHub and Linear), `connector` (remote MCP servers), `mcp`
+- **Operations:** `cluster`, `node`, `users`, `audit`, `api`
+
+Run `anastroctl <command> --help` to explore subcommands and flags (operator flags like `-C` and
+`--operator-key` show up under `cluster` and `node` help). Commands that take `--project` accept a
+project name or ID; set `ANASTRO_PROJECT` or a context's `project` field to avoid repeating it.
 
 ## The client file
 
-`anastroctl` finds your cluster through a client file, `~/.config/anastro/config.toml`. Your
-operator gives you its contents: each **context** names a cluster's nodes by their pinned IDs.
+`anastroctl` locates clusters using `~/.config/anastro/config.toml` (override with `--anastroconfig`
+or `ANASTROCONFIG`). Your operator gives you the node entries—each **context** pins a cluster's
+nodes by their cryptographic `node_id`:
 
 ```toml
 current = "prod"
 
 [contexts.prod]
 nodes = [
-  { name = "cp1", node_id = "<endpoint id>", relay = "https://relay-1.anastro.example.com", addrs = ["10.10.0.11:7444"] },
+  { name = "cp1", node_id = "<endpoint id>", relay = "https://relay-1.example.com", addrs = ["10.10.0.11:7444"] },
 ]
-org       = "acme"                          # optional: the org commands act in
-project   = "api"                           # optional: the default project
+org     = "acme"    # optional default org (override with --org or ANASTRO_ORG)
+project = "api"     # optional default project (override with --project or ANASTRO_PROJECT)
 ```
 
 | Key | Meaning |
 |---|---|
-| `current` | The context used when you don't pass `--context` |
-| `nodes` | Each node's `name`, its `node_id` (the key iroh checks), its `relay`, and optional direct `addrs` |
-| `org` | The org commands act in when `--org` doesn't say |
-| `project` | The project scoped commands use when neither `--project` nor `ANASTRO_PROJECT` says |
+| `current` | Default context when `--context` / `ANASTRO_CONTEXT` isn't set |
+| `nodes` | Each node's `name`, pinned `node_id`, `relay` URL, and optional direct `addrs` |
+| `org` | Default org for org-scoped commands (falls back to your personal org) |
+| `project` | Default project for project-scoped commands |
 
-Everything else goes to the nodes directly over [iroh](https://iroh.computer), so it works from
-anywhere the nodes' relays are reachable. Your device's key is created next to the client file, as
-`device.key`, the first time you need it.
-
-To use another file or context, pass `--anastroconfig <file>` or `--context <name>` (or set
-`ANASTROCONFIG`, `ANASTRO_CONTEXT`).
+All traffic travels directly over [iroh](https://iroh.computer), so `anastroctl` works anywhere your
+cluster's relays or direct addresses are reachable. Your device's private key (`device.key`) is
+created automatically next to `config.toml` the first time you need it.
 
 ## Sign in this device
 
-With a link: an invite, a recovery link, or a sign-in link from one of your own devices
-(`anastroctl account device link`):
+**With an enrollment link** (an invite, a recovery link, or a sign-in link from
+`anastroctl account device link`):
 
 ```sh
 anastroctl login --enroll 'anastro://enroll#…'
 ```
 
-It redeems the link for this device's own key and adds the link's cluster to the client file. The
-link's key never becomes a device, and the cluster never sees its secret half.
+This redeems the link for your device's own key and adds the cluster to your client file. The link
+itself never becomes a device, and the cluster never sees your private key.
 
-Without a link, on a device whose client file already names the cluster's nodes:
+**Without a link** (when your client file already lists the cluster's nodes):
 
 ```sh
 anastroctl login --name "work laptop"
 ```
 
-It prints this device's join string, `anastro-device:<endpoint ID>?name=work%20laptop`, and waits.
-Approve exactly that key from somewhere you're already signed in:
+This prints a join string (`anastro-device:<endpoint ID>?name=work%20laptop`) and waits. Approve
+that exact key from a device that's already signed in:
 
-- on another device: `anastroctl account device approve '<join string>'`
-- in the web UI: **Settings → Devices → Approve a device or browser**, pasting the join string
+- **CLI:** `anastroctl account device approve '<join string>'`
+- **Web UI:** **Settings → Devices → Approve a device or browser**, and paste the join string
 
-The approval shows the new device's name and short ID, which `login` prints too. Nothing reaches the
-cluster before the key is approved, so there's no code anyone could answer for you. Once approved,
-the device is one of yours:
+Check that the name and short ID match. Nothing reaches the cluster before approval, so there is no
+one-time code anyone could intercept. Once approved:
 
 ```sh
-anastroctl whoami          # who the cluster thinks this device is
+anastroctl whoami
 anastroctl account device list
 anastroctl account device revoke <device>   # by name or ID prefix
 ```
 
-Your first device can be enrolled by [cluster bootstrap](/operate/install-nodes/#the-first-admin).
-Native apps open the same links ([Apps](/using/apps/)).
+If you're bootstrapping a brand-new cluster, `anastroctl cluster bootstrap` enrolls your first device
+automatically ([The first admin](/operate/install-nodes/#the-first-admin)). Native apps use the same
+enrollment links ([Apps](/using/apps/)).
 
 ## Open the web UI
 
@@ -140,14 +112,13 @@ Native apps open the same links ([Apps](/using/apps/)).
 anastroctl ui
 ```
 
-opens the UI at a fresh `http://anastro-<random>.localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
-Thread and machine commands accept a project's name or ID with `--project`, from `project list`.
+Opens the web UI in your browser on a fresh `http://anastro-<random>.localhost:<port>` origin,
+signed in as this device. See [The web UI](/using/web-ui/).
 
 ## Keys for scripts and CI
 
-`anastroctl` signs in with a device key, which belongs on a person's computer. For scripts and CI,
-make an **API key**: a key pair made where you run the command, whose public half the cluster
-registers. The secret never leaves your machine until you put it somewhere.
+Device keys belong on people's computers. For scripts and CI, create an **API key**: `anastroctl`
+generates a key pair locally and registers only the public key on the cluster.
 
 ```sh
 anastroctl account key create --name ci --ttl 30d --project api --scope read
@@ -157,34 +128,49 @@ anastroctl account key revoke <id>
 
 | Option | Effect |
 |---|---|
-| `--ttl` | Required: how long it lasts (`12h`, `30d`), at most 90 days unless your operator changed it |
-| `--project` | Only this project (repeat for more); default: everywhere you have access |
-| `--scope` | Only this operation, by ID, or `read` for every read (repeat for more); default: everything you can do |
-| `--service-account` | A [service account's](/using/teams/#service-accounts) key instead of yours |
-| `--out` | Write the secret to this new file (mode 0600) instead of printing it |
-| `--public-key` | Register a public key made elsewhere; nothing secret is printed |
+| `--ttl` | Required lifetime (`12h`, `30d`), capped at 90 days unless your operator changed `[auth] api_key_max_ttl` |
+| `--project` | Restrict to specific projects (repeatable); default is every project you can access |
+| `--scope` | Restrict to specific operation IDs, or `read` for all `GET`s (repeatable); default is everything you can do |
+| `--service-account` | Issue a key for a [service account](/using/teams/#service-accounts) instead of yourself |
+| `--out` | Write the secret to a new `0600` file instead of printing it |
+| `--public-key` | Register an externally generated public key so no secret is printed |
 
-The secret is printed once, as `anastro_sk_…`. Run `anastroctl` with it in `ANASTRO_KEY`, or with
-`--key-file <file>`, and it acts as the key instead of this device: as you (or the service
-account), narrowed to what you chose. It can't create credentials or do sensitive actions such as
-approving devices.
+The secret (`anastro_sk_…`) is printed once. Pass it via `ANASTRO_KEY` or `--key-file <file>` to
+run `anastroctl` as that key instead of your device. API keys can't mint new credentials or perform
+sensitive actions like approving devices.
 
-In CI, commit the client file (it holds no secret, only the cluster's nodes) and put the key in
-the CI's secrets:
+In CI, commit the client file (it contains no secrets, only node IDs and addresses) and store the
+API key in your CI secrets:
 
 ```sh
 ANASTRO_KEY=${{ secrets.ANASTRO_KEY }} anastroctl --anastroconfig anastro.toml machine list
 ```
 
-```sh
-curl -H "Authorization: Bearer $ANASTRO_TOKEN" \
-  "https://anastro.example.com/v1/threads?project=<project-id>"
-```
+For raw read-only API queries over iroh, use `anastroctl api get <path>`. Browse the full API schema
+at `/api/docs` on the origin printed by `anastroctl ui`.
 
-The cluster serves its API reference at `/api/docs` on the origin printed by `anastroctl ui`.
-`anastroctl api get <path>` makes a raw `GET` as your device.
+## Renamed commands (migrating old scripts)
+
+Older top-level account and operator commands moved into consistent resource groups:
+
+| Old command | New command |
+|---|---|
+| `devices`, `tokens` | `account device`, `account key` |
+| `apply`, `bootstrap`, `unseal`, `upgrade`, `backup`, `postgres`, `storage` | `cluster <cmd>` |
+| `secret identity`, `operator-key id` | `cluster key age`, `cluster key operator` |
+| `secret init`, `secret set`, `secret ls`, `secret rm` | `cluster bundle init`, `set`, `list`, `delete` |
+| `secret store` | `cluster secret` |
+| `health`, `status`, `version` | `node status` (combines health, version, API health, and git rev) |
+| `bash`, `terminal`, `fs diff`, `fs cat`, `fs ls` | `machine exec`, `machine shell`, `machine diff`, `machine cat`, `machine ls` |
+| `machine destroy` | `machine delete` |
+| `inference add`, `inference token`, `inference tokens` | `inference account add`, `inference token create`, `inference token list` |
+| `project members <project> list` | `project member list --project <project>` |
+| `secrets bind <project>` | `project secret bind --project <project>` |
+| `thread rename`, `thread pin`, `thread snooze` | `thread set --title`, `--pinned`, `--snooze` |
+
+Thread deletion also uses `--delete-machines` to destroy attached machines.
 
 ## Next
 
-- [Threads](/using/threads/) and [Machines](/using/machines/): the commands you'll use most.
-- [Inference](/using/inference/): a gateway token or proxy for your own agents.
+- [Threads](/using/threads/) and [Machines](/using/machines/): the commands you'll use every day.
+- [Inference](/using/inference/): run a local gateway proxy for your own tools.

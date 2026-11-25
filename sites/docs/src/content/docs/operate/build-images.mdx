@@ -1,57 +1,49 @@
 ---
 title: Build images
-description: Build the installer, a release for upgrades, and the Secure Boot keys they're signed with.
+description: Build signed installers and upgrade releases with Nix, manage Secure Boot keys, and track release generations.
 sidebar:
   order: 2
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 
-There are no published images: you build the installer and every release from the Anastro
-repository with Nix, and sign releases with your operator key. This page covers what to build, how
-to sign it for Secure Boot, and what to keep safe.
+Anastro doesn't publish prebuilt images yet—you build installers and upgrade releases from the repo
+with Nix, then sign them locally with your Secure Boot and operator keys. Every node in every
+cluster runs the exact same image; cluster configuration is applied after boot.
 
-You need Nix with flakes and a Linux builder for the node's architecture (see
-[requirements](/start/requirements/)). The image is the same for every node of every cluster: it
-carries no config.
+You need Nix with flakes and a Linux builder matching your target architecture
+([Requirements](/start/requirements/)).
 
-## What you can build
+## Build outputs
 
-Each output is `nixosConfigurations.node-<arch>.config.system.build.<output>`, with `<arch>` either
-`x86_64` or `aarch64`.
+All outputs live under `nixosConfigurations.node-<arch>.config.system.build.<output>`, where
+`<arch>` is `x86_64` or `aarch64`:
 
-| Output | Gives | Use |
+| Output | Produces | Use |
 |---|---|---|
-| `installer` | `anastro-installer.raw`, a disk image | Write it to a USB stick and boot the node from it |
-| `iso` | `anastro-installer_<version>.iso`, a hybrid ISO | BMC virtual media (iDRAC, iLO), or a USB stick |
-| `release` | A directory: the UKI, the store and hash images, `SHA256SUMS` | [Upgrading](/operate/upgrades/) installed nodes |
-| `image` | The installed disk image itself | VMs and tests |
+| `installer` | `anastro-installer.raw` | Write to a USB stick to install a node |
+| `iso` | `anastro-installer_<version>.iso` | Boot via BMC virtual media (iDRAC, iLO) or USB stick |
+| `release` | Directory with UKI, store/hash images, and `SHA256SUMS` | [Upgrade](/operate/upgrades/) running nodes |
+| `image` | Installed disk image | VMs and tests |
 
-Production outputs require a configuration with your public Secure Boot keys. Use the
-`node-image.nix` wrapper and external signer below. For an unsigned local VM experiment:
+Production builds require your public Secure Boot keys (using the wrapper and local signing step
+below) and enforce `[node.boot] secure_boot = true`. For an unsigned local VM experiment only, use
+the explicit development target and set `secure_boot = false` on that node:
 
 ```sh
 nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentInstaller
 ```
 
-Development nodes must set `[node.boot] secure_boot = false`. Keep the production default
-`true` for signed images.
-
-The installer boots into maintenance mode, and installs itself to the disk the node's config names
-(see [install nodes](/operate/install-nodes/)). The ISO is the same installer for servers that
-present virtual media as a CD-ROM; it boots from a USB stick too.
-
-Write the raw installer to a stick, replacing `/dev/sdX` with the stick (this erases it):
+Write a raw installer to a USB stick (replace `/dev/sdX` carefully—this erases the drive):
 
 ```sh
 sudo dd if=result/anastro-installer.raw of=/dev/sdX bs=4M conv=fsync
 ```
 
-## Set the version, epoch, generation and keys
+## Configure version, epoch, generation, and keys
 
-The flake's production node configurations default to version `1` and require public Secure Boot
-keys. To supply your keys and version, extend the configuration from a small file kept outside
-the repository:
+Keep a small `node-image.nix` wrapper outside the Anastro repo so you can pass your public keys and
+release numbers cleanly:
 
 ```nix
 # node-image.nix
@@ -59,57 +51,56 @@ the repository:
 let
   anastro = builtins.getFlake "git+file:///path/to/anastro";
   node = anastro.nixosConfigurations."node-${arch}".extendModules {
-    modules = [ { anastro.image = { inherit version epoch generation; secureBoot.publicKeys = publicKeys; }; } ];
+    modules = [
+      { anastro.image = { inherit version epoch generation; secureBoot.publicKeys = publicKeys; }; }
+    ];
   };
 in
 node.config.system.build
 ```
 
-```sh
-nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
-  --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
-```
-
-`git+file:` builds what's committed in your clone. The options under `anastro.image`:
+`git+file:` builds whatever is committed in your local clone. Options under `anastro.image`:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl cluster upgrade --version` names |
-| `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
-| `generation` | required | Security ordering within an epoch. Allocate each public release the next integer and never reuse one for different artifacts |
-| `development` | `false` | Explicit unsigned local development mode. Its named outputs cannot be published or accepted as releases |
-| `secureBoot.publicKeys` | required | The production public key directory, below. It must contain no private keys |
-| `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
-| `slotSize` | `"3G"` | Size of each of the two OS slots |
+| `version` | `"1"` | Human-readable label shown in UKI names, partition labels, and `cluster upgrade --version` |
+| `epoch` | `1` | Security boundary (`1..=256`). Raise only when older releases must never unseal `/var` again |
+| `generation` | required | Monotonic release counter within an epoch (`>= 1`). Increment for every release; never reuse |
+| `development` | `false` | Explicit unsigned dev mode (`development*` outputs); rejected by release signing and node admission |
+| `secureBoot.publicKeys` | required | Path to your public Secure Boot + PCR keys directory (must contain no private keys) |
+| `secureBoot.enroll` | `"if-safe"` | When `systemd-boot` enrolls keys (`off`, `manual`, `if-safe`, `force`) |
+| `slotSize` | `"3G"` | Size of each A/B OS slot |
 
-## Secure Boot keys
+## Secure Boot keys and local signing
 
-Secure Boot is required for production. A node's data partition opens only when the firmware
-booted an image signed with your keys and its signed PCR 11 epoch policy matches.
+Production nodes require Secure Boot. A node's encrypted `/var` opens only when UEFI booted a UKI
+signed by your keys and its signed PCR 11 policy matches the node's epoch.
+
+Private signing keys **never** enter Nix or `/nix/store`: Nix builds an unsigned image using only
+your public certificates, then a local signer tool signs it outside the Nix store.
 
 <Steps>
 
-1. Make the keys, on Linux:
+1. **Generate your keys** (on Linux):
 
    ```sh
    nix run .#secureboot-keys -- /secure/anastro-keys
    ```
 
-   This creates two directories. `public` contains the certificates, the signed EFI variables that
-   enroll them (`PK.auth`, `KEK.auth`, `db.auth`), and the PCR public key. `private` contains every
-   private key. Keep `private` on the local signing machine. Do not add it to a Nix expression, Git,
-   a remote builder, or a binary cache.
+   This creates two directories:
+   - `public/` holds certificates, signed EFI enrollment variables (`PK.auth`, `KEK.auth`,
+     `db.auth`), and the PCR public key. Safe for Nix to read.
+   - `private/` holds all private keys. Keep it on your local signing machine—never put it in git,
+     a Nix expression, a remote builder, or a binary cache.
 
-2. Build an unsigned installer with `secureBoot.publicKeys` set to the public directory. Nix may
-   copy this directory to its store because it contains no secrets.
+2. **Build the unsigned installer:**
 
    ```sh
    nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
      --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
    ```
 
-3. Build the signing command, then run it locally. The private directory is a runtime argument. Nix
-   never evaluates it or passes it to a builder, and the command refuses keys under `/nix/store`.
+3. **Sign locally:**
 
    ```sh
    signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
@@ -118,78 +109,68 @@ booted an image signed with your keys and its signed PCR 11 epoch policy matches
      installer result-unsigned installer-2
    ```
 
-   The signed artifact is `installer-2/anastro-installer.raw`. Use `image`, `iso`, or `release` in
-   place of `installer` when signing those outputs. Signing writes outside the Nix store, runs only
-   on the local machine, and produces no cacheable derivation.
+   The signed image lands at `installer-2/anastro-installer.raw` (substitute `image`, `iso`, or
+   `release` for `installer` as needed). The signer refuses any key path inside `/nix/store`.
 
-4. On each node, put the firmware's Secure Boot into setup mode, boot the installer, and pick the
-   enroll entry in systemd-boot's menu (hold a key while it starts to see the menu). In a VM whose
-   firmware is in setup mode, systemd-boot enrolls the keys on its own and reboots.
+4. **Enroll keys on each node:** put the node's UEFI Secure Boot into setup mode, boot the
+   installer, and choose the enroll entry in `systemd-boot`'s menu (hold a key during boot to show
+   the menu). VMs in setup mode enroll automatically and reboot.
 
-5. Leave the default `secure_boot = true` in place. The node reports `secure-boot` or
-   `image-security` failing unless firmware enabled Secure Boot and `/var` is bound to PCR 7 plus
-   the signed PCR 11 epoch policy, so a weaker release is never kept.
+5. **Keep `secure_boot = true`:** production nodes fail health checks (`secure-boot` or
+   `image-security`) unless Secure Boot is active and `/var` is bound to both PCR 7 and the signed
+   PCR 11 epoch policy.
 
 </Steps>
 
-:::danger[Rotate keys from the old workflow]
-- If you ever passed the old combined directory through `secureBoot.keys`, assume every private key
-  in it was copied to a world-readable Nix store and may have reached remote builders or caches.
-  Rotate the PK, KEK, db, and PCR key before using this workflow. Reinstall nodes to move them to the
-  new PCR key. Deleting the local store path does not retract a key from builders or caches.
-- Every release must be signed with the same keys as the installer. A node's data partition opens
-  only for images whose PCR key it was sealed to, and **the PCR key can't be rotated**. A release
-  signed with other keys fails to open it and the node falls back to the version before.
-- After rotation and reinstall, keep `PK.key` and `KEK.key` offline. The local signing step needs only
-  `db.key` and `tpm2-pcr-private-key.pem`.
+:::danger[Key handling rules]
+- **Never rotate keys silently.** Every upgrade release must be signed with the same Secure Boot and
+  PCR keys as the installer. **A node's PCR key cannot be rotated in place**—an image signed with a
+  different PCR key fails to unlock `/var` and rolls back. Moving to new keys requires reinstalling
+  nodes one replica at a time.
+- **Keep `PK.key` and `KEK.key` offline.** Routine local signing only needs `db.key` and
+  `tpm2-pcr-private-key.pem`.
+- **Migrating from the old `secureBoot.keys` option?** Because that older workflow copied private
+  keys into `/nix/store`, assume they were exposed to builders or caches: generate fresh PK, KEK,
+  db, and PCR keys and reinstall nodes.
 :::
-
-Without keys, evaluation fails unless `anastro.image.development = true`. That explicit mode seals
-the data partition to PCR 7 alone, prints a warning, and emits `developmentImage`,
-`developmentInstaller`, `developmentIso`, and `developmentRelease`. Its release contains
-`DEVELOPMENT-ONLY-UNSIGNED`, which both release signing and node admission reject.
 
 ## Releases
 
-A release is what [`anastroctl cluster upgrade`](/operate/upgrades/) installs on running nodes.
-Pick any useful `version` label, allocate the next `generation` in the current epoch, then sign it
-with an operator key in `cluster.operator_keys`:
+To build an upgrade release for [`anastroctl cluster upgrade`](/operate/upgrades/), pick a version
+label, allocate the next `generation` in your current `epoch`, sign the UKI locally, and then sign
+the release manifest with an operator key from `cluster.operator_keys`:
 
 ```sh
 nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
   --arg publicKeys /secure/anastro-keys/public release -o result-unsigned
+
 signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
   --argstr version 2 --arg generation 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
 "$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
   release result-unsigned release-2
+
 anastroctl cluster release sign release-2 \
   --secure-boot-certificate /secure/anastro-keys/public/db.crt \
   --pcr-public-key /secure/anastro-keys/public/tpm2-pcr-public-key.pem
 ```
 
-`release sign` independently parses the UKI and verifies its architecture, Authenticode signature,
-configured db certificate, and signed PCR policy before it writes `SHA256SUMS.sig`. Nodes repeat
-those checks against the db certificate and PCR key built into their production image before they
-write the inactive slot.
+`release sign` parses the UKI and verifies its architecture, Authenticode signature, `db.crt`, and
+signed PCR policy before writing `SHA256SUMS.sig`. Every node repeats those exact checks against
+the trust material baked into its running image before writing the inactive slot.
 
-The signed `ANASTRO-SECURITY.json` uses compact JSON with a fixed field order and no trailing
-newline. Its schema is format 3. `epoch` is `1..=256`; `generation` is
-`1..=9223372036854775807`. Duplicate or unknown fields, alternate serialization, missing
-generation, zero, and overflow are rejected. Ordering is lexicographic by `(epoch, generation)`.
-Generation can restart at 1 only after raising the epoch. Keep a durable allocation ledger beside
-the signing keys. Rotating the operator key does not reset either number: add the new key through a
-config authorized by the old key, confirm every node trusts it, sign the next allocated generation
-with the new key, then remove the old key. Rotating the Secure Boot or PCR key requires reinstalling
-nodes and starts a new hardware trust lineage, not a silent generation reset.
+**Tracking `(epoch, generation)`:**
 
-There is no legacy-manifest bootstrap exception. Format 2 manifests do not bind generation and the
-new verifier rejects them. Nodes running the pre-generation verifier cannot admit format 3, so
-migrate them by reinstalling one replica at a time from a format 3 installer while preserving
-quorum. Accepting a legacy manifest in the public-release path would reopen the replay window that
-generation closes.
+- Releases are ordered by `(epoch, generation)`, not by the `version` string. Keep a simple ledger
+  next to your signing keys and increment `generation` for every release. You can only reset
+  `generation` back to `1` when you raise `epoch`.
+- Rotating your **operator key** does not reset either number: add the new key via `cluster apply`,
+  confirm every node has it, sign the next generation with the new key, then remove the old key.
+- Format 3 manifests bind `generation` directly; legacy format 2 manifests are rejected. To migrate
+  older pre-generation nodes, reinstall one replica at a time from a format 3 installer while
+  keeping quorum.
 
 :::note[Not yet]
-Releases aren't published to a registry or signed in CI. You build and sign each one yourself.
+OCI release registries and CI release signing. You build and sign releases yourself for now.
 :::
 
 ## Next

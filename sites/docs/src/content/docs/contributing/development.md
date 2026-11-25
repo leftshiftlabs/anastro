@@ -1,175 +1,128 @@
 ---
 title: Development setup
-description: The repository layout, the dev shell, and running Anastro's services, UI and sites from a checkout.
+description: Enter the Nix dev shell, run Anastro's services and UI locally or against a real cluster, regenerate schemas, and navigate the repository.
 sidebar:
   order: 1
 ---
 
-This page gets you from a clone to a running local stack. For whole clusters, see
-[Local clusters](/contributing/local-clusters/); for tests, [Testing](/contributing/testing/).
+Get from a fresh clone to a running local stack. For multi-node clusters on your machine, see
+[Local clusters](/contributing/local-clusters/); for test suites, see
+[Testing](/contributing/testing/).
 
-## The dev shell
+## Dev shell and dependencies
 
-Everything you need comes from the flake's dev shell:
-
-```sh
-nix develop            # or `direnv allow`: .envrc is `use flake`
-```
-
-It provides rustup (the toolchain comes from `rust-toolchain.toml`), `just`, `cargo-nextest`,
-`sqlx-cli`, Node 24, pnpm, PostgreSQL 17, `oasdiff`, `cargo-zigbuild` and Zig (static Linux
-builds for the dev clusters), `llvm-objcopy` and `vde_switch` (the VM cluster's network). It sets
-`DATABASE_URL` to the local database in `.data/pg`.
-
-Install the JavaScript dependencies once: the product UI, the agents sidecar and the sites are one
-pnpm workspace, with one lockfile at the repo root.
+Enter the Nix dev shell (or run `direnv allow`—`.envrc` runs `use flake`):
 
 ```sh
-pnpm install
+nix develop
+pnpm install   # web UI, agents sidecar, and sites share one pnpm workspace
 ```
+
+The dev shell provides `rustup` (pinned by `rust-toolchain.toml`), `just`, `cargo-nextest`,
+`sqlx-cli`, Node 24, `pnpm`, PostgreSQL 17, `oasdiff`, `cargo-zigbuild` + Zig (static Linux builds
+for local clusters), `llvm-objcopy`, and `vde_switch` (for the VM cluster network), and points
+`DATABASE_URL` at `.data/pg`.
 
 ## Develop against your own cluster
 
-Run the UI from your checkout with HMR while API calls use your real cluster:
+Run the UI from your checkout with HMR while sending API calls to a real cluster you're already
+enrolled in:
 
 ```sh
-just dev personal
+just dev personal   # omit `personal` to use ANASTRO_CONTEXT or your default context
 ```
 
-Replace `personal` with a context in your client file, or run `just dev` to use
-`ANASTRO_CONTEXT` or the file's current context. Your device must already be
-enrolled in that cluster. Use `anastroctl login` or
-[approve its key](#approve-another-device-by-its-key).
-The command builds the CLI from source, starts Vite,
-and opens a single-use sign-in link. Open that link rather than Vite's private
-port. Changes to React components and CSS update through HMR.
+`just dev` builds `anastroctl`, starts Vite on a private port, and opens a single-use sign-in link
+on a shared authenticated loopback origin (open that link rather than Vite's raw port). Because API
+calls travel over iroh as your enrolled device, actions touch real projects and machines—no local
+Postgres or daemon needed. Press `Ctrl-C` to stop.
 
-The page, API requests, terminals, and Vite's HMR socket share one authenticated
-loopback origin. API calls travel over iroh as your enrolled device. They use
-the cluster's real projects and machines, so actions in this UI change that
-cluster. No local database or daemon is needed. Ctrl-C stops Vite and the proxy.
-
-For the native app, install `tauri-cli` once, then run:
+For the native desktop app, install `tauri-cli` once and run:
 
 ```sh
 cargo install tauri-cli --locked
 just dev-app personal
 ```
 
-This opens **Anastro Dev**, with its own application identity so your installed
-Anastro app can stay open. UI changes use HMR. Tauri watches the desktop Rust
-code and the shared CLI and transport crates, rebuilding and restarting the
-development app when they change. `ANASTRO_CONTEXT` also overrides the desktop
-app's saved context at startup.
+This launches **Anastro Dev** with its own app ID so your installed Anastro app stays untouched,
+with HMR for React/CSS and automatic Rust rebuilds for desktop and shared CLI/transport crates.
 
-Both commands give Vite an available private port automatically. To keep the
-browser proxy on a specific port or print its link without opening it:
+Useful variants:
 
 ```sh
-just dev personal --listen 127.0.0.1:7482 --no-open
+just dev personal --listen 127.0.0.1:7482 --no-open                        # fixed port, print link
+cargo run -p anastroctl -- --context personal ui --dev-url http://127.0.0.1:5173  # attach to existing Vite
+just cli     # rebuild and install anastroctl to ~/.local/bin
+just app     # rebuild and restart the macOS app in ~/Applications
+just local   # both
 ```
-
-If you already have Vite running, the shared proxy is available directly:
-
-```sh
-cargo run -p anastroctl -- --context personal ui --dev-url http://127.0.0.1:5173
-```
-
-For a complete local install rather than a development session, `just cli`
-rebuilds and installs the CLI in `~/.local/bin`, `just app` rebuilds and restarts
-the macOS app in `~/Applications`, and `just local` does both.
 
 ### Build Anastro inside an Anastro machine
 
-Put a checkout at `/workspace/anastro` in a running machine, enter its dev
-shell, and run `pnpm install`. Then run this companion on your signed-in computer:
+Clone Anastro to `/workspace/anastro` inside a running machine, enter its dev shell, run
+`pnpm install`, and launch the dev companion from your signed-in computer:
 
 ```sh
 just dev-machine <machine> personal
-```
-
-For another checkout location:
-
-```sh
+# Or with a custom checkout path:
 just dev-machine <machine> personal /workspace/my-checkout
 ```
 
-The companion starts Vite inside the machine and prints a loopback URL. Open
-that URL in the machine's Browser tab, or ask the agent to open it with
-`browser_open`. Edit the remote checkout in the outer Anastro session and the
-inner UI updates through HMR. The outer session keeps running while you change
-the inner UI.
+The companion starts Vite inside the machine and prints a loopback URL to open in that machine's
+**Browser** tab (or ask the agent to open it with `browser_open`). API requests, streams, and
+WebSockets tunnel over your terminal session using your computer's enrolled device—no device key or
+cookie ever enters the guest, and no firewall change is needed.
 
-Guests cannot reach the cluster's private network. The companion carries API
-requests, streaming responses and WebSockets over the existing authenticated
-terminal connection. It uses your computer's enrolled device, so the machine
-can act as you while the companion runs. No device key or sign-in cookie goes
-into the guest, and no firewall change or public port is needed.
-
-Ctrl-C closes the development server and API connection. If the companion
-disappears, the guest closes them after about 20 seconds without its heartbeat.
-
-This workflow updates the UI against the cluster's deployed API. Rust API or
-agent-sidecar changes still need their own local stack or a cluster deployment.
-Viewing a machine's dev server directly in your computer's browser needs port
-forwarding, which is not built yet; use the machine's Browser tab for now.
+Press `Ctrl-C` to close the dev server and tunnel (if the companion disconnects, the guest shuts it
+down after ~20 seconds). This workflow targets the cluster's deployed API; Rust API or sidecar
+changes still need a local stack or cluster deployment.
 
 ### Approve another device by its key
 
-For a computer that can reach the cluster's nodes over iroh, print its key
-there with `anastroctl account device id` (or run `anastroctl login`, which
-prints a join string and waits). From a computer already signed in, approve it:
+On a computer that can reach your cluster over iroh, run `anastroctl account device id` (or
+`anastroctl login` to print a join string and wait), then approve it from an already-enrolled
+machine:
 
 ```sh
 cargo run -p anastroctl -- --context personal account device approve <endpoint-id-or-join-string> --name anastro-dev
 ```
 
-Add `--expires-in-days 1` for a temporary device. The private key stays on the
-new computer. A computer without a client file for the cluster signs in with a
-link instead: `anastroctl account device link` here, `anastroctl login --enroll
-'<link>'` there.
+Pass `--expires-in-days 1` for a temporary dev device. If the new machine doesn't have a client
+file yet, generate a sign-in link with `anastroctl account device link` and run
+`anastroctl login --enroll '<link>'` there instead.
 
-## Run the services locally
+## Run services locally
 
-Each recipe runs one service in the foreground; use a terminal per service.
+Start each service in its own terminal:
 
-| Command | What it runs |
-| --- | --- |
-| `just apid` | A local Postgres in `.data/pg` (socket only) and `apid` on `127.0.0.1:7443`, plain HTTP. The device ID in `.data/iroh/bootstrap-admin`, if present, becomes the first admin. |
-| `just machined` | The node's iroh endpoint on `127.0.0.1:7444`: the node API, with `apid`'s API forwarded. Admits any peer (`--iroh-allow-any`). |
-| `just schedd` | The scheduler and reconcilers against the local database: placement, idle spin-down, workspace GC. |
-| `just web` | Vite on `http://localhost:5173`, proxying `/v1`, `/api` and `/healthz` to `apid` (set `ANASTRO_API` to point it elsewhere). |
-| `just agents` | The agents sidecar on `127.0.0.1:7445`, reloading on change. |
+| Command | Starts |
+|---|---|
+| `just apid` | Local Postgres in `.data/pg` + `apid` on `127.0.0.1:7443` (API docs at `/api/docs`; `.data/iroh/bootstrap-admin` becomes first admin if present) |
+| `just machined` | Node iroh endpoint on `127.0.0.1:7444` forwarding to `apid` (`--iroh-allow-any`) |
+| `just schedd` | Scheduler and reconcilers (placement, idle spin-down, workspace GC) |
+| `just web` | Vite on `http://localhost:5173` proxying `/v1`, `/api`, and `/healthz` to `apid` (override with `ANASTRO_API`) |
+| `just agents` | Agents sidecar on `127.0.0.1:7445` with live reload |
 
-With `just apid` running, the API reference is at http://127.0.0.1:7443/api/docs.
+Database helpers: `just db-up`, `just db-down`, and `just db-reset`. SQL migrations live in
+`crates/db/migrations` and run automatically when `apid` boots.
 
-The database recipes: `just db-up` (start it, creating it if needed), `just db-down`,
-`just db-reset` (delete and recreate it). Migrations live in `crates/db/migrations` and run when
-`apid` starts.
-
-To validate a config repo with the CLI from source:
+Validate a config repo using `anastroctl` from source:
 
 ```sh
-cargo run -p anastroctl -- -C examples/prod validate
+cargo run -p anastroctl -- -C examples/prod cluster validate
 ```
 
 ## Generated files
 
-The OpenAPI documents, the Cedar policies and the config JSON Schema are generated from the Rust
-code, and the TypeScript clients from the documents. After changing an API or a config type:
+OpenAPI specs, Cedar policies, config JSON Schemas, and TypeScript API clients are all generated
+from Rust code. Whenever you change an API or config type, regenerate and commit them (CI fails on
+drift):
 
 ```sh
 just codegen
 ```
 
-That runs `cargo xtask codegen` (`api/openapi/{cluster,node,dwfs,maintenance}.json`,
-`api/policies/*`, `schema/anastro.{config,node}.schema.json`), then the web UI's and the sidecar's
-codegen (`web/src/api/cluster.d.ts`, `api/openapi/agents.json`,
-`agents/src/anastrod/cluster.d.ts`). Commit the generated files with the change; CI fails on
-drift.
-
-The docs site's reference pages are generated too. After changing the CLI or the config, rebuild
-`anastroctl` and regenerate them:
+After changing CLI flags or config fields, also regenerate the docs reference pages:
 
 ```sh
 cargo build -p anastroctl
@@ -183,81 +136,76 @@ pnpm --filter @anastro/docs gen:config
 just check
 ```
 
-It runs what CI runs: `cargo fmt --check`, `clippy` with warnings as errors,
-`cargo xtask codegen --check`, `cargo test --workspace` (against the local database), and the web
-UI's and sidecar's typecheck and tests. `just fmt` formats the Rust code. The sites have their
-own check: `pnpm check` at the repo root.
+Runs the full CI gate locally: RustSec/cargo-deny, desktop workspace compile, `cargo fmt --check`,
+`clippy -D warnings`, `cargo xtask codegen --check`, `cargo test --workspace`, and web/sidecar
+typechecks and tests. Format Rust with `just fmt`. Check the sites with `pnpm check` at the repo
+root.
 
 ## The sites
 
-The public sites are part of the pnpm workspace at the repo root (`pnpm-workspace.yaml`), with
-`web/` and `agents/`:
+| Directory | Site | Dev command |
+|---|---|---|
+| `sites/docs` | Documentation (`docs.anastro.dev`, Astro + Starlight) | `pnpm dev:docs` |
+| `sites/landing` | Landing page (Vite) | `pnpm dev:landing` |
+| `sites/brand` | Shared `tokens.css` and SVG marks | — |
 
-| Directory | Site | Dev server |
-| --- | --- | --- |
-| `sites/docs` | These docs (Astro + Starlight), deployed to docs.anastro.dev | `pnpm dev:docs` |
-| `sites/landing` | The landing page (Vite) | `pnpm dev:landing` |
-| `sites/brand` | Shared brand assets: `tokens.css` and the mark, used by both | — |
-
-`pnpm build` at the repo root builds every project, the sites with the UI and the sidecar;
-`pnpm --filter './sites/*' build` builds the sites alone. Nix builds `web/` and `agents/` from the
-same lockfile (`nix/web.nix`, `nix/agents.nix`), each fetching only its own dependencies.
-Writing guidelines for the docs are in `sites/docs/STYLE.md`.
+Run `pnpm build` at the repo root to build everything, or `pnpm --filter './sites/*' build` for
+just the sites. Docs writing guidelines live in `sites/docs/STYLE.md`.
 
 ## Repository layout
 
-```
-crates/            the Rust workspace (below)
-web/               the web UI: Vite, React 19, TanStack Router and Query, Tailwind v4
-agents/            the Pi Durable sidecar (Node, Hono + zod-openapi)
-api/openapi/       committed OpenAPI documents
-api/policies/      Cedar schemas and policies generated from the documents' x-roles
-schema/            JSON Schemas for anastro.toml and node files
-examples/          config repos: prod (3 control-plane nodes) and single-node
-docs/spec.md       the design spec
-sites/             docs, landing page and brand assets
+```text
+crates/            Rust workspace (see below)
+web/               Web UI (Vite, React 19, TanStack Router & Query, Tailwind v4)
+agents/            Pi Durable sidecar (Node, Hono + zod-openapi)
+desktop/           Tauri desktop and iOS apps
+api/openapi/       Generated OpenAPI 3.1 specs
+api/policies/      Generated Cedar schemas and policies (from OpenAPI x-roles)
+schema/            Generated JSON Schemas for anastro.toml and node files
+examples/          Sample config repos (single-node and 3-node prod)
+docs/spec.md       Full design spec
+sites/             Docs site, landing page, and shared brand assets
 nix/
-  package.nix      anastrod and anastroctl (anastroctl as a separate `ctl` output)
-  web.nix          the web UI build that anastrod embeds
-  agents.nix       the agents sidecar build
-  secureboot-keys.nix  `nix run .#secureboot-keys -- <dir>`: Secure Boot and PCR keys
-  secureboot-sign.nix  local signing of unsigned images without putting private keys in Nix
-  modules/         the node image: anastro.nix (services), image.nix (disk image, UKI, installer, ISO), slim.nix
-  cluster.nix      a config repo as one QEMU VM per node on a shared network
-  clusters/        config repos for the VM clusters: single, ha
-  tests/           NixOS VM tests: single, ha, iso
-  dev/             the VM dev cluster's launcher, dev keys and VM additions
-  guest/           the machines' guest image and kernel, and the KVM test lane
-  kvm-e2e/         the KVM end-to-end lane and the Linux-only test runner
-  kvm-cluster/     the KVM dev cluster
+  package.nix      anastrod and anastroctl (`ctl` output)
+  web.nix          Embedded web UI Nix build
+  agents.nix       Agents sidecar Nix build
+  secureboot-*.nix Key generation and local out-of-store signing tools
+  modules/         Node OS image (anastro.nix, image.nix, slim.nix)
+  cluster.nix      Multi-node QEMU VM cluster launcher
+  clusters/        Config repos for local VM clusters (single, ha)
+  tests/           NixOS VM test suites (single, ha, iso)
+  dev/             Dev cluster scripts, dev keys, and VM overlays
+  guest/           Linux microVM guest image, kernel, and KVM test lane
+  kvm-e2e/         Full KVM end-to-end lane and Linux-only test runner
+  kvm-cluster/     Local 3-node KVM container cluster
 ```
 
 ### Crates
 
-| Crate | What it is |
-| --- | --- |
-| `anastrod` | The multi-call daemon. Roles: `apid`, `machined`, `schedd`, `secretd`, `keyd`, `opd`, `relay`, `hostagent`, `dwfsd`, each its own systemd unit. |
-| `anastroctl` | The operator CLI: config, apply, unseal, cluster and node operations over iroh, and the user-facing commands. |
-| `api` | The axum routers with utoipa annotations, the source of the OpenAPI documents and Cedar policies; the auth gate; and `machined`'s node logic (rendering services, upgrades, backups) under `src/node`. |
-| `api-types` | Request and response types shared by the server and generated clients. |
-| `config` | `anastro.toml` and `nodes/<name>.toml` types, merging, validation, apply diffs and the JSON Schema. |
-| `db` | Postgres access shared by every role, and the migrations. |
-| `iroh-transport` | HTTP/1.1 over iroh streams, forwarding to `apid`, enrolled-endpoint checks, and the relay server. |
-| `secretd` | The cluster secret store: the KEK in memory, envelope encryption, a local socket. |
-| `keyd` | The built-in DWFS key provider. |
-| `scheduler` | `schedd`'s placement of machines on hosts, and the reconcilers behind it. |
-| `hostagent` | Runs machines as Cloud Hypervisor microVMs on worker and converged nodes: network, disks, live moves, secrets and git credentials. |
-| `guest` | `anastro-guest`, the agent (and PID 1) inside every microVM, serving commands and terminals over vsock. |
-| `agent-proto` | Wire types between host agents, the control plane and the guest agent. |
-| `fakehost` | An in-process host agent for deterministic tests of scheduling, exec routing and host failures. |
-| `dwfs-engine` | The runner-side core of the workspace filesystem. |
-| `dwfs-control` | The DWFS control plane: catalog, leases, head CAS, locations, lease tokens, GC, repacking, accounting. |
-| `dwfs-frontends` | How a DWFS volume reaches the kernel: FUSE on Linux (exported into microVMs by `virtiofsd`), NFSv3 on macOS. |
-| `dwfsd` | The DWFS runner on a Linux host, one per host. |
-| `objstore` | Named object stores: clients, object layout, runners' lease-scoped credentials, presigned uploads, store checks and migration. |
-| `inference` | Inference accounts and the gateway's provider side: credential sealing, gateway tokens, the Codex login, metering. |
-| `integrations` | The GitHub App, the 1Password resolver (`opd`), connectors (remote MCP servers), and the encryption their credentials are kept under. |
-| `agents-client` | The client for the agents sidecar, generated at build time from `api/openapi/agents.json`. |
-| `telemetry` | Logging and tracing setup. |
-| `xtask` | `cargo xtask codegen [--check]`. |
-| `netwatch` | A vendored copy of netwatch 0.19.3 with one fix (a failed rebind is retried), patched in for iroh. Excluded from the workspace's lints and tests. |
+| Crate | Purpose |
+|---|---|
+| `anastrod` | Multi-call daemon binary (`apid`, `machined`, `schedd`, `secretd`, `keyd`, `opd`, `relay`, `hostagent`, `dwfsd`) |
+| `anastroctl` | User and operator CLI |
+| `api` | Axum routers + utoipa annotations, Cedar auth gate, and `machined` node logic (`src/node`) |
+| `api-types` | Shared API request/response types |
+| `config` | `anastro.toml` + node file parsing, merging, validation, apply diffs, and JSON Schema |
+| `db` | Shared Postgres pool and SQL migrations |
+| `iroh-transport` | HTTP/1.1 over iroh streams, `apid` forwarding, peer allowlisting, and built-in relay |
+| `secretd` | Cluster secret store (in-memory KEK, envelope encryption, Unix socket) |
+| `keyd` | Built-in DWFS workspace key provider |
+| `scheduler` | Machine placement and background reconcilers (`schedd`) |
+| `hostagent` | Cloud Hypervisor microVM runner (networking, disks, live moves, secrets, git broker) |
+| `guest` | `anastro-guest` PID 1 inside microVMs (commands and terminals over vsock) |
+| `agent-proto` | Wire protocol between control plane, `hostagent`, and `anastro-guest` |
+| `fakehost` | In-process mock host agent for deterministic API/scheduler tests |
+| `dwfs-engine` | Runner-side core of the snapshotted workspace filesystem |
+| `dwfs-control` | DWFS control plane (catalog, leases, head CAS, locations, GC, repacking) |
+| `dwfs-frontends` | Kernel mounts: FUSE on Linux (via `virtiofsd`), NFSv3 on macOS |
+| `dwfsd` | Per-host DWFS daemon on Linux workers |
+| `objstore` | S3/R2/Garage/local object stores, scoped host credentials, probes, and migration |
+| `inference` | Model accounts, gateway tokens, Codex/Claude/Antigravity logins, and token metering |
+| `integrations` | GitHub App, 1Password resolver (`opd`), remote MCP connectors, and credential sealing |
+| `agents-client` | Build-time generated Rust client for `api/openapi/agents.json` |
+| `telemetry` | Logging and OTLP setup |
+| `xtask` | `cargo xtask codegen [--check]` |
+| `netwatch` | Vendored `netwatch` 0.19.3 with one rebind-retry patch for iroh |

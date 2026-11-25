@@ -1,120 +1,110 @@
 ---
 title: Secrets
-description: Keep the cluster's credentials in secrets.age, get them to nodes, and bring sealed nodes back.
+description: Manage cluster credentials in secrets.age, unseal nodes, rotate keys, and enable 1Password for project secrets.
 sidebar:
   order: 5
 ---
 
-The cluster's own credentials (storage keys, the backup key, Postgres passwords, signing keys) live
-in **`secrets.age`**, an encrypted file in the config repo. `anastroctl` decrypts it on your
-workstation and sends each node exactly the secrets its config needs. This page covers the bundle,
-getting secrets to nodes, sealed nodes, and the cluster secret store.
+Cluster-level credentials—storage keys, backup encryption keys, Postgres passwords, and signing
+keys—live in **`secrets.age`**, an encrypted file in your config repo. `anastroctl` decrypts it on
+your workstation and pushes each node only the secrets its config needs.
 
-Project secrets for machines don't go here: they come from [1Password](#1password).
+Project secrets for machines (API keys, `.env` files) don't go here—those come from
+[1Password](#1password).
 
-## The bundle
+## The `secrets.age` bundle
 
-`secrets.age` maps secret paths to values, encrypted with [age](https://age-encryption.org) to the
-keys in `[secrets] recipients`. It's ASCII-armored, so it's safe to commit and diffs as a file.
+`secrets.age` maps secret paths (`lowercase/with_underscores-and-dashes`) to values, encrypted with
+[age](https://age-encryption.org) to the keys listed in `[secrets] recipients`. Because it's
+ASCII-armored ciphertext, it's safe to commit to git.
 
 ```toml
 [secrets]
-recipients = ["age1…", "age1…"]        # one per person who may decrypt it
+recipients = ["age1…", "age1…"]   # everyone authorized to decrypt the bundle
 ```
 
 ```sh
-anastroctl cluster key age            # your recipient (makes ~/.config/anastro/age.key)
-anastroctl cluster bundle init                # generate the cluster's own secrets the bundle lacks
-anastroctl cluster bundle set backup/encryption_key   # prompts without echo, or reads stdin
+anastroctl cluster key age                                # print your recipient (creates age.key)
+anastroctl cluster bundle init                            # generate built-in cluster secrets
+anastroctl cluster bundle set backup/encryption_key       # hidden prompt or stdin
 openssl rand -hex 32 | anastroctl cluster bundle set backup/encryption_key
-anastroctl cluster bundle list                  # paths only, never values
+anastroctl cluster bundle list                            # paths only, never values
 anastroctl cluster bundle delete old/thing
 ```
 
-Config files refer to a secret by path: `"secret:storage/backups/access_key_id"`. Paths are
-lowercase letters, digits, `_` and `-`, separated by `/`.
+Config files reference secrets as `"secret:<path>"`.
 
-`cluster bundle init` generates, once each: the Postgres passwords (`postgres/*`), the workspace keys
-(`dwfs/root_key`, `dwfs/lease_signing_key`), the inference keys, the integration keys, the admin
-recovery key (`auth/recovery_key`) and the secret store's key (`secrets/kek`).
+`cluster bundle init` generates every internal key that isn't already present: Postgres passwords
+(`postgres/*`), workspace keys (`dwfs/root_key`, `dwfs/lease_signing_key`), inference and
+integration keys, the admin recovery key (`auth/recovery_key`), and the secret store's KEK
+(`secrets/kek`). Any `init`, `set`, or `delete` re-encrypts the bundle to the current `recipients`
+list, so newly added recipients take effect on the next edit.
 
-The bundle is re-encrypted to the current recipients whenever `cluster bundle set`, `delete` or `init` changes
-it. Adding a recipient therefore takes effect on the next change.
-
-:::danger[Keep the bundle]
-`secrets.age` and an identity that opens it are needed to rebuild the cluster from backups. It holds
-the only copy of `dwfs/root_key`: lose it and every workspace is unreadable. Keep more than one
-recipient, and the identities somewhere other than the cluster.
+:::danger[Back up `secrets.age` and your age keys]
+You need `secrets.age` and at least one matching age private key to restore from backups. It also
+holds the only copy of `dwfs/root_key`—lose it and every workspace becomes unreadable. Add more
+than one recipient and store the private keys off-cluster.
 :::
 
 ## Send secrets to nodes
 
 ```sh
-anastroctl cluster unseal                     # every node in the context
+anastroctl cluster unseal          # all nodes in your active context
 anastroctl cluster unseal -n cp2
 ```
 
-`unseal` sends each node the secrets its config (from the repo) references, plus the Postgres
-passwords in HA mode and the keys its features use. Worker-only nodes get only the secrets for
-their OTLP headers. Nodes report which secrets they lack, never values.
+`unseal` pushes each node the secrets referenced by its config (plus HA Postgres passwords and
+enabled feature keys; worker-only nodes only receive OTLP header secrets). Each node seals its
+secrets to its TPM with `systemd-creds` under `/var`, injects them into services as systemd
+credentials, and automatically restarts any service whose secret changed—no `cluster apply` needed.
 
-On the node, each secret is sealed with `systemd-creds` to its TPM and stored on `/var`, and opened
-on every boot. A service that uses a secret gets it as a systemd credential, and restarts when
-`unseal` brings a new value; no `apply` is needed.
-
-**To change a secret**, set it in the bundle, then send it:
-
-```sh
-anastroctl cluster bundle set storage/backups/secret_access_key
-anastroctl cluster unseal
-```
-
-**To add a secret a new config needs**, `unseal` before `apply`: `apply` refuses a config that
-references a secret the node doesn't have.
+- **Rotating a secret:** update it with `cluster bundle set`, then run `cluster unseal`.
+- **Adding a secret for a new config change:** run `cluster unseal` *before* `cluster apply`,
+  because nodes reject a config referencing a secret they don't hold yet.
 
 ## Sealed nodes
 
-A node whose config needs a secret it doesn't hold is **sealed**: it serves its node API but starts
-none of its services, and `anastroctl node status` reports `secrets` failing. It starts them once it has
-everything.
+If a node's config requires a secret it doesn't have, it stays **sealed**: its node API answers
+(reporting `secrets` failing in `anastroctl node status`), while all other services wait.
 
-A sealed control-plane node also asks its peers. Every 5 seconds it shows each peer its signed
-config, and a peer sends the secrets it holds if one of its own operator keys signed that config,
-it's for another node in the same `control_plane`, and it's pinned to the endpoint asking. So a
-replaced node in a 3-node cluster unseals itself once you `apply` it a config.
+In a 3- or 5-node cluster, a sealed control-plane node asks its peers every 5 seconds. A peer hands
+over the secrets if the requesting node's config is signed by a trusted operator key, belongs to the
+same `control_plane`, and is pinned to that peer's endpoint ID. That means a replaced node unseals
+itself automatically after `anastroctl cluster apply`.
 
-A config is pinned when `apply` or `bootstrap` signs it with the endpoints in your client file.
-One signed with `anastroctl cluster config sign` (for an `ANASTROCFG` disk) isn't, and its node waits for
-`anastroctl cluster unseal`. A single node has no peers: after a reinstall, run `unseal` or `bootstrap`.
+Configs signed offline with `anastroctl cluster config sign` (for `ANASTROCFG` disks) aren't pinned
+to an endpoint ID, so peers won't auto-unseal them—run `anastroctl cluster unseal` manually. Single
+nodes have no peers and always unseal via `unseal` or `bootstrap`.
 
-## Rotate the secret store's key
+## Rotate the secret store KEK
 
 ```sh
 anastroctl cluster bundle rekey --kek
 ```
 
-This writes a new `secrets/kek` into the bundle, sends it to every control-plane node, waits until
-each has re-encrypted every stored secret with it, then drops the old key. Run it again after a
-failure and it carries on. Commit the updated `secrets.age`.
+This writes a fresh `secrets/kek` to `secrets.age`, pushes it to every control-plane node, waits for
+all stored secrets to re-encrypt under the new key, and drops the old one. If interrupted, simply
+re-run it to finish, then commit the updated `secrets.age`.
 
 ## The cluster secret store
 
-Besides the bundle, control-plane nodes run a secret store in Postgres, encrypted with
-`secrets/kek` and served by `secretd`. It needs a signed-in cluster admin.
+Control-plane nodes also run an encrypted secret store in Postgres (`secretd`), wrapped by
+`secrets/kek`. Cluster admins manage it with:
 
 ```sh
 anastroctl cluster secret list
-anastroctl cluster secret set <path>              # stdin or a prompt
-anastroctl cluster secret get <path> --reveal     # needs a recent sign-in; audited
-anastroctl cluster secret rotate <path>           # 32 random bytes nobody sees
+anastroctl cluster secret set <path>            # stdin or hidden prompt
+anastroctl cluster secret get <path> --reveal   # requires recent device sign-in; audited
+anastroctl cluster secret rotate <path>         # generates 32 random bytes nobody sees
 anastroctl cluster secret delete <path>
 ```
 
-Every write, read and reveal is an audit event.
+Every write, read, and reveal is audited.
 
 ## Deliver store secrets to services
 
-Set a service consumer on a cluster-store secret to deliver new versions as systemd credentials:
+You can attach service consumers to a non-bootstrap secret in the cluster store so new versions
+deliver directly as systemd credentials:
 
 ```sh
 anastroctl cluster secret set storage/workspaces/secret_access_key --consumer apid
@@ -122,50 +112,44 @@ anastroctl cluster secret get storage/workspaces/secret_access_key
 anastroctl cluster secret rotate storage/workspaces/secret_access_key --value
 ```
 
-`set` replaces the consumer list with the names you pass; repeat `--consumer` for more services.
-`rotate --value` reads the replacement value from stdin or a hidden prompt. A rotation without
-`--value` generates 32 random bytes. `get` shows versions and consumers without revealing values.
-Use `get <path> --reveal --version <number>` to inspect the retained previous version when needed.
+- `--consumer` (repeatable) sets the list of services receiving that secret; removing a consumer or
+  deleting the secret removes its delivered credential.
+- `rotate --value` prompts or reads a replacement from stdin; omitting `--value` generates 32 random
+  bytes. Use `get <path> --reveal --version <n>` to inspect a retained previous version.
+- Nodes roll out updated credentials and restart consumers one node at a time. If a restart fails or
+  stalls, that node holds the rollout lock until it succeeds on retry so two nodes never restart at
+  once. (If that node is permanently lost, verify its restart job has stopped before clearing the
+  lock—see the
+  [storage secrets validation notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/storage-secrets-validation.md).)
 
-The node preserves configured credentials a consumer still needs, replaces matching secret
-sources with the new value, and restarts consumers one node at a time. Deleting a secret or
-removing a consumer removes its delivered credential. A failed or long restart keeps its
-reservation until that node completes a successful retry, so another node cannot overlap it.
-If the owning node disappears permanently, an operator must verify its restart jobs have ended
-before manually releasing that reservation. The
-[storage validation notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/storage-secrets-validation.md)
-describe that recovery operation.
-
-Bootstrap keys stay in the bundle workflow, including database credentials, DWFS keys, inference
-and integration keys, the recovery key and the secret-store KEK. Store delivery also excludes
-`secretd`, `keyd`, Postgres and etcd themselves. Keep `secrets.age` current for reinstall and
-disaster recovery; store delivery does not replace the bundle.
+Bootstrap keys—Postgres passwords, DWFS keys, inference/integration keys, the recovery key, and
+`secrets/kek`—always stay in `secrets.age`, and store delivery excludes `secretd`, `keyd`,
+Postgres, and `etcd`. Keep `secrets.age` up to date for reinstalls and disaster recovery.
 
 :::note[Not yet]
-The bundle takes only age X25519 recipients, without YubiKey or SSH keys, and
-`[secrets] unseal` is accepted but not read: TPM and peer unsealing are always on.
+YubiKey or SSH age recipients (only X25519 keys are supported today). `[secrets] unseal` is
+accepted in config but ignored—TPM and peer unsealing are always enabled.
 :::
 
 ## 1Password
 
-Project secrets come from 1Password, which orgs connect themselves ([Secrets](/using/secrets/)).
-The cluster only has to turn it on:
+To let orgs connect 1Password for [project secrets](/using/secrets/), enable the integration in
+`anastro.toml`:
 
 ```toml
 [integrations.onepassword]
 enabled = true
-connect_url = ""      # optional: an org's 1Password Connect server instead of 1Password's SDK
+connect_url = ""   # optional: point at an org's 1Password Connect server instead of the SDK
 ```
 
-It needs `onepassword/kek`, which `cluster bundle init` generates, and `integrations/kek`. Run
-`bundle init` if the bundle predates them, then `cluster unseal` and `cluster apply`. Nothing else
-is installed: the image carries 1Password's SDK. Control-plane nodes then run `opd`, which holds the
-key that seals the orgs' service account tokens, and `op-sdk`, which reaches 1Password with them.
-Both need outbound HTTPS to 1Password (`*.1password.com`, or `connect_url`).
+If your bundle predates `onepassword/kek` or `integrations/kek`, run `anastroctl cluster bundle
+init`, then `cluster unseal` and `cluster apply`. Nothing extra needs to be installed—the node image
+bundles the 1Password SDK (`op-sdk`) alongside `opd`, which seals org service-account tokens.
+Control-plane nodes need outbound HTTPS to `*.1password.com` (or your `connect_url`).
 
-Without `[integrations.onepassword]`, the UI shows no Secrets settings and `org 1password` commands
-say it's off.
+When disabled, 1Password settings stay hidden in the UI and `org 1password` commands report it's
+off.
 
 ## Next
 
-[Object storage](/operate/storage/): the buckets these credentials open.
+[Object storage](/operate/storage/): configure the buckets for backups and workspaces.

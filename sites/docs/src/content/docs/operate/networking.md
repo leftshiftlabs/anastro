@@ -1,114 +1,106 @@
 ---
 title: Networking
-description: How anastroctl and hosts reach nodes over iroh, the relays, who nodes let in, and which ports to open.
+description: How clients and workers connect over iroh, relays, firewall rules, etcd mTLS, and optional Cloudflare Tunnels.
 sidebar:
   order: 10
 ---
 
-Everything that manages a cluster, and every host that runs machines, talks to nodes over
-[iroh](https://iroh.computer): QUIC connections authenticated by each end's key. Nodes need no
-public IP and no inbound port beyond iroh's. This page covers relays, which peers a node admits,
-the ports, and reaching the web UI.
+Every client, host agent, and node connects over [iroh](https://iroh.computer): end-to-end
+encrypted QUIC authenticated by each peer's cryptographic key. Nodes need no public IP and no
+inbound TCP port.
 
-## How clients reach a node
+## How clients reach nodes
 
-Your client file pins each node by its endpoint ID (see
-[the client file](/operate/config-repo/#the-client-file)). `anastroctl` dials that ID, trying the
-`addrs` you listed directly and the node's relay alongside, and upgrades to a direct path when it
-can. Addresses and relay URLs are only hints: the connection succeeds only if the node holds the
-pinned key.
+Your [client file](/operate/config-repo/#the-client-file) pins every node by its `node_id`.
+`anastroctl` dials that key—trying direct `addrs` and the node's relay in parallel and upgrading to
+a direct path whenever possible. Addresses and relay URLs are just hints; the handshake fails unless
+the remote peer proves it owns the pinned key.
 
-Each node has one endpoint, on UDP port 7444, owned by `machined`. It serves the node API itself and
-passes the cluster API to `apid`, so the node API keeps working when `apid` or Postgres is down.
+Each node owns a single iroh endpoint on UDP 7444 (`machined`), serving the node API directly and
+forwarding cluster API streams to `apid`. That keeps the node API reachable even if `apid` or
+Postgres is down.
 
 ## Relays
 
-A relay carries traffic between two endpoints that can't reach each other directly. It sees only
-encrypted datagrams.
+Relays forward encrypted datagrams when two endpoints can't punch through directly (relays never see
+plaintext).
 
 ```toml
 # anastro.toml
 [iroh]
-run_relay = true                        # each control-plane node runs a relay
+run_relay = true                      # every control-plane node runs a relay
 
 # nodes/cp1.toml
 [node.iroh]
-relay_url = "http://10.10.0.11:3340"    # this node's own relay
+relay_url = "http://10.10.0.11:3340"  # this node's home relay
 ```
 
-- With `run_relay`, every control-plane node runs a relay on its private address, port 3340, and
-  needs `network.private.cidr` and its own `relay_url`. No two nodes may share a relay URL.
-- A node's `relay_url` is its fixed home relay, so its address (endpoint ID plus relay) never
-  changes and needs no discovery. Put the same URL in the client file's `relay`.
-- A worker-only node's `relay_url` is one of the control-plane nodes' relays; its host agent
-  reaches every control-plane node through their relays when it can't connect directly.
-- Without `run_relay`, a `relay_url` must be listed in `iroh.relays`, for relays you run elsewhere.
+- With `run_relay = true`, each control-plane node runs a relay on TCP 3340 on its private IP and
+  must set a unique `relay_url` (copy that URL into your client file's `relay` field).
+- Worker-only nodes set `relay_url` to one of your control-plane nodes' relays.
+- Without `run_relay`, list your own external relays in `iroh.relays`.
 
-Public relays and iroh's public discovery are never used. Relays admit only endpoints the cluster
-knows.
+Anastro never uses public iroh relays or public discovery—relays only forward traffic for enrolled
+cluster endpoints.
 
 ## Who a node admits
 
-A node refuses any peer right after the handshake unless it's one of:
+Nodes drop unknown peers right after the QUIC handshake, admitting only:
 
-| Peer | Admitted because | Gets |
+| Peer | Authorized via | Access |
 |---|---|---|
-| Your operator key | It's in `cluster.operator_keys` of the config the node runs | Admin on the node API; on the cluster API, only listing, cordoning, draining and rebalancing hosts |
-| A signed-in device | A user approved its key, or it redeemed a link | What the user's roles allow |
-| Another node | It's registered, or named in the node's signed config | Cluster traffic |
-| A host agent | It registered, with its node's proof | The agent protocol only |
+| Operator key | Listed in running `cluster.operator_keys` | Full node API admin; host list/cordon/drain/rebalance on cluster API |
+| Enrolled device | Approved by a user or enrolled via link | That user's org and project roles |
+| Cluster node | Registered or listed in signed config | Cluster traffic |
+| Host agent | Registered with node proof | Host-agent protocol only |
 
-Postgres holds the list of devices and nodes; every node keeps a copy, so enrolled peers still get
-in while Postgres is down. A revoked device is cut off within seconds.
+Every node caches the enrolled peer list from Postgres locally so existing peers can still connect
+if Postgres goes down. Revoked devices are cut off within seconds.
 
-## Ports
+## Firewall and ports
 
-The image's firewall drops everything else.
+The node OS firewall drops all inbound traffic except:
 
-| Port | Protocol | From | For |
+| Port | Proto | Allowed from | Purpose |
 |---|---|---|---|
-| 7444 | UDP | Anywhere | The node's iroh endpoint: node API, cluster API, peers |
-| 7445 | UDP | Anywhere | A host's agent: commands, terminals and live moves of its machines |
+| 7444 | UDP | Anywhere | Node iroh endpoint (node API, cluster API, peers) |
+| 7445 | UDP | Anywhere | Worker host agent (commands, terminals, live moves) |
 | 5432 | TCP | `network.private.cidr` | Postgres |
-| 8008 | TCP | `network.private.cidr` | Patroni's API (3 or 5 nodes) |
-| 2379, 2380 | TCP | `network.private.cidr` | etcd client and peer (3 or 5 nodes) |
-| 5433, 8009 | TCP | `network.private.cidr` | The other Postgres major and its Patroni, during a [major upgrade](/operate/upgrades/#upgrade-postgres-to-a-new-major-version) |
-| 3340 | TCP | `network.private.cidr` | The node's relay, with `iroh.run_relay` |
+| 8008 | TCP | `network.private.cidr` | Patroni API (3 or 5 nodes) |
+| 2379, 2380 | TCP | `network.private.cidr` | `etcd` client and peer (3 or 5 nodes) |
+| 5433, 8009 | TCP | `network.private.cidr` | Parallel Postgres + Patroni during a [major upgrade](/operate/upgrades/#upgrade-postgres-to-a-new-major-version) |
+| 3340 | TCP | `network.private.cidr` | Built-in relay (`iroh.run_relay`) |
+| 3901, 3903 | TCP | `network.private.cidr` | In-cluster Garage (`storage` role) |
 
-Outbound, nodes reach the backups and workspaces stores, the Cloudflare API (for R2 temporary
-credentials), your OTLP endpoint, the Nix caches hosts fetch machine environments from, and the
-model providers, GitHub and 1Password.
+Keep control-plane nodes on a low-latency private LAN—every HA Postgres commit waits for a replica.
+See [Ports and protocols](/reference/ports/) for loopback sockets, guest vsock ports, and outbound
+destinations.
 
-Keep control-plane nodes on one private network with low latency between them: every commit waits
-for a replica.
+## Machine network isolation
 
-## Machines' network
+Linux machines each get a stable IP (preserved across live moves) and reach the public internet
+through host NAT. Host `nftables` rules block them from reaching other machines, the host itself,
+private/CGNAT/link-local ranges, the host's LAN, or any non-default route.
 
-The rules below describe Linux machines. Dedicated Mac workers use Tart's isolated Softnet
-network; the worker module requires a Softnet-enabled build. Physical enforcement remains a
-hardware verification gate. See [Hosts](/operate/hosts/#apple-silicon-macos-workers).
+Web traffic (TCP 80 and 443) passes through `anastro-egress` on the host, which inspects package
+registries and logs SNI/hostnames. QUIC (UDP 443) is inspected for hostname and dropped for package
+registries so clients fall back to TCP. See [Package firewall](/operate/package-firewall/).
 
-Each machine has its own address, the same on any host, and reaches the internet through NAT on its
-host. It can't reach other machines, its host, private and link-local ranges, the host's LAN, or any
-network the host routes to other than by its default route.
+Dedicated Mac workers use Tart's isolated Softnet network instead
+([Apple Silicon macOS workers](/operate/hosts/#apple-silicon-macos-workers)).
 
-Its web connections (TCP 80 and 443) go through the host's egress proxy, `anastro-egress`, which
-checks npm, PyPI, crates.io, Go, RubyGems and Maven packages and logs every connection's hostname. QUIC (UDP 443) goes out
-directly once the proxy has read its hostname, except to the registries, where clients fall back
-to TCP. Other TCP and UDP ports go out as they are. See
-[Package firewall](/operate/package-firewall/).
+## `etcd` peer certificates
 
-## etcd peer certificates
-
-In HA clusters, etcd peers use mutual TLS with per-member identities. Keep certificates in
-the encrypted secrets bundle, and renew them before expiry:
+HA clusters secure `etcd` peer traffic with mutual TLS using per-member certificates stored in
+`secrets.age`. Renew leaf certificates before expiry:
 
 ```sh
 anastroctl cluster bundle renew-etcd
 anastroctl cluster unseal
 ```
 
-Rotate the peer CA in stages so every member trusts the new CA before using it:
+Rotate the `etcd` peer CA in three stages—waiting for every node to receive each stage before moving
+on—so all members trust the new CA before switching to it:
 
 ```sh
 anastroctl cluster bundle etcd-ca prepare
@@ -119,50 +111,43 @@ anastroctl cluster bundle etcd-ca finish
 anastroctl cluster unseal
 ```
 
-Wait for every node to receive each stage before continuing. Commit the updated `secrets.age`
-and retain it with the config repo. Private-network firewall rules still apply to etcd ports.
+Commit the updated `secrets.age` afterward.
 
-## The web UI
+## Reaching the web UI
 
-`anastroctl ui` opens the web UI in your browser, signed in as your device: it forwards the cluster
-API over iroh to a port on `localhost`. It needs a device the cluster knows (see
-[the first admin](/operate/install-nodes/#the-first-admin)).
-
-Signing in a device (`anastroctl login`, invites, recovery links) and `anastroctl cluster recover`
-go over iroh too: the nodes and relays admit a new device's key once someone approves it, a link's
-key while the link is live, and the bundle's recovery key, each only for that. Nothing needs an
-HTTPS endpoint.
+The API and web UI intentionally have no public HTTPS endpoint. `anastroctl ui` and the native apps
+connect over iroh as your enrolled device; device sign-in (`anastroctl login`, invites, recovery
+links) and `anastroctl cluster recover` travel over iroh as well.
 
 ## Cloudflare Tunnel
 
-The tunnel is optional. It gives the cluster public hostnames without a public IP or an inbound
-port, for three things only:
+An optional, locally managed Cloudflare Tunnel exposes public hostnames without opening inbound
+ports or needing a public IP—strictly for three things:
 
-- **Relays.** One hostname per control-plane node, such as `relay-1.example.com`. Relays are
-  stateful, so they can't share a hostname. Cloudflare sees only encrypted traffic.
-- **A hooks hostname**, such as `hooks.example.com`. It carries GitHub's webhooks and redirects
-  (see [GitHub](/using/github/)), and the cluster's signed `/.well-known/anastro`, which clients
-  use to find the cluster's nodes again when they move.
-- Nothing else. The API and the web UI are never on the tunnel; everything else gets a 404.
+- **Per-node relays** (e.g. `relay-1.example.com`, one hostname per control-plane node since relays
+  are stateful). Cloudflare only sees encrypted iroh traffic.
+- **One hooks hostname** (e.g. `hooks.example.com`) for GitHub webhooks, GitHub/connector OAuth
+  redirects, and the cluster's signed `/.well-known/anastro` discovery document.
+- **Nothing else.** The API and web UI are never routed through the tunnel; everything else returns
+  `404`.
 
-The tunnel is locally managed: its ingress comes from the cluster's config, not the Cloudflare
-dashboard, so nobody with access to the Cloudflare account can point a hostname at a service on
-your private network. Each control-plane node runs `cloudflared` as its own user, and the node's
-firewall lets it reach only Cloudflare and its own ingress.
+Ingress rules come strictly from your signed cluster config (not the Cloudflare dashboard), and the
+node firewall restricts `cloudflared` to Cloudflare's edge and its own local ingress ports.
 
-To set it up, with `cloudflared` on your workstation:
+Set up the tunnel with `cloudflared` on your workstation:
 
 ```sh
-cloudflared tunnel login                           # once, for the zone
-cloudflared tunnel create anastro                  # prints the tunnel's ID
+cloudflared tunnel login
+cloudflared tunnel create anastro
 anastroctl cluster bundle set cloudflare/tunnel_credentials < ~/.cloudflared/<tunnel-id>.json
 cloudflared tunnel route dns anastro hooks.example.com
-cloudflared tunnel route dns anastro relay-1.example.com   # and one per control-plane node
+cloudflared tunnel route dns anastro relay-1.example.com   # one per control-plane node
 ```
 
-Then turn it on in `anastro.toml`, give each control-plane node its relay hostname, and apply:
+Enable it in `anastro.toml` and point each control-plane node's `relay_url` at its tunnel hostname:
 
 ```toml
+# anastro.toml
 [cloudflare]
 enabled        = true
 tunnel_id      = "<tunnel-id>"
@@ -171,31 +156,27 @@ hooks_hostname = "hooks.example.com"
 
 [iroh]
 run_relay = true
-```
 
-```toml
 # nodes/cp1.toml
 [node.iroh]
 relay_url = "https://relay-1.example.com"
 ```
 
 ```sh
-anastroctl cluster unseal      # sends the credentials to the nodes
+anastroctl cluster unseal
 anastroctl cluster apply
 ```
 
-Cloudflare's free Universal SSL certificate covers names one level under your zone
-(`hooks.example.com`), not deeper (`hooks.anastro.example.com`), unless you add a certificate for
-that level.
+Note that Cloudflare's free Universal SSL covers single-level subdomains (`hooks.example.com`), not
+deeper ones (`hooks.anastro.example.com`).
 
-With the tunnel on, `cluster apply` also signs the cluster's `/.well-known/anastro`: its nodes,
-relays and operator keys. Sign-in links carry the operator keys, and clients trust a document
-only if one of those keys signed it, because Cloudflare ends TLS for the hooks hostname. A new
-workstation can add a cluster by name: `anastroctl login hooks.example.com --operator-key <key>`.
+With the tunnel active, `cluster apply` signs `/.well-known/anastro` with your operator key so new
+workstations can discover the cluster by hostname:
+`anastroctl login hooks.example.com --operator-key <key>`.
 
 :::note[Not yet]
-WireGuard between sites (`[network.wireguard]`) and relay-only nodes (`roles = ["relay"]`) aren't
-built. The tunnel hasn't been tested against Cloudflare itself yet.
+Site-to-site WireGuard (`[network.wireguard]`) and standalone relay nodes (`roles = ["relay"]`).
+The Cloudflare Tunnel integration has not yet been tested against live Cloudflare infrastructure.
 :::
 
 ## Next

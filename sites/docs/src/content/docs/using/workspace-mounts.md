@@ -1,38 +1,34 @@
 ---
 title: Workspace mounts
-description: Read a snapshot locally or take exclusive ownership of a stopped machine's workspace for editing.
+description: Mount a machine snapshot read-only on your computer, or take exclusive ownership of a stopped machine's workspace to edit locally.
 sidebar:
-  order: 12
+  order: 13
 ---
 
-Mount a machine's workspace on your workstation to use local tools against its files. Mounts
-require an enrolled device, access to the machine's project, and an S3 or R2 workspace store.
-A node-local store cannot serve a workstation mount. Linux uses FUSE; macOS uses loopback NFS.
-Native macOS kernel-mount and FSEvents verification remains a hardware test gate.
+Mount a machine's workspace on your own workstation to use your local editor, IDE, or search tools
+directly on its files. Mounting requires an enrolled device, project access, and an S3 or R2
+workspaces store (node-local stores cannot be mounted remotely). Linux mounts over FUSE; macOS
+mounts over loopback NFS.
 
 ## Read a snapshot
 
-Create an empty mount directory outside `/Volumes` and run:
+Create an empty mount directory outside `/Volumes` and mount the latest committed snapshot (or pass
+`--snapshot <fs_id>` for an earlier one):
 
 ```sh
 mkdir -p ~/anastro-workspace
 anastroctl cluster fs mount <machine> ~/anastro-workspace
-```
-
-The default is the machine's current committed snapshot. To select an earlier one:
-
-```sh
 anastroctl cluster fs mount <machine> ~/anastro-workspace --snapshot <fs_id>
 ```
 
-The snapshot must be **Portable**, meaning its files have reached object storage. This mount is
-read-only, so the machine can keep working. Leave the CLI running while you use it and press
-Ctrl-C to unmount. If project access or the grant is revoked, the mount loses access.
+The snapshot must be **Portable** (already uploaded to object storage). Read-only mounts don't
+interrupt the machine—it can keep running while you browse. Leave the command running and press
+`Ctrl-C` to unmount. If your project access or grant is revoked, access stops immediately.
 
-## Edit the live workspace
+## Edit a workspace locally
 
-Writable takeover requires project editor access and explicit confirmation using the machine's
-UUID, even if you select the machine by name:
+Taking writable ownership requires project `editor` access and explicit confirmation using the
+machine's UUID (even if you name the machine):
 
 ```sh
 anastroctl machine get <machine>
@@ -40,24 +36,27 @@ anastroctl cluster fs mount <machine> ~/anastro-workspace \
   --write --confirm 'take over <machine UUID>'
 ```
 
-Anastro stops the machine and waits for its previous writer to finish and upload its checkpoint.
-The workstation then owns the branch exclusively. The machine cannot resume or move while this
-writer is active. An expired lease alone is not enough to take over files that are still waiting
-for upload.
+Anastro stops the machine, waits for its previous host to finish uploading its final checkpoint, and
+gives your workstation exclusive ownership of the branch. While mounted writable, the machine cannot
+resume or move.
 
-When finished, close programs using the directory and press Ctrl-C. The CLI detaches the
-filesystem, takes the final checkpoint, uploads it and releases the reservation. The machine
-stays stopped until you run `anastroctl machine resume <machine>` or use it again.
+When you're done, close any programs holding files open in the mount directory and press `Ctrl-C`.
+`anastroctl` unmounts cleanly, takes a final checkpoint, uploads it, and releases ownership. The
+machine stays stopped until you run `anastroctl machine resume <machine>` or use it again.
 
 ## Recover an interrupted mount
 
-Keep `~/.cache/anastro/dwfs` on the workstation that owned the writer. It contains the journal
-and packs needed to finish an interrupted upload. Rerun the writable mount on that workstation
-and let recovery finish before resuming the machine.
+If your laptop loses power, disconnects, or fails to unmount cleanly while holding a writable mount:
 
-If unmounting fails because a program still has files open, the CLI keeps the writer alive.
-Close those files and press Ctrl-C again to retry. Do not delete its state directory to clear
-the error. Recovery guards keep machine cleanup and another writer from discarding these files.
+- **Don't delete `~/.cache/anastro/dwfs`.** That directory holds the local journal and data packs
+  needed to finish uploading your edits.
+- If `Ctrl-C` fails to unmount because a program still has files open, `anastroctl` keeps the writer
+  alive—close those programs and press `Ctrl-C` again.
+- After a crash, re-run the writable mount command on the same workstation and let recovery finish
+  uploading before resuming the machine. Recovery guards prevent cleanup or another host from
+  discarding your unuploaded edits in the meantime.
 
-See [Machines](/using/machines/#snapshots-and-history) to pin a snapshot, and
-[Object storage](/operate/storage/) for upload durability and garbage collection.
+## Next
+
+- [Machines](/using/machines/#snapshots-and-history): inspect, diff, and pin snapshots.
+- [Object storage](/operate/storage/): checkpoint durability and garbage collection.
