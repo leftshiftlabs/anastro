@@ -587,10 +587,12 @@ in
           "AF_INET6"
           "AF_UNIX"
         ];
-        # opd's socket (§19.4), and secretd's (§8.2).
+        # opd's socket (§19.4), secretd's (§8.2), and keyd's admin socket,
+        # for `cluster bundle rekey --dwfs-root` and org shreds (§13.13).
         SupplementaryGroups = [
           "anastro-opd"
           "anastro-secretd"
+          "anastro-keyd"
         ];
       };
     };

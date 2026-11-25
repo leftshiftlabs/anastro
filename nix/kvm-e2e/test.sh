@@ -160,6 +160,10 @@ step "its workspace: dwfsd's FUSE mount on the host, shared at /workspace (§13.
 for unit in anastro-keyd anastro-dwfsd; do
   active "$unit.service" || fail "$unit isn't running"
 done
+# apid reaches keyd's admin socket (rekeys, org shreds, §13.13): it runs in keyd's group.
+keyd_gid=$(on getent group anastro-keyd | cut -d: -f3)
+apid_groups=$(on sh -c 'grep ^Groups: /proc/$(systemctl show -p MainPID --value anastro-apid)/status' | cut -d: -f2 | tr -s '\t' ' ')
+contains " $keyd_gid " " $apid_groups " "apid's groups (anastro-keyd is $keyd_gid)"
 contains nodev "$(on findmnt -n -o OPTIONS --mountpoint /var/lib/anastro-vms)" "the host VM storage mount options"
 m1=$(machine_field m1 id)
 ws1=$(machine_field m1 workspace)
