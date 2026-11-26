@@ -763,6 +763,26 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
             .all(|(_, v)| !v.to_str().unwrap_or("").contains(&token)),
         "the gateway token never reaches the provider"
     );
+    // A gateway token is for the gateway only: nowhere else is it its user.
+    let auth = format!("Bearer {token}");
+    for (method, path) in [
+        (Method::GET, "/v1/orgs"),
+        (Method::GET, "/v1/projects"),
+        (Method::GET, "/v1/inference/accounts"),
+        (Method::POST, "/v1/inference/tokens"),
+    ] {
+        let (status, _, _) = c
+            .call_on(
+                0,
+                method.clone(),
+                path,
+                None,
+                &[("authorization", auth.as_str()), ("anastro-org", "acme")],
+                (method == Method::POST).then(|| json!({ "org": "acme", "ttl_seconds": 60 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
 
     let mut plain = request.clone();
     plain["stream"] = json!(false);
