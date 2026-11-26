@@ -926,6 +926,14 @@ async fn take_effect(
             p if p.starts_with("postgres.") && !super::services::controlplane(new) => {
                 actions.push(format!("{p}: stored; a worker node runs no Postgres"))
             }
+            "secrets.unseal" => actions.push(
+                if super::secrets::at_rest(new) {
+                    "secrets: kept sealed on the node, from the next convergence pass"
+                } else {
+                    "secrets: none kept at rest, from the next convergence pass; a reboot leaves the node sealed until a peer or the operator unseals it"
+                }
+                .into(),
+            ),
             "postgres.synchronous" => actions.push(synchronous(&state.postgres, new).await?),
             "postgres.max_connections" => {
                 max_connections(state, new.postgres.max_connections, &mut actions).await?

@@ -309,7 +309,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     });
     if let (Some(cfg), Some(secrets)) = (&config, &secrets) {
         let restored = secrets
-            .restore()
+            .restore(anastro_api::node::secrets_at_rest(cfg))
             .await
             .context("unsealing the node's secrets")?;
         tracing::info!(count = restored, "unsealed the secrets this node holds");

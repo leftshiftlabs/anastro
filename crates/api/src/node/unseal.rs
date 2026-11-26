@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anastro_api_types::{SecretValues, SignedConfig};
-use anastro_config::{required_secrets, wanted_secrets};
+use anastro_config::{UnsealMethod, required_secrets, wanted_secrets};
 use anastro_iroh_transport::{
     Client, Endpoint, EndpointAddr, EndpointId, Method, Peer, TransportAddr, UNSEAL_ALPN,
 };
@@ -133,6 +133,7 @@ pub async fn ask_peers(endpoint: Endpoint, store: &ConfigStore, secrets: &Secret
         // Peers trust only operator keys, so they're shown the config as one
         // signed it, under any deploy changes (§4.4).
         if let (Some(signed), Some(cfg)) = (store.operator_signed(), store.config())
+            && cfg.secrets.unseals(UnsealMethod::Quorum)
             && let Some(me) = cfg.node.as_ref().map(|n| n.name.clone())
             && !signed.endpoints.is_empty()
         {

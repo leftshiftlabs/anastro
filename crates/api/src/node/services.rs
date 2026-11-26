@@ -2252,6 +2252,9 @@ pub fn spawn_converge(state: super::NodeState) {
                 continue;
             };
             let result = async {
+                if let Some(secrets) = &state.secrets {
+                    secrets.settle(super::secrets::at_rest(&cfg)).await?;
+                }
                 super::store_consumers::sync(&state, &layout).await?;
                 let plan = plan(&cfg, &layout)?;
                 converge(&cfg, &plan, &layout).await?;

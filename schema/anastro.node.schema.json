@@ -1455,6 +1455,7 @@
       "type": "object",
       "properties": {
         "unseal": {
+          "description": "How a node gets its secrets back after a reboot (§8.4); none named\nmeans all of them.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/UnsealMethod"
@@ -1477,11 +1478,22 @@
       "additionalProperties": false
     },
     "UnsealMethod": {
-      "type": "string",
-      "enum": [
-        "tpm2",
-        "quorum",
-        "manual"
+      "oneOf": [
+        {
+          "description": "The node keeps its secrets on `/var`, sealed to its TPM.",
+          "type": "string",
+          "const": "tpm2"
+        },
+        {
+          "description": "The node asks its control-plane peers for them.",
+          "type": "string",
+          "const": "quorum"
+        },
+        {
+          "description": "The operator sends them (`anastroctl cluster unseal`), which always works.",
+          "type": "string",
+          "const": "manual"
+        }
       ]
     },
     "Observability": {

@@ -36,7 +36,7 @@ pub use config::ConfigStore;
 pub use pg_upgrade::resume as resume_pg_upgrade;
 pub use postgres::Postgres;
 pub use reset::Reset;
-pub use secrets::Secrets;
+pub use secrets::{Secrets, at_rest as secrets_at_rest};
 pub use services::spawn_converge;
 pub use system::boot_blessed;
 pub use upgrade::bless_release;

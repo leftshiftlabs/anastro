@@ -1023,6 +1023,8 @@ pub struct Git {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
+    /// How a node gets its secrets back after a reboot (§8.4); none named
+    /// means all of them.
     #[serde(default)]
     pub unseal: Vec<UnsealMethod>,
     #[serde(default)]
@@ -1031,6 +1033,12 @@ pub struct Secrets {
     /// (`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it.
     #[serde(default = "yes")]
     pub store: bool,
+}
+
+impl Secrets {
+    pub fn unseals(&self, method: UnsealMethod) -> bool {
+        self.unseal.is_empty() || self.unseal.contains(&method)
+    }
 }
 
 impl Default for Secrets {
@@ -1046,8 +1054,11 @@ impl Default for Secrets {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum UnsealMethod {
+    /// The node keeps its secrets on `/var`, sealed to its TPM.
     Tpm2,
+    /// The node asks its control-plane peers for them.
     Quorum,
+    /// The operator sends them (`anastroctl cluster unseal`), which always works.
     Manual,
 }
 

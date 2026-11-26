@@ -1,8 +1,8 @@
 //! Secrets on a node (§8). The operator sends a node the secrets its config
-//! needs (`anastroctl cluster unseal`); the node keeps each one sealed with
-//! `systemd-creds` (to the TPM when there is one) and unseals them itself on
-//! every boot. Until it has all of them it is sealed: nothing that needs one
-//! starts.
+//! needs (`anastroctl cluster unseal`); unless `[secrets] unseal` leaves out
+//! `tpm2`, the node keeps each one sealed with `systemd-creds` (to the TPM
+//! when there is one) and unseals them itself on every boot. Until it has all
+//! of them it is sealed: nothing that needs one starts.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use anastro_api_types::{Problem, SecretValues, SecretsStatus};
-use anastro_config::{Config, Role, required_secrets, valid_secret_path};
+use anastro_config::{Config, Role, UnsealMethod, required_secrets, valid_secret_path};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -64,7 +64,18 @@ impl Secrets {
     }
 
     /// Unseal what the node already holds into `dir`. Returns how many.
-    pub async fn restore(&self) -> anyhow::Result<usize> {
+    /// Not kept at rest (`at_rest` false), they're dropped instead.
+    pub async fn restore(&self, at_rest: bool) -> anyhow::Result<usize> {
+        if !at_rest {
+            let dropped = self.drop_sealed()?;
+            if dropped > 0 {
+                tracing::warn!(
+                    count = dropped,
+                    "dropped the sealed secrets: `[secrets] unseal` leaves out tpm2"
+                );
+            }
+            return Ok(0);
+        }
         let entries = match std::fs::read_dir(&self.sealed) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -132,7 +143,7 @@ impl Secrets {
             bail!("invalid secret path {bad:?}");
         }
         let _storing = self.storing.lock().await;
-        store_all(self, values).await?;
+        store_all(self, values, at_rest(cfg)).await?;
         let unsealed = self.missing(cfg).is_empty();
         if unsealed {
             self.unsealed.notify_one();
@@ -148,11 +159,111 @@ impl Secrets {
             .collect()
     }
 
-    async fn store(&self, path: &str, value: &str) -> anyhow::Result<()> {
+    async fn store(&self, path: &str, value: &str, at_rest: bool) -> anyhow::Result<()> {
+        if at_rest {
+            self.seal(path, value.as_bytes()).await?;
+        } else {
+            self.forget_sealed(path)?;
+        }
+        self.write_plain(path, value.as_bytes())
+    }
+
+    /// Keep what the node holds at rest, or not, as `at_rest` says: seal what
+    /// has no sealed copy, or drop every sealed copy.
+    pub async fn settle(&self, at_rest: bool) -> anyhow::Result<()> {
+        let _storing = self.storing.lock().await;
+        if !at_rest {
+            let dropped = self.drop_sealed()?;
+            if dropped > 0 {
+                tracing::info!(
+                    count = dropped,
+                    "dropped the sealed secrets: `[secrets] unseal` leaves out tpm2"
+                );
+            }
+            return Ok(());
+        }
+        let mut sealed = 0;
+        for path in self.held()? {
+            if self.sealed.join(cred(&path)).exists() {
+                continue;
+            }
+            let value = std::fs::read(self.dir.join(&path))?;
+            self.seal(&path, &value).await?;
+            sealed += 1;
+        }
+        if sealed > 0 {
+            tracing::info!(count = sealed, "sealed the secrets this node holds");
+        }
+        Ok(())
+    }
+
+    /// Every path held in plaintext.
+    fn held(&self) -> anyhow::Result<Vec<String>> {
+        let mut paths = Vec::new();
+        let mut dirs = vec![self.dir.clone()];
+        while let Some(dir) = dirs.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).context(format!("reading {}", dir.display())),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let file = entry.path();
+                if entry.file_type()?.is_dir() {
+                    dirs.push(file);
+                    continue;
+                }
+                // A write's temporary file has a `.`, which no path has.
+                if let Some(path) = file
+                    .strip_prefix(&self.dir)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .filter(|p| valid_secret_path(p))
+                {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Remove every sealed copy, keeping the markers beside them.
+    fn drop_sealed(&self) -> anyhow::Result<usize> {
+        let entries = match std::fs::read_dir(&self.sealed) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e).context(format!("reading {}", self.sealed.display())),
+        };
+        let mut n = 0;
+        for entry in entries {
+            let file = entry?.path();
+            if file.extension().is_some_and(|e| e == "cred") {
+                std::fs::remove_file(&file)
+                    .with_context(|| format!("removing {}", file.display()))?;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            std::fs::File::open(&self.sealed)?.sync_all()?;
+        }
+        Ok(n)
+    }
+
+    fn forget_sealed(&self, path: &str) -> anyhow::Result<()> {
+        let file = self.sealed.join(cred(path));
+        match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context(format!("removing {}", file.display())),
+        }
+    }
+
+    async fn seal(&self, path: &str, value: &[u8]) -> anyhow::Result<()> {
         let name = path.replace('/', ".");
         std::fs::create_dir_all(&self.sealed)?;
         std::fs::set_permissions(&self.sealed, std::fs::Permissions::from_mode(0o700))?;
-        let file = self.sealed.join(format!("{name}.cred"));
+        let file = self.sealed.join(cred(path));
         let tmp = file.with_extension("tmp");
         // Bound to the TPM too when there is one; never left to systemd-creds'
         // own guess about whether /var/lib/systemd is persistent.
@@ -169,7 +280,7 @@ impl Secrets {
             .spawn()
             .context("running systemd-creds")?;
         let mut stdin = child.stdin.take().expect("piped");
-        stdin.write_all(value.as_bytes()).await?;
+        stdin.write_all(value).await?;
         drop(stdin);
         let out = child.wait_with_output().await?;
         if !out.status.success() {
@@ -183,16 +294,13 @@ impl Secrets {
         std::fs::File::open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, &file)?;
         std::fs::File::open(&self.sealed)?.sync_all()?;
-        self.write_plain(path, value.as_bytes())
+        Ok(())
     }
 
     /// Forget `path`: its sealed copy and its plaintext.
     pub(super) fn forget(&self, path: &str) -> anyhow::Result<bool> {
         let mut gone = false;
-        for file in [
-            self.sealed.join(format!("{}.cred", path.replace('/', "."))),
-            self.dir.join(path),
-        ] {
+        for file in [self.sealed.join(cred(path)), self.dir.join(path)] {
             match std::fs::remove_file(&file) {
                 Ok(()) => gone = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -303,6 +411,15 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+fn cred(path: &str) -> String {
+    format!("{}.cred", path.replace('/', "."))
+}
+
+/// Whether `cfg` keeps the node's secrets at rest (§8.4).
+pub fn at_rest(cfg: &Config) -> bool {
+    cfg.secrets.unseals(UnsealMethod::Tpm2)
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -434,7 +551,7 @@ async fn put_secrets(
             .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
     }
     let _storing = secrets.storing.lock().await;
-    store_all(secrets, &body.values)
+    store_all(secrets, &body.values, at_rest(&cfg))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     if !body.values.is_empty() {
@@ -469,7 +586,11 @@ async fn put_secrets(
     Ok(Json(status))
 }
 
-async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyhow::Result<()> {
+async fn store_all(
+    secrets: &Secrets,
+    values: &BTreeMap<String, String>,
+    at_rest: bool,
+) -> anyhow::Result<()> {
     let garage_rotation = values
         .keys()
         .any(|path| path.ends_with("/garage_credential_generation"));
@@ -488,7 +609,7 @@ async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyh
                 .filter(|(path, _)| path.ends_with("/garage_credential_generation")),
         )
     {
-        secrets.store(path, value).await?;
+        secrets.store(path, value, at_rest).await?;
     }
     if garage_rotation {
         secrets.finish_garage_rotation()?;
@@ -627,6 +748,51 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[tokio::test]
+    async fn keeps_nothing_at_rest_without_tpm2() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        std::fs::create_dir_all(root.join("sealed")).unwrap();
+        std::fs::write(root.join("sealed/secrets.kek.cred"), "old").unwrap();
+        std::fs::write(root.join("sealed/.garage-rotation-pending"), "pending\n").unwrap();
+        secrets.store("secrets/kek", "k", false).await.unwrap();
+        assert_eq!(secrets.read("secrets/kek").as_deref(), Some("k"));
+        assert!(
+            !root.join("sealed/secrets.kek.cred").exists(),
+            "an older sealed copy would come back at the next boot"
+        );
+
+        std::fs::write(root.join("sealed/postgres.anastro.cred"), "c").unwrap();
+        secrets.settle(false).await.unwrap();
+        assert!(!root.join("sealed/postgres.anastro.cred").exists());
+        assert!(root.join("sealed/.garage-rotation-pending").exists());
+
+        std::fs::write(root.join("sealed/postgres.anastro.cred"), "c").unwrap();
+        assert_eq!(secrets.restore(false).await.unwrap(), 0);
+        assert!(!root.join("sealed/postgres.anastro.cred").exists());
+        assert_eq!(
+            secrets.read("secrets/kek").as_deref(),
+            Some("k"),
+            "kept in memory"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn holds_only_secret_paths() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        secrets.write_plain("secrets/kek", b"k").unwrap();
+        secrets
+            .write_plain("storage/w/garage_rpc_secret", b"r")
+            .unwrap();
+        std::fs::write(root.join("plain/secrets/kek_previous.tmp"), "t").unwrap();
+        let mut held = secrets.held().unwrap();
+        held.sort();
+        assert_eq!(held, ["secrets/kek", "storage/w/garage_rpc_secret"]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn retirement_approval_survives_cleanup_but_not_a_new_identity() {
         let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
@@ -686,7 +852,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("sealed/.garage-rotation-pending"), "pending\n").unwrap();
 
-        assert_eq!(secrets.restore().await.unwrap(), 0);
+        assert_eq!(secrets.restore(true).await.unwrap(), 0);
         assert!(secrets.read("storage/w/garage_admin_token").is_none());
         assert!(root.join("sealed/.garage-rotation-pending").exists());
         std::fs::remove_dir_all(root).ok();
