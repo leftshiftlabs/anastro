@@ -285,9 +285,14 @@ pub struct NodeVersion {
     /// The OS image version this boot runs (`IMAGE_VERSION`).
     pub image_version: Option<String>,
     /// The boot reached `boot-complete.target`: a new version's boot is
-    /// blessed only then (§9.3).
+    /// blessed only after it (§9.3).
     #[serde(default)]
     pub boot_complete: bool,
+    /// The boot can no longer fall back to the previous slot on its own:
+    /// `systemd-bless-boot` blessed it and, on a production image, the
+    /// release floor records it (§9.3). Absent from releases before it.
+    #[serde(default)]
+    pub boot_blessed: Option<bool>,
 }
 
 /// Move a node to another OS image version (§9.3).

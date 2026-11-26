@@ -140,7 +140,7 @@ test("operators test real stores, request GC and see upgrade progress", async ()
     "GET /v1/fs/status": { last_gc_at: null, last_gc: null, restore_target: null, reindex_since: null },
     "POST /v1/fs/gc": { gc_requested_at: new Date().toISOString() },
     "POST /v1/operations/stores/workspaces/test": { node: "cp1", store: "workspaces", checks: [{ name: "range-get", ok: true }] },
-    "GET /v1/operations/version": { node: "cp1", version: "0.1", image_version: "2", boot_complete: false },
+    "GET /v1/operations/version": { node: "cp1", version: "0.1", image_version: "2", boot_complete: true, boot_blessed: false },
     "GET /v1/operations/postgres": { active: 17, from: 17, to: 18, phase: "replicating", tables: 10, tables_ready: 8, lag_bytes: 1024, differing: ["core.events"] },
   });
   renderApp("/fleet");
@@ -152,7 +152,7 @@ test("operators test real stores, request GC and see upgrade progress", async ()
   await user.click(screen.getByRole("button", { name: "Upgrades" }));
   expect(await screen.findByText("Postgres 17")).toBeInTheDocument();
   expect(screen.getByText("8 of 10 tables ready")).toBeInTheDocument();
-  expect(screen.getByText(/automatic rollback remains armed/)).toBeInTheDocument();
+  expect(screen.getByText(/waiting for the boot to be blessed/)).toBeInTheDocument();
 });
 
 test("admins browse the org's and the cluster's audit, filtered, with who each acted for", async () => {

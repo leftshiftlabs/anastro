@@ -1824,9 +1824,9 @@ pub async fn upgrade(
     rollout.finish(session).await
 }
 
-/// Wait for a rebooting node to come back: a new boot that completed (so a
-/// new version was kept or rolled back), every service up, and in HA mode its
-/// Postgres running again in the cluster.
+/// Wait for a rebooting node to come back: a new boot that's blessed (so a
+/// new version was kept or rolled back for good, §9.3), every service up, and
+/// in HA mode its Postgres running again in the cluster.
 async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> anyhow::Result<()> {
     let name = Some(node.name.as_str());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
@@ -1837,7 +1837,7 @@ async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> any
             "reboot" => session
                 .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
                 .await
-                .is_ok_and(|v| v.boot_id.as_deref() != boot && v.boot_complete),
+                .is_ok_and(|v| v.boot_id.as_deref() != boot && kept(&v)),
             "services" => session
                 .call_node::<NodeHealth>(name, Method::GET, "/v1/health", None)
                 .await
@@ -1865,6 +1865,12 @@ async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> any
         "{}: didn't come back from its reboot (waiting for {step})",
         node.name
     )
+}
+
+/// Whether a boot is past falling back on its own. A release from before
+/// `boot_blessed` (one rolled back to) says only that it completed.
+fn kept(v: &NodeVersion) -> bool {
+    v.boot_blessed.unwrap_or(v.boot_complete)
 }
 
 /// In HA mode, the leader goes last, so a restart-mode change restarts every
@@ -2032,6 +2038,24 @@ pub async fn apply_maintenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upgrade_waits_for_the_blessing_not_boot_complete() {
+        let v = |complete, blessed| NodeVersion {
+            node: "cp1".into(),
+            version: "0.1".into(),
+            git_sha: None,
+            boot_id: Some("b".into()),
+            image_version: Some("2".into()),
+            boot_complete: complete,
+            boot_blessed: blessed,
+        };
+        assert!(!kept(&v(true, Some(false))));
+        assert!(kept(&v(true, Some(true))));
+        // A release from before the field, rolled back to.
+        assert!(kept(&v(true, None)));
+        assert!(!kept(&v(false, None)));
+    }
 
     #[test]
     fn ci_keys_come_from_a_file_or_64_hex_characters() {

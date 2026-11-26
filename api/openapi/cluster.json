@@ -27303,9 +27303,16 @@
           "version"
         ],
         "properties": {
+          "boot_blessed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The boot can no longer fall back to the previous slot on its own:\n`systemd-bless-boot` blessed it and, on a production image, the\nrelease floor records it (§9.3). Absent from releases before it."
+          },
           "boot_complete": {
             "type": "boolean",
-            "description": "The boot reached `boot-complete.target`: a new version's boot is\nblessed only then (§9.3)."
+            "description": "The boot reached `boot-complete.target`: a new version's boot is\nblessed only after it (§9.3)."
           },
           "boot_id": {
             "type": [

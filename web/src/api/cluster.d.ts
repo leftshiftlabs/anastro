@@ -7800,8 +7800,14 @@ export interface components {
         };
         NodeVersion: {
             /**
+             * @description The boot can no longer fall back to the previous slot on its own:
+             *     `systemd-bless-boot` blessed it and, on a production image, the
+             *     release floor records it (§9.3). Absent from releases before it.
+             */
+            boot_blessed?: boolean | null;
+            /**
              * @description The boot reached `boot-complete.target`: a new version's boot is
-             *     blessed only then (§9.3).
+             *     blessed only after it (§9.3).
              */
             boot_complete?: boolean;
             /** @description Changes on every boot. */

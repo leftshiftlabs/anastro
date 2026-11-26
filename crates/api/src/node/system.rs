@@ -60,6 +60,7 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
             .map(|s| s.trim().to_owned()),
         image_version: image_version(),
         boot_complete: boot_complete().await,
+        boot_blessed: Some(boot_blessed().await),
     })
 }
 
