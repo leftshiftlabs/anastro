@@ -1517,6 +1517,52 @@ async fn an_unchanged_checkpoint_on_a_restored_branch_commits_its_head_again(poo
     assert_eq!((r.outcome, r.head), (CommitOutcome::Ok, Some(s1.clone())));
     assert_eq!(*links.0.lock().unwrap(), [(s1.to_string(), link)]);
 }
+
+/// dwfsd links an unchanged checkpoint (one before a stop) to the head it
+/// mounted, with no expected parent. That head has a parent, and was sealed
+/// under an earlier lease, here another runner's (a resume elsewhere).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_unchanged_checkpoint_links_a_head_sealed_under_another_lease(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a", "b"]).await;
+    let a = acquire(&db, "a", ws.branch).await.unwrap();
+    let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
+    let (s2, _) = commit(&db, &store, &a, Some(&s1), &[oid(2)], &[]).await;
+    portable(&db, &store, &a, &s1).await;
+    portable(&db, &store, &a, &s2).await;
+    catalog::release_lease(&mut db.write().await.unwrap(), "a", a.id)
+        .await
+        .unwrap();
+    let b = acquire(&db, "b", ws.branch).await.unwrap();
+    assert!(b.epoch > a.epoch);
+    let links = Links::default();
+    let link = anastro_api_types::dwfs::CheckpointLink {
+        thread: uuid::Uuid::new_v4(),
+        entry: "c/4".into(),
+        machine: uuid::Uuid::new_v4(),
+    };
+    let mut conn = db.write().await.unwrap();
+    let r = catalog::commit_snapshot(
+        &mut conn,
+        "b",
+        &catalog::Commit {
+            lease: b.id,
+            expected_parent: None,
+            epoch: b.epoch,
+            snapshot: s2.clone(),
+            manifest_key: dwfs_control::ids::snapshot_key(org, &s2),
+            format_version: "1.0".into(),
+        },
+        &store,
+        Some((&links, &link)),
+    )
+    .await
+    .unwrap();
+    assert_eq!((r.outcome, r.head), (CommitOutcome::Ok, Some(s2.clone())));
+    assert_eq!(*links.0.lock().unwrap(), [(s2.to_string(), link)]);
+}
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn read_only_grants_expire_and_never_take_from_rw(pool: PgPool) {
     use time::{Duration, OffsetDateTime};

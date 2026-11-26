@@ -1185,8 +1185,19 @@ pub async fn commit_snapshot(
     check_manifest_key(l.org, &c.snapshot, &c.manifest_key)?;
     let (verified, verified_size) =
         verify_snapshot_object(store, &c.manifest_key, &c.snapshot).await?;
-    let unchanged_checkpoint = c.expected_parent.as_ref() == Some(&c.snapshot);
-    let epoch_ok = verified.header.epoch == c.epoch
+    // dwfsd sends no expected parent when it links an unchanged checkpoint
+    // to its head, which may have been sealed under another lease (a fork, a
+    // restore, a resume elsewhere). Re-committing the head moves nothing; the
+    // transaction below rechecks it under lock.
+    let current_head: Option<String> =
+        sqlx::query_scalar("select head from dwfs.branches where id = $1")
+            .bind(branch)
+            .fetch_one(&mut *conn)
+            .await?;
+    let unchanged_checkpoint = c.expected_parent.as_ref() == Some(&c.snapshot)
+        || current_head.as_deref() == Some(c.snapshot.as_str());
+    let epoch_ok = unchanged_checkpoint
+        || verified.header.epoch == c.epoch
         || (verified.header.epoch < c.epoch
             && held_throughout(conn, branch, runner, verified.header.epoch, c.epoch).await?);
     if (!unchanged_checkpoint && verified.header.parent != c.expected_parent)
