@@ -1067,6 +1067,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
             env: Default::default(),
             tolerations: vec![],
             workspace: None,
+            call: None,
         },
         "test",
     )

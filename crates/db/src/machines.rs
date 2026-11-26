@@ -162,6 +162,8 @@ pub struct NewMachine {
     pub tolerations: Vec<String>,
     /// Its workspace and branch, made in the same transaction (§13.11).
     pub workspace: Option<(Uuid, Uuid)>,
+    /// The `Idempotency-Key` of the call making it: [`by_call`] finds it.
+    pub call: Option<String>,
 }
 
 /// The name a machine gets when it's given none.
@@ -197,7 +199,7 @@ pub async fn create_in(
     let inserted = sqlx::query(
         "insert into machines.machines (id, project_id, name, owner_id, creator_kind, creator_id, \
          thread_id, environment, cpus, memory_bytes, disk_bytes, env, tolerations, workspace_id, \
-         branch_id, capabilities) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+         branch_id, capabilities, created_call) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
          on conflict do nothing",
     )
     .bind(id)
@@ -216,6 +218,7 @@ pub async fn create_in(
     .bind(new.workspace.map(|w| w.0))
     .bind(new.workspace.map(|w| w.1))
     .bind(&new.capabilities)
+    .bind(&new.call)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -306,6 +309,25 @@ async fn event(
 pub async fn get(db: &Db, id: Uuid) -> Result<Option<Machine>, sqlx::Error> {
     let mut conn = db.read().await?;
     fetch(&mut conn, id).await
+}
+
+/// The machine `creator` made with the call `call`, destroyed or not.
+pub async fn by_call(
+    db: &Db,
+    creator_kind: &str,
+    creator_id: Uuid,
+    call: &str,
+) -> Result<Option<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(
+        machine!(),
+        " where m.creator_kind = $1 and m.creator_id = $2 and m.created_call = $3"
+    ))
+    .bind(creator_kind)
+    .bind(creator_id)
+    .bind(call)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 /// The machine called `name` in one of `projects`, if it still exists.

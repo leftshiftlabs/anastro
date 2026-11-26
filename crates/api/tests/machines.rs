@@ -2641,6 +2641,91 @@ async fn a_restarted_apid_marks_the_calls_it_left_running_interrupted(pool: PgPo
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_retried_create_gets_the_machine_it_made(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let t = c.thread().await;
+    let (token, _) = anastro_db::threads::mint_token(&c.db, t)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let create = async |key: &str, name: Option<&str>| {
+        let body = json!({ "project": c.project, "thread": t, "name": name });
+        let (status, _, bytes) = c
+            .send(
+                Method::POST,
+                "/v1/machines",
+                None,
+                Some(body),
+                &[("authorization", auth.as_str()), ("idempotency-key", key)],
+            )
+            .await;
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+        )
+    };
+
+    let (status, first) = create("t/1", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, again) = create("t/1", None).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], first["id"], "the retry gets the first one");
+    let (status, again) = create("t/1", Some("other")).await;
+    assert_eq!((status, &again["id"]), (StatusCode::OK, &first["id"]));
+    let (status, second) = create("t/2", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(second["id"], first["id"], "another call makes another");
+
+    // Two at once with one key: one makes it, the other gets it.
+    let (a, b) = tokio::join!(create("t/3", Some("raced")), create("t/3", Some("raced")));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CREATED],
+        "{a:?} {b:?}"
+    );
+    assert_eq!(a.1["id"], b.1["id"]);
+
+    // Keys are the caller's: alice's own "t/1" is a new call.
+    let (status, _, bytes) = c
+        .send(
+            Method::POST,
+            "/v1/machines",
+            Some(c.alice),
+            Some(json!({ "project": c.project })),
+            &[("idempotency-key", "t/1")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mine: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(mine["id"], first["id"]);
+    let elsewhere = project(&pool, "alice", "editor").await;
+    let (status, _, _) = c
+        .send(
+            Method::POST,
+            "/v1/machines",
+            Some(c.alice),
+            Some(json!({ "project": elsewhere })),
+            &[("idempotency-key", "t/1")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "the key made one elsewhere");
+
+    let (status, list) = c
+        .call(
+            Method::GET,
+            &format!("/v1/machines?project={}", c.project),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 4, "{list}");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
     let c = Cluster::with_workspaces(pool.clone()).await;
     let (h1, _h2) = two_hosts(&c).await;

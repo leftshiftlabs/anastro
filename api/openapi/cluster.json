@@ -6090,8 +6090,22 @@
         "tags": [
           "machines"
         ],
-        "summary": "Create a machine in a project, running, and optionally attached to a\nthread (a thread may attach it only to itself). With the filesystem on it\ngets a workspace (§13.11): empty, or forked from the snapshot `from`. It\nstarts once `schedd` places it on a host.",
+        "summary": "Create a machine in a project, running, and optionally attached to a\nthread (a thread may attach it only to itself). With the filesystem on it\ngets a workspace (§13.11): empty, or forked from the snapshot `from`. It\nstarts once `schedd` places it on a host. Retried with the same\n`Idempotency-Key`, it makes no second one: the retry gets the first.",
         "operationId": "create_machine",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "A retry with the same key gets the machine the first call made",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -6103,6 +6117,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "That call made it already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
           "201": {
             "content": {
               "application/json": {
@@ -6141,7 +6165,7 @@
             }
           },
           "409": {
-            "description": "The name is taken in the project",
+            "description": "The name is taken in the project, or the key made a machine in another",
             "content": {
               "application/json": {
                 "schema": {

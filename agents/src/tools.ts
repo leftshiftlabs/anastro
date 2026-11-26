@@ -322,22 +322,25 @@ export function machineTools(deps: ToolDeps): Extension {
           environment ??= source.environment;
           fork = { from, ...(source.capabilities ? { capabilities: source.capabilities } : {}), ...source.resources };
         }
-        const m = await unwrap(
-          await cluster.POST("/v1/machines", {
-            body: {
-              project: info.project,
-              thread: info.thread,
-              name: a.name || undefined,
-              ...fork,
-              ...(environment ? { environment } : {}),
-              ...(a.capabilities !== undefined ? { capabilities: a.capabilities } : {}),
-              ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
-              ...(a.memory_mib !== undefined ? { memory_bytes: a.memory_mib * 2 ** 20 } : {}),
-              ...(a.disk_gib !== undefined ? { disk_bytes: a.disk_gib * 2 ** 30 } : {}),
-            },
-            headers: headers(info, api),
-            signal: context.abortSignal,
-          }),
+        // The key makes a retry get the machine the first try made, so it can ask again.
+        const m = await again(context, async () =>
+          unwrap(
+            await cluster.POST("/v1/machines", {
+              body: {
+                project: info.project,
+                thread: info.thread,
+                name: a.name || undefined,
+                ...fork,
+                ...(environment ? { environment } : {}),
+                ...(a.capabilities !== undefined ? { capabilities: a.capabilities } : {}),
+                ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
+                ...(a.memory_mib !== undefined ? { memory_bytes: a.memory_mib * 2 ** 20 } : {}),
+                ...(a.disk_gib !== undefined ? { disk_bytes: a.disk_gib * 2 ** 30 } : {}),
+              },
+              headers: headers(info, api),
+              signal: context.abortSignal,
+            }),
+          ),
         );
         return text(`created ${describe(m)}`);
       }),

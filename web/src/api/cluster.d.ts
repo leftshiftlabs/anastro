@@ -1935,7 +1935,8 @@ export interface paths {
          * Create a machine in a project, running, and optionally attached to a
          *     thread (a thread may attach it only to itself). With the filesystem on it
          *     gets a workspace (§13.11): empty, or forked from the snapshot `from`. It
-         *     starts once `schedd` places it on a host.
+         *     starts once `schedd` places it on a host. Retried with the same
+         *     `Idempotency-Key`, it makes no second one: the retry gets the first.
          */
         post: operations["create_machine"];
         delete?: never;
@@ -14345,7 +14346,10 @@ export interface operations {
     create_machine: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description A retry with the same key gets the machine the first call made */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -14355,6 +14359,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description That call made it already */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -14388,7 +14401,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The name is taken in the project */
+            /** @description The name is taken in the project, or the key made a machine in another */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use super::activity::{self, Action, Change};
 use super::db as database;
-use super::exec::{Host, link};
+use super::exec::{Host, IDEMPOTENCY_KEY, link};
 use crate::auth::resource::{self, Kind};
 use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
@@ -273,7 +273,8 @@ async fn fork_source(
 /// Create a machine in a project, running, and optionally attached to a
 /// thread (a thread may attach it only to itself). With the filesystem on it
 /// gets a workspace (§13.11): empty, or forked from the snapshot `from`. It
-/// starts once `schedd` places it on a host.
+/// starts once `schedd` places it on a host. Retried with the same
+/// `Idempotency-Key`, it makes no second one: the retry gets the first.
 #[utoipa::path(
     post,
     path = "/v1/machines",
@@ -284,23 +285,48 @@ async fn fork_source(
         ("x-roles" = json!(["project:editor", "thread"])),
         ("x-resource" = json!({ "kind": "project", "body": "project" })),
     ),
+    params(("Idempotency-Key" = Option<String>, Header, description = "A retry with the same key gets the machine the first call made")),
     request_body = CreateMachine,
     responses(
         (status = 201, body = Machine),
+        (status = 200, description = "That call made it already", body = Machine),
         (status = 400, body = Problem),
         (status = 403, body = Problem),
         (status = 404, description = "No such project, thread or snapshot", body = Problem),
-        (status = 409, description = "The name is taken in the project", body = Problem),
+        (status = 409, description = "The name is taken in the project, or the key made a machine in another", body = Problem),
     )
 )]
 async fn create_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(project): Extension<Resource>,
+    headers: HeaderMap,
     Json(req): Json<CreateMachine>,
 ) -> Result<(StatusCode, Json<Machine>), ApiError> {
     let db = database(&state)?;
     let (owner, creator_kind, creator) = owner(&principal)?;
+    let call = headers
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
+    let made = async |db: &Db| -> Result<Option<(StatusCode, Json<Machine>)>, ApiError> {
+        let Some(call) = &call else { return Ok(None) };
+        let Some(m) = db::by_call(db, creator_kind, creator, call).await? else {
+            return Ok(None);
+        };
+        if m.project_id != project.id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "that Idempotency-Key made a machine in another project",
+            ));
+        }
+        Ok(Some((StatusCode::OK, Json(machine(m)))))
+    };
+    if let Some(done) = made(db).await? {
+        return Ok(done);
+    }
     if let Some(name) = &req.name
         && !valid_name(name)
     {
@@ -429,16 +455,25 @@ async fn create_machine(
         env: req.env,
         tolerations: req.tolerations,
         workspace,
+        call: call.clone(),
     };
     match db::create_in(&mut tx, new, &principal.subject()).await? {
         Created::Created(m) => {
             tx.commit().await?;
             Ok((StatusCode::CREATED, Json(machine(*m))))
         }
-        Created::NameTaken => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "a machine with that name exists in the project",
-        )),
+        Created::NameTaken => {
+            drop(tx);
+            drop(conn);
+            // A retry racing the first call loses on the key, not the name.
+            if let Some(done) = made(db).await? {
+                return Ok(done);
+            }
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "a machine with that name exists in the project",
+            ))
+        }
     }
 }
 
@@ -1071,6 +1106,7 @@ pub(super) async fn copy_machine(
         env: serde_json::from_value(from.env.clone()).unwrap_or_default(),
         tolerations: from.tolerations.clone(),
         workspace: Some((ws.workspace, ws.branch)),
+        call: None,
     };
     if let Created::NameTaken = db::create_in(&mut tx, new, actor).await? {
         return Err(ApiError::new(
