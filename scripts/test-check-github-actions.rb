@@ -118,12 +118,14 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error errors, "action reference must be a full commit SHA"
   end
 
-  def test_accepts_only_the_exact_trusted_pull_request_target_trigger
-    errors = check_trusted_workflow(
-      '{ pull_request_target: { types: [opened, reopened, synchronize], branches: [main] } }'
-    )
-
-    assert_empty errors
+  def test_accepts_push_with_or_without_pull_request_on_main
+    [
+      "{ push: { branches: [main] } }",
+      "{ push: { branches: [main] }, pull_request: { branches: [main] } }",
+      "{ pull_request: { branches: [main] }, push: { branches: [main] } }"
+    ].each do |shape|
+      assert_empty check(base_workflow(on: shape)), shape
+    end
   end
 
   def test_rejects_every_named_non_policy_event_for_ordinary_workflows
@@ -139,8 +141,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       assert_error errors, "workflow trigger must be exactly push with branches: [main]"
     end
 
-    trusted_shape = "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize] } }"
-    assert_error check(base_workflow(on: trusted_shape)), "workflow trigger must be exactly push with branches: [main]"
+    target_shape = "{ push: { branches: [main] }, pull_request_target: { branches: [main] } }"
+    assert_error check(base_workflow(on: target_shape)), "workflow trigger must be exactly push with branches: [main]"
   end
 
   def test_rejects_unknown_workflow_events_table
@@ -238,27 +240,24 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_rejects_every_near_miss_of_the_trusted_trigger_policy
+  def test_rejects_every_near_miss_of_the_pull_request_trigger_policy
     shapes = [
-      "{ push: { branches: [main] } }",
-      "pull_request_target",
-      "{ pull_request_target: null }",
-      "{ pull_request_target: {} }",
-      "{ pull_request_target: { branches: [main] } }",
-      "{ pull_request_target: { types: [opened, reopened, synchronize] } }",
-      "{ pull_request_target: { branches: main, types: [opened, reopened, synchronize] } }",
-      "{ pull_request_target: { branches: [main], types: opened } }",
-      "{ pull_request_target: { branches: [main, release], types: [opened, reopened, synchronize] } }",
-      "{ pull_request_target: { branches: [main], types: [opened, synchronize] } }",
-      "{ pull_request_target: { branches: [main], types: [synchronize, reopened, opened] } }",
-      %q({ pull_request_target: { branches: [main], types: [opened, reopened, "${{ github.event.action }}"] } }),
-      "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize], paths: ['**'] } }",
-      "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize] }, push: { branches: [main] } }"
+      "{ pull_request: { branches: [main] } }",
+      "{ push: { branches: [main] }, pull_request: null }",
+      "{ push: { branches: [main] }, pull_request: {} }",
+      "{ push: { branches: [main] }, pull_request: { branches: main } }",
+      "{ push: { branches: [main] }, pull_request: { branches: [main, release] } }",
+      "{ push: { branches: [main] }, pull_request: { branches: [main], types: [opened] } }",
+      "{ push: { branches: [main] }, pull_request: { branches: [main], paths: ['**'] } }",
+      %q({ push: { branches: [main] }, pull_request: { branches: ["${{ github.base_ref }}"] } }),
+      "{ push: { branches: [main] }, pull_request: { branches: [main] }, workflow_dispatch: {} }",
+      "{ push: { branches: [main] }, pull_request_target: { branches: [main] } }",
+      "{ push: { branches: [main] }, pull_request: { branches: [main] }, pull_request_target: { branches: [main] } }"
     ]
 
     shapes.each do |shape|
-      errors = check_trusted_workflow(shape)
-      assert_error errors, "workflow trigger must be exactly pull_request_target"
+      errors = check(base_workflow(on: shape))
+      assert_error errors, "workflow trigger must be exactly push with branches: [main]"
     end
   end
 
@@ -4872,10 +4871,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_candidate_ci_has_no_pull_request_trigger
+  def test_ci_runs_on_main_pushes_and_pull_requests_but_not_pull_request_target
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
-    refute_match(/^  pull_request(?:_target)?:/m, ci)
+    refute_includes ci, "pull_request_target"
     assert_match(/^  push:\n    branches: \[main\]$/m, ci)
+    assert_match(/^  pull_request:\n    branches: \[main\]$/m, ci)
   end
 
   def test_candidate_ci_runs_the_pinned_locked_advisory_gate_for_both_workspaces
@@ -5339,17 +5339,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def check_ci(workflow)
     check_tree { |root| write_yaml(root, ".github/workflows/ci.yml", workflow) }
-  end
-
-  def check_trusted_workflow(on)
-    check_tree do |root|
-      write_yaml(root, WorkflowSecurityChecker::TRUSTED_PR_WORKFLOW, <<~YAML)
-        name: trusted PR policy
-        on: #{on}
-        permissions: { contents: read }
-        jobs: {}
-      YAML
-    end
   end
 
   def check_with_reusable_workflows(workflow, policies)

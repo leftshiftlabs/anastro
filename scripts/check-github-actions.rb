@@ -369,7 +369,6 @@ class RunCommandScanner
   # workflows; adding a new one requires an explicit security review here.
   APPROVED_WORKFLOW_COMMANDS = [
     %w[./scripts/check-github-actions.sh],
-    %w[./scripts/check-pull-request-actions.sh],
     %w[./scripts/check-rustsec.sh],
     %w[./scripts/run-rustsec-2024-0429-regression.sh],
     %w[./scripts/check-cargo-cache-size.sh],
@@ -1450,16 +1449,14 @@ class RunCommandScanner
 end
 
 class WorkflowSecurityChecker
-  TRUSTED_PR_WORKFLOW = ".github/workflows/pr-workflow-security.yml"
-  ORDINARY_TRIGGER_POLICY = {
-    "push" => { "branches" => ["main"].freeze }.freeze
-  }.freeze
-  TRUSTED_PR_TRIGGER_POLICY = {
-    "pull_request_target" => {
-      "branches" => ["main"].freeze,
-      "types" => %w[opened reopened synchronize].freeze
-    }.freeze
-  }.freeze
+  # Fork pull requests run `pull_request` workflows with a read-only token, no
+  # secrets, and caches scoped to the pull request, so CI may run on them.
+  # `pull_request_target` and every other event stay rejected.
+  MAIN_BRANCH_FILTER = { "branches" => ["main"].freeze }.freeze
+  TRIGGER_POLICIES = [
+    { "push" => MAIN_BRANCH_FILTER }.freeze,
+    { "push" => MAIN_BRANCH_FILTER, "pull_request" => MAIN_BRANCH_FILTER }.freeze
+  ].freeze
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
   MAX_SOURCE_BYTES = 1024 * 1024
   MAX_AST_NODES = 10_000
@@ -3019,18 +3016,14 @@ class WorkflowSecurityChecker
       key.is_a?(Psych::Nodes::Scalar) && key.value == "on"
     end
     trigger = on_pairs.one? ? on_pairs.first.last : nil
-    trusted = parsed.label == TRUSTED_PR_WORKFLOW
-    policy = trusted ? TRUSTED_PR_TRIGGER_POLICY : ORDINARY_TRIGGER_POLICY
-    return if on_pairs.one? && yaml_node_matches_policy?(trigger, policy)
+    return if on_pairs.one? && TRIGGER_POLICIES.any? { |policy| yaml_node_matches_policy?(trigger, policy) }
 
-    expected = if trusted
-                 "pull_request_target with branches: [main] and types: [opened, reopened, synchronize]"
-               else
-                 "push with branches: [main]"
-               end
     names = workflow_trigger_names(trigger)
     diagnostic = names.empty? ? "" : "uses #{names.join(' or ')}; "
-    add_error("#{parsed.label} #{diagnostic}workflow trigger must be exactly #{expected}")
+    add_error(
+      "#{parsed.label} #{diagnostic}workflow trigger must be exactly push with branches: [main], " \
+      "optionally with pull_request with branches: [main]"
+    )
   end
 
   def yaml_node_matches_policy?(node, policy)
@@ -3882,10 +3875,8 @@ class WorkflowSecurityChecker
   end
 end
 
-# Parse workflow and local-action blobs from an immutable commit. The ordinary
-# repository mode also requires the index and descriptor-pinned worktree to
-# agree with HEAD. The pull-request gate uses object-only mode with a temporary
-# bare repository and never gives candidate paths to the filesystem scanner.
+# Parse workflow and local-action blobs from an immutable commit, and require
+# the index and descriptor-pinned worktree to agree with HEAD.
 class RepositoryWorkflowSecurityChecker
   GIT = "/usr/bin/git"
   GIT_PATHSPEC = ":(literal).github"
@@ -4179,29 +4170,19 @@ class RepositoryWorkflowSecurityChecker
 
   def initialize(
     root,
-    git_dir: nil,
-    commit: nil,
-    object_only: false,
     local_action_policies: WorkflowSecurityChecker::APPROVED_LOCAL_ACTIONS,
     budget: WorkflowResourceBudget.new
   )
     @root = Pathname(root).expand_path
     @budget = budget
-    @requested_git_dir = git_dir && Pathname(git_dir).expand_path
-    @requested_commit = commit
-    @object_only = object_only
     @local_action_policies = local_action_policies
     @errors = []
     @committed_node_executables = []
   end
 
   def check
-    if @object_only
-      return errors unless prepare_object_repository
-    else
-      pin_repository_root
-      return errors unless prepare_repository
-    end
+    pin_repository_root
+    return errors unless prepare_repository
 
     sources = committed_yaml_sources
     validate_committed_rust_toolchain
@@ -4237,23 +4218,21 @@ class RepositoryWorkflowSecurityChecker
       local_actions = committed_checker.local_action_references
     end
 
-    unless @object_only
-      check_index_agreement(local_actions)
-      validate_worktree_node_executables
-      worktree_checker = WorkflowSecurityChecker.new(
-        @root,
-        repository_directory: method(:committed_directory?),
-        local_action_policies: @local_action_policies,
-        budget: @budget
-      )
-      errors.concat(worktree_checker.check)
-      if @budget.failed?
-        @budget.fail_closed(errors)
-        return errors
-      end
-      compare_worktree_sources(committed_sources, worktree_checker.scanned_sources) if sources
-      validate_repository_root
+    check_index_agreement(local_actions)
+    validate_worktree_node_executables
+    worktree_checker = WorkflowSecurityChecker.new(
+      @root,
+      repository_directory: method(:committed_directory?),
+      local_action_policies: @local_action_policies,
+      budget: @budget
+    )
+    errors.concat(worktree_checker.check)
+    if @budget.failed?
+      @budget.fail_closed(errors)
+      return errors
     end
+    compare_worktree_sources(committed_sources, worktree_checker.scanned_sources) if sources
+    validate_repository_root
     errors.uniq!
     errors
   rescue WorkflowResourceBudget::Exceeded
@@ -4272,41 +4251,6 @@ class RepositoryWorkflowSecurityChecker
   end
 
   private
-
-  def prepare_object_repository
-    unless @requested_git_dir && @requested_commit
-      errors << "object-only workflow check requires a Git directory and commit"
-      return false
-    end
-    unless File.executable?(GIT)
-      errors << "trusted Git executable is unavailable at #{GIT}"
-      return false
-    end
-    unless /\A[0-9a-f]{40,64}\z/.match?(@requested_commit)
-      errors << "candidate commit is not an immutable object name"
-      return false
-    end
-
-    git_dir_lstat = @requested_git_dir.lstat
-    unless git_dir_lstat.directory? && !git_dir_lstat.symlink?
-      errors << "candidate Git directory is not a trusted directory"
-      return false
-    end
-
-    @git_dir = @requested_git_dir
-    head_output, status = git("rev-parse", "--verify", "#{@requested_commit}^{commit}")
-    return git_failure("resolve candidate commit", head_output, status) unless status.success?
-
-    @head = head_output.chomp
-    unless @head == @requested_commit.downcase
-      errors << "candidate commit resolved to a different object"
-      return false
-    end
-    true
-  rescue SystemCallError => error
-    errors << "candidate Git directory could not be inspected safely: #{error.message}"
-    false
-  end
 
   def pin_repository_root
     root_lstat = @root.lstat
@@ -4918,9 +4862,7 @@ class RepositoryWorkflowSecurityChecker
   end
 
   def git(*arguments)
-    repository_arguments = ["--git-dir=#{@git_dir}"]
-    repository_arguments << "--work-tree=#{@root}" unless @object_only
-    run_git(*repository_arguments, *arguments)
+    run_git("--git-dir=#{@git_dir}", "--work-tree=#{@root}", *arguments)
   end
 
   def run_git(*arguments)

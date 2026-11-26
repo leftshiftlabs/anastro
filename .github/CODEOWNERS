@@ -1,0 +1,8 @@
+/.github/ @fcjr
+/scripts/ @fcjr
+/third_party/ @fcjr
+/crates/netwatch/ @fcjr
+/crates/nfsserve/ @fcjr
+build.rs @fcjr
+/rust-toolchain.toml @fcjr
+/deny.toml @fcjr

@@ -113,12 +113,16 @@ In `vm-repl`, drive VMs with `start_all()`, `cp1.shell_interact()`, `cp1.crash()
 
 | Job | Checks |
 |---|---|
+| `workflow-security` | `scripts/check-github-actions.sh` and its tests |
 | `rust` | `cargo fmt --check`, `clippy -D warnings`, `cargo xtask codegen --check`, `cargo test --workspace` |
+| `rust-security` | RustSec checks, `cargo deny` advisories for both workspaces, `cargo check` of the desktop app |
 | `web` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
 | `agents` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
+| `op-sdk` | `pnpm typecheck`, `pnpm test`, `pnpm build` |
+| `sites` | `pnpm check`, `pnpm build` for each site |
 
-CI does not run `s3-test`, `kvm-*`, `vm-test`, `web-e2e`, or the sites' checks—run whichever match
-your changes locally.
+CI does not run `s3-test`, `kvm-*`, `vm-test`, or `web-e2e`. Run whichever match your changes
+locally. Pull requests from first-time contributors wait for a maintainer to approve the CI run.
 
 ## Pre-release checks
 

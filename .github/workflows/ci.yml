@@ -3,6 +3,8 @@ name: ci
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -14,8 +16,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # This workflow runs only for protected-branch pushes. The first command
-      # parses .github blobs from the exact pushed HEAD object.
+      # Parses .github blobs from the checked-out HEAD commit.
       - run: ./scripts/check-github-actions.sh
       - run: ruby scripts/test-check-github-actions.rb
 
