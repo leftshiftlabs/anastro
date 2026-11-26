@@ -300,10 +300,10 @@ pub fn canonicalize(req: Incoming<'_>) -> Result<Canonical<'_>, Refused> {
         }
         (base, req.query.to_owned())
     } else {
+        // Names are unique and each pair has one spelling, so the order on
+        // the wire can't change what is signed or forwarded. `object_store`
+        // sends `max-keys` after `prefix`.
         let expected = canonical_query(&query_pairs);
-        if req.query != canonical_wire_query(&query_pairs) {
-            return Err(Refused::NonCanonical("query"));
-        }
         (expected.clone(), expected)
     };
 
@@ -642,31 +642,6 @@ const VALUELESS_SUBRESOURCES: &[&str] = &[
     "website",
 ];
 
-fn canonical_wire_query(pairs: &[(String, String)]) -> String {
-    let mut pairs: Vec<_> = pairs
-        .iter()
-        .map(|(name, value)| {
-            (
-                encode(name, true),
-                encode(value, true),
-                value.is_empty() && VALUELESS_SUBRESOURCES.contains(&name.as_str()),
-            )
-        })
-        .collect();
-    pairs.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    pairs
-        .into_iter()
-        .map(|(name, value, valueless)| {
-            if valueless {
-                name
-            } else {
-                format!("{name}={value}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn decode_component(raw: &str) -> Result<String, Refused> {
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -913,7 +888,6 @@ mod tests {
         }
         for query in [
             "a=1&a=2",
-            "b=2&a=1",
             "a=+",
             "a=%2b",
             "a=%41",
@@ -987,10 +961,14 @@ mod tests {
         let signer = parse(&canonical).unwrap();
         verify(&canonical, &signer, AWS.secret_access_key, now).unwrap();
 
+        let reordered = raw("GET", "/bucket/a%2Bb?prefix=o%2F&list-type=2", &headers).unwrap();
+        assert_eq!(reordered.query(), "list-type=2&prefix=o%2F");
+        let signer = parse(&reordered).unwrap();
+        verify(&reordered, &signer, AWS.secret_access_key, now).unwrap();
+
         for url in [
             "/bucket/a+b?list-type=2&prefix=o%2F",
             "/bucket/a%2bb?list-type=2&prefix=o%2F",
-            "/bucket/a%2Bb?prefix=o%2F&list-type=2",
             "/bucket/a%2Bb?list-type=2&prefix=o/",
             "/bucket/a%2Bb?list-type=2&prefix=o%2F&prefix=o%2Fother",
         ] {

@@ -353,6 +353,13 @@ async fn root_credentials_reach_garage_with_its_own_key(pool: anastro_db::PgPool
     );
     let got = store.get(&path).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"hello");
+
+    // DWFS gc lists one page at a time; object_store sends `max-keys` after
+    // `prefix`, out of SigV4 order.
+    let (_, pages) = s.root.object_store_with_pages().unwrap();
+    let page = pages.unwrap().list_page("o/x/", None, 1_000).await.unwrap();
+    let listed: Vec<_> = page.objects.iter().map(|o| o.location.as_ref()).collect();
+    assert_eq!(listed, ["o/x/some object"]);
 }
 
 #[tokio::test]
