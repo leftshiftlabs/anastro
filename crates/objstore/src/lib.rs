@@ -27,7 +27,7 @@ use object_store::prefix::PrefixStore;
 use uuid::Uuid;
 
 pub use anastro_api_types::storage::{PresignedPut, TempCredentials};
-pub use check::{Migrated, migrate, readiness_probe, test_store};
+pub use check::{Migrated, migrate, reachable, readiness_probe, test_store};
 pub use mint::Minter;
 pub use object_store::{self, ObjectStore, ObjectStoreExt};
 pub use readonly::ReadOnly;

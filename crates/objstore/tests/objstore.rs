@@ -6,8 +6,8 @@ use std::time::Duration;
 use anastro_config::Store;
 use anastro_objstore::object_store::path::Path as Key;
 use anastro_objstore::{
-    Minter, ObjectStoreExt, Root, TempCredentials, migrate, pack_key, put_presigned, reader,
-    test_store,
+    Minter, ObjectStoreExt, Root, TempCredentials, migrate, pack_key, put_presigned, reachable,
+    reader, test_store,
 };
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -141,6 +141,74 @@ async fn local_store_passes_its_checks_and_migrates() {
             .is_err()
     );
     assert!(migrate(&other, &ro).await.is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_store_is_reachable_when_it_answers_a_head_found_or_not() {
+    let dir = tempdir();
+    secrets(&dir);
+    let within = Duration::from_secs(5);
+    reachable(&local(&dir, "backups"), within).await.unwrap();
+
+    // One HEAD of the probe key: a 404 is an answer, a 403 isn't.
+    let heads = Seen::default();
+    let s3 = serve(
+        axum::Router::new()
+            .route(
+                "/{*key}",
+                axum::routing::head(
+                    |State(seen): State<Seen>, headers: HeaderMap, uri: axum::http::Uri| async move {
+                        let path = uri.path().to_owned();
+                        let refused = path.starts_with("/refused/");
+                        seen.0.lock().unwrap().push((headers, path));
+                        if refused {
+                            axum::http::StatusCode::FORBIDDEN
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            )
+            .with_state(heads.clone()),
+    )
+    .await;
+    let s3_store = |bucket: &str, endpoint: &str| {
+        let cfg = store(&format!(
+            r#"
+            provider = "s3"
+            endpoint = "{endpoint}"
+            bucket = "{bucket}"
+            prefix = "pg/"
+            access_key_id = "secret:s/key"
+            secret_access_key = "secret:s/secret"
+            "#
+        ));
+        Root::load("backups", &cfg, &dir).unwrap()
+    };
+    reachable(&s3_store("backups", &s3), within).await.unwrap();
+    {
+        let seen = heads.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "/backups/pg/_anastro-probe/reachable");
+        assert!(seen[0].0.contains_key("authorization"));
+    }
+    let err = reachable(&s3_store("refused", &s3), within)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("403"), "{err:#}");
+
+    // Nothing listening: no answer in time.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let err = reachable(
+        &s3_store("backups", &format!("http://{addr}")),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(!format!("{err:#}").is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
 

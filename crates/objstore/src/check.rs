@@ -165,6 +165,19 @@ pub async fn readiness_probe(root: &Root, node: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the store answers with its root credentials, in one request: a
+/// HEAD of a key that needn't exist, which a store that's reachable and takes
+/// the credentials answers, found or not. `StoreUnreachable` (§10).
+pub async fn reachable(root: &Root, within: Duration) -> anyhow::Result<()> {
+    let store = root.object_store()?;
+    let key = Path::from(format!("{PROBES}/reachable"));
+    match tokio::time::timeout(within, store.head(&key)).await {
+        Ok(Ok(_) | Err(object_store::Error::NotFound { .. })) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => bail!("no answer within {}s", within.as_secs()),
+    }
+}
+
 async fn lease_checks(
     checks: &mut Checks,
     root: &Root,
