@@ -144,13 +144,19 @@ CRATES = {
         "name": "anastro-api",
         "tests": {
             "api_keys": "tests/api_keys.rs",
+            "assistant": "tests/assistant.rs",
             "auth": "tests/auth.rs",
+            "board_tools": "tests/board_tools.rs",
+            "boards": "tests/boards.rs",
             "config": "tests/config.rs",
+            "dependencies": "tests/dependencies.rs",
             "dwfs": "tests/dwfs.rs",
             "dwfs_store": "tests/dwfs_store.rs",
+            "gates": "tests/gates.rs",
             "hooks": "tests/hooks.rs",
             "inference": "tests/inference.rs",
             "integrations": "tests/integrations.rs",
+            "live": "tests/live.rs",
             "machine_tokens": "tests/machine_tokens.rs",
             "machines": "tests/machines.rs",
             "mcp": "tests/mcp.rs",
@@ -162,7 +168,8 @@ CRATES = {
             "rebalance": "tests/rebalance.rs",
             "secret_store": "tests/secret_store.rs",
             "system": "tests/system.rs",
-            "threads": "tests/threads.rs"
+            "threads": "tests/threads.rs",
+            "users": "tests/users.rs"
         },
         "version": "0.1.0"
     },
@@ -279,6 +286,7 @@ CRATES = {
         "tests": {
             "browse": "tests/browse.rs",
             "model": "tests/model.rs",
+            "transfer": "tests/transfer.rs",
             "volume": "tests/volume.rs"
         },
         "version": "0.1.0"
@@ -344,7 +352,9 @@ CRATES = {
         "bins": {},
         "build_script": None,
         "declared_features": [],
-        "deps": [],
+        "deps": [
+            "//crates/agent-proto:anastro_agent_proto"
+        ],
         "dev_deps": [],
         "edition": "2024",
         "examples": {},
@@ -455,6 +465,7 @@ CRATES = {
         "license": "Apache-2.0",
         "name": "anastro-hostagent",
         "tests": {
+            "egress": "tests/egress.rs",
             "kvm": "tests/kvm.rs"
         },
         "version": "0.1.0"

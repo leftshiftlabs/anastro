@@ -270,13 +270,6 @@ crate.annotation(
     deps = ["@crates//:serde"],
     repositories = ["crates"],
 )
-# And tempfile's getrandom, which its default feature turns on but
-# crate_universe drops as an optional, platform-specific dependency.
-crate.annotation(
-    crate = "tempfile",
-    deps = ["@crates__getrandom-0.3.4//:getrandom"],
-    repositories = ["crates"],
-)
 use_repo(crate, "crates", "crates__once_cell-1.21.4")
 
 # zig's C toolchain for the Linux musl platforms (bazel/platforms), which

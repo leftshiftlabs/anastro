@@ -53,6 +53,12 @@ utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 x509-cert = { version = "0.2", features = ["pem"] }
 
+# Not used here: jiff's dev-dependency on time asks for local-offset, which
+# Bazel's crate_universe turns on for Linux, though Cargo doesn't; asking for it
+# too puts its libc and num_threads in Cargo.lock, so Bazel builds it with them.
+[target.'cfg(target_os = "linux")'.dependencies]
+time = { version = "0.3", features = ["local-offset"] }
+
 [dev-dependencies]
 anastro-integrations = { workspace = true, features = ["fake"] }
 tower.workspace = true
