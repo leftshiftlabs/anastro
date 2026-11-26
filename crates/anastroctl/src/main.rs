@@ -934,20 +934,30 @@ enum BundleCmd {
     /// Remove a secret.
     #[command(alias = "rm")]
     Delete { path: String },
-    /// Rotate the cluster secret-store KEK or DWFS root (§8.3, §13.13).
+    /// Rotate one of the cluster's keys (§8.7, §13.13).
     ///
-    /// A new one in the bundle, sent to every node, every data key
-    /// re-wrapped with it, and the old one dropped.
+    /// A new one in the bundle, sent to every node that holds it with the
+    /// old one beside it, every data key re-wrapped with it, and the old one
+    /// dropped. Run again after a failure, it goes on with the rotation the
+    /// bundle shows started.
+    #[command(group(clap::ArgGroup::new("key").required(true).multiple(false)))]
     Rekey {
-        #[arg(
-            long,
-            required_unless_present = "dwfs_root",
-            conflicts_with = "dwfs_root"
-        )]
+        /// The cluster secret store's KEK (`secrets/kek`).
+        #[arg(long, group = "key")]
         kek: bool,
         /// Rewrap org KEKs with a new DWFS root, keeping every workspace readable.
-        #[arg(long, required_unless_present = "kek")]
+        #[arg(long, group = "key")]
         dwfs_root: bool,
+        /// `apid`'s key for integration credentials (`integrations/kek`):
+        /// GitHub, MCP servers, Linear, git tokens, queued saves and triggers.
+        #[arg(long, group = "key")]
+        integrations: bool,
+        /// `opd`'s key for 1Password service account tokens (`onepassword/kek`).
+        #[arg(long, group = "key")]
+        onepassword: bool,
+        /// The key for inference account credentials (`inference/kek`).
+        #[arg(long, group = "key")]
+        inference: bool,
     },
 }
 
@@ -1647,13 +1657,32 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         ClusterCmd::Bundle {
-            cmd: BundleCmd::Rekey { dwfs_root, .. },
+            cmd:
+                BundleCmd::Rekey {
+                    kek: _,
+                    dwfs_root,
+                    integrations,
+                    onepassword,
+                    inference,
+                },
         } => {
+            use secret_store::Rotation;
+            let which = if dwfs_root {
+                Rotation::DwfsRoot
+            } else if integrations {
+                Rotation::Integrations
+            } else if onepassword {
+                Rotation::Onepassword
+            } else if inference {
+                Rotation::Inference
+            } else {
+                Rotation::Kek
+            };
             let repo = Repo::load(&ctx.dir)?;
             let id = secrets::identity(&ctx.identity)?;
             let operator = ctx.open(true).await?;
             let device = ctx.session().await?;
-            let result = secret_store::rekey(&operator, &device, &repo, &id, dwfs_root).await;
+            let result = secret_store::rekey(&operator, &device, &repo, &id, which).await;
             operator.close().await;
             device.close().await;
             result.map(|()| ExitCode::SUCCESS)

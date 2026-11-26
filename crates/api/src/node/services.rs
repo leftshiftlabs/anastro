@@ -639,6 +639,18 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         ] {
             apid_creds.add(layout, id, path, Some(var))?;
         }
+        if layout
+            .secrets_dir
+            .join(anastro_config::INFERENCE_PREVIOUS_KEK)
+            .exists()
+        {
+            apid_creds.add(
+                layout,
+                "inference-previous-kek",
+                anastro_config::INFERENCE_PREVIOUS_KEK,
+                Some("ANASTRO_INFERENCE_PREVIOUS_KEK_FILE"),
+            )?;
+        }
         apid_env.push((
             "ANASTRO_INFERENCE_PERSONAL_MAX",
             cfg.inference.personal_max().as_secs().to_string(),
@@ -690,6 +702,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             anastro_config::INTEGRATIONS_KEK,
             Some("ANASTRO_INTEGRATIONS_KEK_FILE"),
         )?;
+        if has(anastro_config::INTEGRATIONS_PREVIOUS_KEK) {
+            apid_creds.add(
+                layout,
+                "integrations-previous-kek",
+                anastro_config::INTEGRATIONS_PREVIOUS_KEK,
+                Some("ANASTRO_INTEGRATIONS_PREVIOUS_KEK_FILE"),
+            )?;
+        }
         apid_env.push(("ANASTRO_GITHUB", integrations.github.enabled.to_string()));
         apid_env.push((
             "ANASTRO_GIT_ENFORCE_BRANCH_PREFIX",
@@ -907,6 +927,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             anastro_config::ONEPASSWORD_KEK,
             Some("ANASTRO_OPD_KEY_FILE"),
         )?;
+        if has(anastro_config::ONEPASSWORD_PREVIOUS_KEK) {
+            creds.add(
+                layout,
+                "previous-key",
+                anastro_config::ONEPASSWORD_PREVIOUS_KEK,
+                Some("ANASTRO_OPD_PREVIOUS_KEY_FILE"),
+            )?;
+        }
         if !integrations.onepassword.connect_url.is_empty() {
             creds.env(
                 "ANASTRO_OPD_CONNECT_URL",
@@ -2954,8 +2982,16 @@ mod tests {
             env.contains("ANASTRO_INFERENCE_PERSONAL_MAX=\"43200\""),
             "{env}"
         );
+        assert!(!conf.contains("PREVIOUS"), "{conf}");
+        // During a rotation, the KEK before it too.
+        std::fs::write(dir.join("inference/kek_previous"), "old\n").unwrap();
+        let rotating = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        assert!(creds(&rotating, APID).contains(
+            "Environment=\"ANASTRO_INFERENCE_PREVIOUS_KEK_FILE=%d/inference-previous-kek\"\n"
+        ));
         let without = plan(&cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
         assert!(!creds(&without, APID).contains("inference-kek"));
+        assert!(!creds(&without, APID).contains("PREVIOUS"));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3038,6 +3074,23 @@ mod tests {
         assert!(
             with.files.iter().all(|f| f.content != "onepassword-kek"),
             "opd's key reaches only opd"
+        );
+        assert!(!conf.contains("PREVIOUS") && !creds(&with, APID).contains("PREVIOUS"));
+        // During a rotation, each gets the key before its own too.
+        for p in ["integrations", "onepassword"] {
+            std::fs::write(dir.join(p).join("kek_previous"), format!("{p}-old\n")).unwrap();
+        }
+        let rotating = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        let apid = creds(&rotating, APID);
+        assert!(apid.contains(
+            "Environment=\"ANASTRO_INTEGRATIONS_PREVIOUS_KEK_FILE=%d/integrations-previous-kek\"\n"
+        ));
+        assert!(!apid.contains("onepassword/kek_previous"), "{apid}");
+        let opd = &file(&rotating, "anastro-opd.service.d/50-anastro.conf").content;
+        assert!(
+            opd.contains("Environment=\"ANASTRO_OPD_PREVIOUS_KEY_FILE=%d/previous-key\"\n")
+                && !opd.contains("integrations/kek_previous"),
+            "{opd}"
         );
         let sdk = extra.replace("connect_url = \"https://op.example.com\"", "");
         let sdk = plan(&cfg(r#""cp1""#, "cp1", &sdk), &layout(&dir)).unwrap();

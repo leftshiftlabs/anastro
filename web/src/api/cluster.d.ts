@@ -868,6 +868,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/cluster/inference/rekey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-wrap every inference credential this node's `apid` finds under
+         *     `inference/kek_previous` with `inference/kek`. Safe on every node at
+         *     once; done when `remaining` is 0.
+         */
+        post: operations["rekey_inference"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/integrations/onepassword/rekey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-wrap every 1Password service account token under
+         *     `onepassword/kek_previous` with `onepassword/kek`, by this node's `opd`.
+         *     Safe on every node at once; done when `remaining` is 0.
+         */
+        post: operations["rekey_onepassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/integrations/rekey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-wrap every integration value this node's `apid` finds under
+         *     `integrations/kek_previous` with `integrations/kek`. Safe on every node
+         *     at once; done when `remaining` is 0.
+         */
+        post: operations["rekey_integrations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/cluster/nodes": {
         parameters: {
             query?: never;
@@ -12035,6 +12098,90 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeHardware"][];
+                };
+            };
+        };
+    };
+    rekey_inference: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RekeyStatus"];
+                };
+            };
+            /** @description Inference isn't on */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rekey_onepassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RekeyStatus"];
+                };
+            };
+            /** @description 1Password isn't on */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rekey_integrations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RekeyStatus"];
+                };
+            };
+            /** @description Integrations aren't on */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

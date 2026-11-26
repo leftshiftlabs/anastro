@@ -76,15 +76,20 @@ Configs signed offline with `anastroctl cluster config sign` (for `ANASTROCFG` d
 to an endpoint ID, so peers won't auto-unseal them—run `anastroctl cluster unseal` manually. Single
 nodes have no peers and always unseal via `unseal` or `bootstrap`.
 
-## Rotate the secret store KEK
+## Rotate the keys that wrap data keys
 
 ```sh
-anastroctl cluster bundle rekey --kek
+anastroctl cluster bundle rekey --kek            # secrets/kek: the cluster secret store
+anastroctl cluster bundle rekey --dwfs-root      # dwfs/root_key: every org's workspace key
+anastroctl cluster bundle rekey --integrations   # integrations/kek: GitHub, MCP servers, Linear, …
+anastroctl cluster bundle rekey --onepassword    # onepassword/kek: 1Password service account tokens
+anastroctl cluster bundle rekey --inference      # inference/kek: inference account credentials
 ```
 
-This writes a fresh `secrets/kek` to `secrets.age`, pushes it to every control-plane node, waits for
-all stored secrets to re-encrypt under the new key, and drops the old one. If interrupted, simply
-re-run it to finish, then commit the updated `secrets.age`.
+Each writes a fresh key to `secrets.age` with the old one beside it (`<key>_previous`), pushes both to
+every control-plane node that holds the key, waits for each node to re-wrap everything under the new
+key, and drops the old one. Values only get a new wrapped data key, so nothing that compares them
+sees a change. If interrupted, simply re-run it to finish, then commit the updated `secrets.age`.
 
 ## The cluster secret store
 

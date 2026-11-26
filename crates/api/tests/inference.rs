@@ -428,14 +428,21 @@ struct Cluster {
 impl Cluster {
     /// `n` apid nodes on one database, with the same keys.
     async fn new(pool: PgPool, n: usize) -> Self {
+        let kek = Kek::generate();
+        Self::with_keks(pool, vec![kek; n]).await
+    }
+
+    /// An apid node per KEK on one database, with the same token key.
+    async fn with_keks(pool: PgPool, keks: Vec<Kek>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (base, fake) = fake_provider().await;
         let mut codex = CodexConfig::pinned();
         codex.issuer = base.clone();
         codex.backend = format!("{base}/backend-api/codex");
-        let (kek, signer) = (Kek::generate(), Signer::generate());
-        let inference: Vec<Arc<Inference>> = (0..n)
-            .map(|_| {
+        let signer = Signer::generate();
+        let inference: Vec<Arc<Inference>> = keks
+            .into_iter()
+            .map(|kek| {
                 Arc::new(
                     Inference::new(kek.clone(), signer.clone())
                         .with_agents(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
@@ -2538,5 +2545,119 @@ async fn the_gateway_records_thread_pauses_for_http_and_stream_limits(pool: PgPo
     assert!(
         found,
         "a mid-stream limit must create a persistent thread pause"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn rotating_the_inference_kek(pool: PgPool) {
+    let (old, new) = (Kek::generate(), Kek::generate());
+    // Node 0 still on the old KEK, node 1 rotating, node 2 on the new alone.
+    let c = Cluster::with_keks(
+        pool.clone(),
+        vec![
+            old.clone(),
+            new.clone().with_previous(old.clone()),
+            new.clone(),
+        ],
+    )
+    .await;
+    // The first user, so the cluster's admin.
+    let admin = SecretKey::generate().public();
+    anastro_db::auth::bootstrap_admin(&pool.clone().into(), "admin", &admin.to_string())
+        .await
+        .unwrap();
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    let call = |node: usize, method: Method, path: String, who: EndpointId, body: Option<Value>| {
+        let c = &c;
+        async move {
+            let (status, _, bytes) = c.call_on(node, method, &path, Some(who), &[], body).await;
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let (status, body) = call(
+        0,
+        Method::POST,
+        "/v1/inference/accounts".into(),
+        owner.key,
+        Some(
+            json!({ "org": "acme", "kind": "anthropic-api-key", "label": "Team Claude",
+                     "api_key": ANTHROPIC_KEY, "base_url": c.base }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let test = format!(
+        "/v1/inference/accounts/{}/test",
+        body["account"]["id"].as_str().unwrap()
+    );
+    let works = |node: usize| {
+        let test = test.clone();
+        let call = &call;
+        async move {
+            let (status, r) = call(node, Method::POST, test, owner.key, Some(json!({}))).await;
+            status == StatusCode::OK && r["ok"] == true
+        }
+    };
+    let sealed = || async {
+        sqlx::query_as::<_, (Vec<u8>, Vec<u8>, i64)>(
+            "select wrapped_dek, ciphertext, version from inference.credentials",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = sealed().await;
+    assert!(works(0).await && works(1).await);
+    assert!(!works(2).await, "not yet under the new KEK");
+
+    let rekey = |node: usize| {
+        call(
+            node,
+            Method::POST,
+            "/v1/cluster/inference/rekey".into(),
+            admin,
+            None,
+        )
+    };
+    let (status, _) = call(
+        1,
+        Method::POST,
+        "/v1/cluster/inference/rekey".into(),
+        owner.key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "cluster admins only");
+    let (status, st) = rekey(0).await;
+    assert_eq!(status, StatusCode::OK, "{st}");
+    assert_eq!(st["kek"], old.id());
+    assert!(st["previous"].is_null());
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let (_, st) = rekey(1).await;
+    assert_eq!(st["kek"], new.id());
+    assert_eq!(st["previous"], old.id());
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(1), Some(0))
+    );
+    let after = sealed().await;
+    assert_ne!(after.0, before.0);
+    assert_eq!(
+        (&after.1, after.2),
+        (&before.1, before.2),
+        "only the data key is wrapped again"
+    );
+    assert!(works(1).await && works(2).await);
+    let (_, st) = rekey(1).await;
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(0), Some(0))
     );
 }

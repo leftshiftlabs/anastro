@@ -1025,6 +1025,17 @@ pub(super) async fn write_next(i: &Arc<Integrations>, db: &Db) -> Result<bool, A
         return Ok(false);
     };
     let fail = |e: String| SaveFailure(e, None);
+    let backoff = || Some(now() + time::Duration::seconds(30 << s.attempts.max(0)));
+    // A value or token this node's keys don't open yet: while a key is
+    // rotated (§8.7), a node not yet holding the new one. Another try later,
+    // here or on a node that does, before giving the save up.
+    let unopened = |e: String| {
+        if s.attempts < 6 {
+            SaveFailure(e, backoff())
+        } else {
+            SaveFailure(e, None)
+        }
+    };
     let outcome: Result<opd::Saved, SaveFailure> = async {
         let c = store::connection(db, s.connection_id)
             .await?
@@ -1034,7 +1045,7 @@ pub(super) async fn write_next(i: &Arc<Integrations>, db: &Db) -> Result<bool, A
         };
         let value: String = i
             .open(c.org_id, &save_context(s.id), w, ct)
-            .map_err(|e| fail(e.to_string()))?;
+            .map_err(|e| unopened(e.to_string()))?;
         let ctx = match s.machine_id {
             Some(m) => store::machine_context(db, m).await?,
             None => None,
@@ -1095,13 +1106,11 @@ pub(super) async fn write_next(i: &Arc<Integrations>, db: &Db) -> Result<bool, A
                 store::set_connection_status(db, c.id, Some(&e.to_string())).await?;
                 Err(fail(e.to_string()))
             }
+            Err(e) if e.is_unopened() => Err(unopened(e.to_string())),
             Err(e @ (OpError::NotFound { .. } | OpError::Invalid { .. })) => {
                 Err(fail(e.to_string()))
             }
-            Err(e) if s.attempts < 6 => Err(SaveFailure(
-                e.to_string(),
-                Some(now() + time::Duration::seconds(30 << s.attempts.max(0))),
-            )),
+            Err(e) if s.attempts < 6 => Err(SaveFailure(e.to_string(), backoff())),
             Err(e) => Err(fail(e.to_string())),
         }
     }

@@ -3,6 +3,10 @@
 //! wrapped by the org's key, derived from the cluster's inference KEK
 //! (`inference/kek`). Both layers bind the account and credential version, so a
 //! row copied onto another account, or an old version put back, fails to open.
+//!
+//! While the KEK is rotated (`anastroctl cluster bundle rekey --inference`),
+//! `apid` holds the one before it too ([`Kek::with_previous`]): credentials
+//! open with either, and [`Kek::rewrap`] moves a data key under the new one.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -22,7 +26,22 @@ pub enum CryptoError {
 
 /// The cluster's inference KEK. Held in `apid`'s memory only.
 #[derive(Clone)]
-pub struct Kek([u8; 32]);
+pub struct Kek {
+    key: [u8; 32],
+    /// The KEK before this one, during a rotation.
+    previous: Option<Box<Kek>>,
+}
+
+/// A KEK's ID: the first 8 bytes of SHA-256 over a fixed label and the key,
+/// hex, as `anastroctl cluster bundle rekey` computes it for every key it
+/// rotates this way.
+pub fn key_id(secret: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = Sha256::new();
+    h.update(b"anastro kek id 1\0");
+    h.update(secret);
+    data_encoding::HEXLOWER.encode(&h.finalize()[..8])
+}
 
 impl std::fmt::Debug for Kek {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,22 +60,42 @@ pub struct Sealed {
 
 impl Kek {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self {
+            key: bytes,
+            previous: None,
+        }
+    }
+
+    /// Also open what `previous` sealed, and [`Self::rewrap`] it under this
+    /// KEK. The same key again is no previous one.
+    pub fn with_previous(mut self, previous: Kek) -> Self {
+        if previous.key != self.key {
+            self.previous = Some(Box::new(Self::from_bytes(previous.key)));
+        }
+        self
+    }
+
+    pub fn id(&self) -> String {
+        key_id(&self.key)
+    }
+
+    pub fn previous_id(&self) -> Option<String> {
+        self.previous.as_deref().map(Self::id)
     }
 
     /// The secret's text: 32 bytes in base64 (padded or not, standard or URL
     /// alphabet) or hex, as `anastroctl cluster bundle init` writes it.
     pub fn parse(text: &str) -> Result<Self, CryptoError> {
-        parse_key(text).map(Self)
+        parse_key(text).map(Self::from_bytes)
     }
 
     pub fn generate() -> Self {
-        Self(random())
+        Self::from_bytes(random())
     }
 
     fn org_key(&self, org: Uuid) -> XChaCha20Poly1305 {
         let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(b"anastro-inference/org/1"), &self.0)
+        Hkdf::<Sha256>::new(Some(b"anastro-inference/org/1"), &self.key)
             .expand(org.as_bytes(), &mut key)
             .expect("32 bytes is a valid HKDF output length");
         XChaCha20Poly1305::new(&key.into())
@@ -79,13 +118,44 @@ impl Kek {
         sealed: &Sealed,
     ) -> Result<Vec<u8>, CryptoError> {
         let aad = aad(account, version);
-        let dek = decrypt(&self.org_key(org), &sealed.wrapped_dek, &aad)?;
-        let dek: [u8; 32] = dek.try_into().map_err(|_| CryptoError::Open)?;
+        let dek = self
+            .unwrap_dek(org, &aad, &sealed.wrapped_dek)
+            .or_else(|e| match &self.previous {
+                Some(p) => p.unwrap_dek(org, &aad, &sealed.wrapped_dek),
+                None => Err(e),
+            })?;
         decrypt(
             &XChaCha20Poly1305::new(&dek.into()),
             &sealed.ciphertext,
             &aad,
         )
+    }
+
+    fn unwrap_dek(&self, org: Uuid, aad: &[u8], wrapped: &[u8]) -> Result<[u8; 32], CryptoError> {
+        decrypt(&self.org_key(org), wrapped, aad)?
+            .try_into()
+            .map_err(|_| CryptoError::Open)
+    }
+
+    /// A credential's data key wrapped again with this KEK, from the previous
+    /// one; the ciphertext stays as it is. `None` if it's this KEK's already.
+    pub fn rewrap(
+        &self,
+        org: Uuid,
+        account: Uuid,
+        version: i64,
+        wrapped_dek: &[u8],
+    ) -> Result<Option<Vec<u8>>, CryptoError> {
+        let aad = aad(account, version);
+        if self.unwrap_dek(org, &aad, wrapped_dek).is_ok() {
+            return Ok(None);
+        }
+        let dek = self
+            .previous
+            .as_ref()
+            .ok_or(CryptoError::Open)?
+            .unwrap_dek(org, &aad, wrapped_dek)?;
+        Ok(Some(encrypt(&self.org_key(org), &dek, &aad)))
     }
 }
 
@@ -160,6 +230,36 @@ mod tests {
         assert!(kek.open(org, Uuid::now_v7(), 3, &sealed).is_err());
         assert!(kek.open(Uuid::now_v7(), account, 3, &sealed).is_err());
         assert!(Kek::generate().open(org, account, 3, &sealed).is_err());
+    }
+
+    #[test]
+    fn a_rotation_opens_both_and_moves_credentials_under_the_new_kek() {
+        let old = Kek::generate();
+        let (org, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let sealed = old.seal(org, account, 3, b"sk-secret");
+        let new = Kek::generate();
+        assert!(new.open(org, account, 3, &sealed).is_err());
+        let both = new.clone().with_previous(old.clone());
+        assert_eq!(both.previous_id(), Some(old.id()));
+        assert_eq!(both.open(org, account, 3, &sealed).unwrap(), b"sk-secret");
+        assert!(both.rewrap(org, account, 2, &sealed.wrapped_dek).is_err());
+        let wrapped = both
+            .rewrap(org, account, 3, &sealed.wrapped_dek)
+            .unwrap()
+            .unwrap();
+        let moved = Sealed {
+            wrapped_dek: wrapped,
+            ciphertext: sealed.ciphertext.clone(),
+        };
+        assert_eq!(new.open(org, account, 3, &moved).unwrap(), b"sk-secret");
+        assert_eq!(
+            both.rewrap(org, account, 3, &moved.wrapped_dek).unwrap(),
+            None
+        );
+        assert!(new.rewrap(org, account, 3, &sealed.wrapped_dek).is_err());
+        assert_eq!(new.clone().with_previous(new.clone()).previous_id(), None);
+        // The same IDs `anastroctl` and the integration keys compute.
+        assert_eq!(Kek::from_bytes([7u8; 32]).id(), "2fa8def0280f1c4d");
     }
 
     #[test]

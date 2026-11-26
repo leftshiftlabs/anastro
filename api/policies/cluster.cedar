@@ -1136,6 +1136,15 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("rekey_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_secrets", resource);
 
+@id("rekey_inference:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"rekey_inference", resource);
+
+@id("rekey_integrations:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"rekey_integrations", resource);
+
+@id("rekey_onepassword:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"rekey_onepassword", resource);
+
 @id("release_workstation_mount:project:editor")
 permit (principal, action == Action::"release_workstation_mount", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

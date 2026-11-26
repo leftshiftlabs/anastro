@@ -137,6 +137,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_INFERENCE_KEK_FILE", requires = "token_key_file")]
     inference_kek_file: Option<PathBuf>,
 
+    /// The inference KEK before it (`inference/kek_previous`), while it's
+    /// rotated: credentials open with either, and move under the new one.
+    #[arg(long, env = "ANASTRO_INFERENCE_PREVIOUS_KEK_FILE")]
+    inference_previous_kek_file: Option<PathBuf>,
+
     /// The key signing gateway tokens (`tokens/signing_key`, §17.4).
     #[arg(long, env = "ANASTRO_TOKEN_KEY_FILE", requires = "inference_kek_file")]
     token_key_file: Option<PathBuf>,
@@ -179,6 +184,11 @@ pub struct Args {
     /// with it, the GitHub App and 1Password APIs are on.
     #[arg(long, env = "ANASTRO_INTEGRATIONS_KEK_FILE")]
     integrations_kek_file: Option<PathBuf>,
+
+    /// The key before it (`integrations/kek_previous`), while it's rotated:
+    /// values open with either, and move under the new one.
+    #[arg(long, env = "ANASTRO_INTEGRATIONS_PREVIOUS_KEK_FILE")]
+    integrations_previous_kek_file: Option<PathBuf>,
 
     /// `[integrations.github] enabled`.
     #[arg(long, env = "ANASTRO_GITHUB", default_value_t = false, action = clap::ArgAction::Set)]
@@ -264,7 +274,12 @@ fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::I
     };
     let read =
         |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
-    let kek = anastro_inference::Kek::parse(&read(kek)?).context("inference/kek")?;
+    let mut kek = anastro_inference::Kek::parse(&read(kek)?).context("inference/kek")?;
+    if let Some(path) = &args.inference_previous_kek_file {
+        kek = kek.with_previous(
+            anastro_inference::Kek::parse(&read(path)?).context("inference/kek_previous")?,
+        );
+    }
     let signer = anastro_inference::Signer::parse(&read(token)?).context("tokens/signing_key")?;
     let kinds = args
         .inference_account_kinds
@@ -316,7 +331,16 @@ fn integrations(
     };
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let kek = anastro_integrations::seal::Kek::parse(&text, PURPOSE).context("integrations/kek")?;
+    let mut kek =
+        anastro_integrations::seal::Kek::parse(&text, PURPOSE).context("integrations/kek")?;
+    if let Some(path) = &args.integrations_previous_kek_file {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        kek = kek.with_previous(
+            anastro_integrations::seal::Kek::parse(&text, PURPOSE)
+                .context("integrations/kek_previous")?,
+        );
+    }
     use anastro_integrations::mcp::reach::Reach;
     let reach = if args.mcp_allow_private {
         Reach::anywhere()
@@ -448,6 +472,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         ..Default::default()
     };
     anastro_api::cluster::integrations::spawn(state.clone());
+    if let (Some(inf), Some(db)) = (state.inference.clone(), state.db.clone()) {
+        anastro_api::cluster::inference::rekey::spawn(inf, db);
+    }
     anastro_api::cluster::activity::spawn(state.clone());
     anastro_api::cluster::limit_recovery::spawn(state.clone());
     anastro_api::cluster::assistant::spawn(state.clone());

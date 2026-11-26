@@ -3063,6 +3063,105 @@
         ]
       }
     },
+    "/v1/cluster/inference/rekey": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Re-wrap every inference credential this node's `apid` finds under\n`inference/kek_previous` with `inference/kek`. Safe on every node at\nonce; done when `remaining` is 0.",
+        "operationId": "rekey_inference",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Inference isn't on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/integrations/onepassword/rekey": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Re-wrap every 1Password service account token under\n`onepassword/kek_previous` with `onepassword/kek`, by this node's `opd`.\nSafe on every node at once; done when `remaining` is 0.",
+        "operationId": "rekey_onepassword",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "1Password isn't on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/integrations/rekey": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Re-wrap every integration value this node's `apid` finds under\n`integrations/kek_previous` with `integrations/kek`. Safe on every node\nat once; done when `remaining` is 0.",
+        "operationId": "rekey_integrations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Integrations aren't on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/cluster/nodes": {
       "get": {
         "tags": [

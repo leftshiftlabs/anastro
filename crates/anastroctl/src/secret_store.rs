@@ -159,43 +159,136 @@ pub async fn run(session: &Session, cmd: StoreCmd) -> anyhow::Result<()> {
 /// How long each node's `secretd` has to come back with the new KEK.
 const REKEY_WAIT: Duration = Duration::from_secs(300);
 
-/// `secret rekey --kek` (§8.3). A new `secrets/kek` goes into the bundle,
-/// the old one beside it as `secrets/kek_previous`, and every node gets both
-/// (`unseal`, as `operator`); each `secretd` restarts holding both and
-/// re-wraps the data keys the old one wrapped. Once every control-plane
-/// node is on the new KEK and nothing is left under the old one, it's
-/// dropped from the bundle and the nodes. Run again, it goes on with a
+/// A key `cluster bundle rekey` rotates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// `secrets/kek`, by `secretd`.
+    Kek,
+    /// `dwfs/root_key`, by `keyd`.
+    DwfsRoot,
+    /// `integrations/kek`, by `apid`.
+    Integrations,
+    /// `onepassword/kek`, by `opd` through `apid`.
+    Onepassword,
+    /// `inference/kek`, by `apid`.
+    Inference,
+}
+
+impl Rotation {
+    /// The key's path, its previous one's, and the endpoint each node
+    /// re-wraps and reports on.
+    fn paths(self) -> (&'static str, &'static str, &'static str) {
+        use anastro_config as c;
+        match self {
+            Self::Kek => (
+                SECRETS_KEK,
+                SECRETS_PREVIOUS_KEK,
+                "/v1/cluster/secrets/rekey",
+            ),
+            Self::DwfsRoot => (c::DWFS_ROOT_KEY, c::DWFS_PREVIOUS_ROOT_KEY, "/v1/fs/rekey"),
+            Self::Integrations => (
+                c::INTEGRATIONS_KEK,
+                c::INTEGRATIONS_PREVIOUS_KEK,
+                "/v1/cluster/integrations/rekey",
+            ),
+            Self::Onepassword => (
+                c::ONEPASSWORD_KEK,
+                c::ONEPASSWORD_PREVIOUS_KEK,
+                "/v1/cluster/integrations/onepassword/rekey",
+            ),
+            Self::Inference => (
+                c::INFERENCE_KEK,
+                c::INFERENCE_PREVIOUS_KEK,
+                "/v1/cluster/inference/rekey",
+            ),
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Kek => "KEK",
+            Self::DwfsRoot => "DWFS root",
+            Self::Integrations => "integrations key",
+            Self::Onepassword => "1Password key",
+            Self::Inference => "inference KEK",
+        }
+    }
+
+    /// Whether a control-plane node with this config holds the key.
+    fn held(self, cfg: &anastro_config::Config) -> bool {
+        match self {
+            Self::Kek => cfg.secrets.store,
+            Self::DwfsRoot => cfg.filesystem.enabled,
+            Self::Integrations => true,
+            Self::Onepassword => cfg.integrations.onepassword.enabled,
+            Self::Inference => cfg.inference.enabled,
+        }
+    }
+
+    /// The ID a node reports for the key `text` (the bundle's value).
+    fn id(self, text: &str) -> anyhow::Result<String> {
+        let (key, ..) = self.paths();
+        let bytes = match self {
+            Self::Kek | Self::DwfsRoot => {
+                data_encoding::HEXLOWER_PERMISSIVE.decode(text.trim().as_bytes())?
+            }
+            // As `apid` and `opd` parse them: base64 in any alphabet, or hex.
+            _ => [
+                &data_encoding::BASE64URL_NOPAD,
+                &data_encoding::BASE64URL,
+                &data_encoding::BASE64,
+                &data_encoding::BASE64_NOPAD,
+                &data_encoding::HEXLOWER_PERMISSIVE,
+            ]
+            .iter()
+            .find_map(|e| {
+                e.decode(text.trim().as_bytes())
+                    .ok()
+                    .filter(|b| b.len() == 32)
+            })
+            .with_context(|| format!("{key} must be 32 bytes, base64 or hex"))?,
+        };
+        anyhow::ensure!(bytes.len() == 32, "{key} must be 32 bytes, hex");
+        Ok(match self {
+            Self::Kek => data_encoding::HEXLOWER
+                .encode(&blake3::derive_key("anastro secretd kek id 1", &bytes)[..8]),
+            Self::DwfsRoot => data_encoding::HEXLOWER
+                .encode(&blake3::derive_key("anastro keyd root key id 1", &bytes)[..8]),
+            _ => key_id(&bytes),
+        })
+    }
+}
+
+/// `seal::key_id` and `anastro_inference::crypto::key_id`: the first 8 bytes
+/// of SHA-256 over a fixed label and the key, hex.
+fn key_id(secret: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"anastro kek id 1\0");
+    h.update(secret);
+    data_encoding::HEXLOWER.encode(&h.finalize()[..8])
+}
+
+/// `cluster bundle rekey` (§8.7). A new key goes into the bundle, the old
+/// one beside it as `<key>_previous`, and every node gets both (`unseal`,
+/// as `operator`); the service holding it restarts with both and re-wraps
+/// the data keys the old one wrapped. Once every control-plane node holding
+/// it is on the new key and nothing is left under the old one, the old one
+/// is dropped from the bundle and the nodes. Run again, it goes on with a
 /// rekey the bundle shows started.
 pub async fn rekey(
     operator: &Session,
     device: &Session,
     repo: &Repo,
     identity: &age::x25519::Identity,
-    root: bool,
+    which: Rotation,
 ) -> anyhow::Result<()> {
-    let (key, previous, endpoint) = if root {
-        (
-            anastro_config::DWFS_ROOT_KEY,
-            anastro_config::DWFS_PREVIOUS_ROOT_KEY,
-            "/v1/fs/rekey",
-        )
-    } else {
-        (
-            SECRETS_KEK,
-            SECRETS_PREVIOUS_KEK,
-            "/v1/cluster/secrets/rekey",
-        )
-    };
+    let (key, previous, endpoint) = which.paths();
     let candidates = operator.nodes(&[])?;
     let available: Vec<String> = candidates.iter().map(|n| n.name.clone()).collect();
     let mut nodes = Vec::new();
     for name in &repo.cluster_config()?.cluster.control_plane {
-        let cfg = repo.node_config(name)?;
-        if if root {
-            cfg.filesystem.enabled
-        } else {
-            cfg.secrets.store
-        } {
+        if which.held(&repo.node_config(name)?) {
             nodes.push(name.clone());
         }
     }
@@ -204,7 +297,7 @@ pub async fn rekey(
         !nodes.is_empty(),
         "no control-plane node runs the requested key provider"
     );
-    let kind = if root { "DWFS root" } else { "KEK" };
+    let kind = which.kind();
     let mut bundle = secrets::load(repo, identity)?;
     if bundle.contains_key(previous) {
         eprintln!("{BUNDLE} holds {previous}: going on with the rekey it started");
@@ -226,14 +319,11 @@ pub async fn rekey(
     let Some(first) = nodes.first().cloned() else {
         bail!("no control-plane node runs the requested key provider");
     };
-    let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(bundle[key].trim().as_bytes())?;
-    anyhow::ensure!(bytes.len() == 32, "{key} must be 32 bytes, hex");
-    let context = if root {
-        "anastro keyd root key id 1"
-    } else {
-        "anastro secretd kek id 1"
-    };
-    let expected = data_encoding::HEXLOWER.encode(&blake3::derive_key(context, &bytes)[..8]);
+    let expected = which.id(&bundle[key])?;
+    let old = Some(which.id(&bundle[previous])?);
+    // On the new key, and holding this rotation's old one: not one left
+    // from another, or from an older bundle.
+    let rotating = |st: &RekeyStatus| st.kek == expected && st.previous == old;
     let deadline = Instant::now() + REKEY_WAIT;
     for node in &nodes {
         loop {
@@ -242,7 +332,7 @@ pub async fn rekey(
                 .await
             {
                 // Holding the KEK before, it restarted with the new one.
-                Ok(st) if st.previous.is_some() && st.kek == expected => {
+                Ok(st) if rotating(&st) => {
                     println!(
                         "{node}: on {kind} {}; re-wrapped {} keys",
                         st.kek, st.rewrapped
@@ -267,9 +357,12 @@ pub async fn rekey(
     let st: RekeyStatus = device
         .call(Some(&first), Method::POST, endpoint, None)
         .await?;
+    if !rotating(&st) {
+        bail!("{first} no longer holds both the new {kind} and {previous}; retry this rotation");
+    }
     if st.remaining > 0 {
         bail!(
-            "{} secret versions are under a KEK none of {} holds; {previous} stays until they're re-wrapped",
+            "{} wrapped keys are still under {previous}, or another key none of {} holds; {previous} stays until they're re-wrapped",
             st.remaining,
             nodes.join(", ")
         );
@@ -307,6 +400,29 @@ fn ensure_rotation_nodes(required: &[String], available: &[String]) -> anyhow::R
 
 #[cfg(test)]
 mod rotation_tests {
+    use super::Rotation;
+
+    #[test]
+    fn key_ids_match_what_nodes_report() {
+        let sevens = data_encoding::HEXLOWER.encode(&[7u8; 32]);
+        // `seal::key_id` and the inference KEK's, pinned in their crates.
+        for r in [
+            Rotation::Integrations,
+            Rotation::Onepassword,
+            Rotation::Inference,
+        ] {
+            assert_eq!(r.id(&sevens).unwrap(), "2fa8def0280f1c4d");
+            assert_eq!(
+                r.id(&data_encoding::BASE64.encode(&[7u8; 32])).unwrap(),
+                "2fa8def0280f1c4d"
+            );
+            assert!(r.id("abcd").is_err());
+        }
+        assert_ne!(
+            Rotation::Kek.id(&sevens).unwrap(),
+            Rotation::DwfsRoot.id(&sevens).unwrap()
+        );
+    }
     #[test]
     fn cannot_retire_the_previous_key_with_an_unvisited_node() {
         assert!(

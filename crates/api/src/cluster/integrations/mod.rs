@@ -18,6 +18,7 @@ pub(crate) mod linear;
 pub mod mcp;
 pub(super) mod pulls;
 pub(crate) mod redirects;
+mod rekey;
 mod rewrap;
 mod secrets;
 
@@ -60,6 +61,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(mcp::router())
         .merge(redirects::router())
         .merge(linear::router())
+        .merge(rekey::router())
 }
 
 /// What `apid` needs for §19; one per process, any node serves any request.
@@ -447,32 +449,33 @@ pub fn spawn(state: AppState) {
     };
     {
         let (i, db) = (i.clone(), db.clone());
-        // Every minute while the switch is on, not only until a pass finds
-        // nothing: a request that checked it just before it turned on may
-        // still write a value with the cluster's key.
+        // Every minute while the switch is on, or a previous key is held,
+        // not only until a pass finds nothing: a request that checked it
+        // just before it turned on, or a node not yet on the new key, may
+        // still write a value as before.
         tokio::spawn(async move {
             loop {
                 match i.check_org_sealing(&db).await {
-                    Ok(true) => match rewrap::run(&i, &db).await {
+                    Ok(sealing) => match rewrap::run(&i, &db, sealing).await {
                         Ok(r) => {
                             if r.moved > 0 {
                                 tracing::info!(
                                     rows = r.moved,
-                                    "sealed org integration rows with their orgs' keys"
+                                    from_previous = r.from_previous,
+                                    "sealed integration rows again with their orgs' or the current key"
                                 );
                             }
                             if r.left > 0 {
                                 tracing::warn!(
                                     rows = r.left,
-                                    "org integration rows still sealed with the cluster's key"
+                                    "1Password tokens opd couldn't seal again"
                                 );
                             }
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "sealing org integration rows with their orgs' keys")
+                            tracing::warn!(error = %e, "sealing integration rows again")
                         }
                     },
-                    Ok(false) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "checking whether every node reads org-sealed values")
                     }
@@ -506,14 +509,11 @@ pub fn spawn(state: AppState) {
     }
 }
 
-/// Check the switch and, if it's on, move org rows under their org's key
-/// once, for tests.
+/// Check the switch and move rows once, as [`spawn`]'s loop does, for tests.
 pub async fn rewrap_once(state: &AppState) -> Result<Rewrapped, ApiError> {
     let (i, db) = integrations(state)?;
-    if !i.check_org_sealing(db).await? {
-        return Ok(Rewrapped::default());
-    }
-    rewrap::run(i, db).await
+    let sealing = i.check_org_sealing(db).await?;
+    rewrap::run(i, db, sealing).await
 }
 
 /// Record, once this node's boot is blessed (so it can't roll back on its

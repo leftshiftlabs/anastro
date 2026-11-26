@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use tower::ServiceExt;
 
 use super::{
-    Connect, Connected, GetItem, ItemFields, ItemSummary, ListItems, OpError, Resolve, Resolved,
-    Rewrapped, Save, Saved, Token, Vault,
+    Connect, Connected, GetItem, ItemFields, ItemSummary, Keys, ListItems, OpError, Rekey, Resolve,
+    Resolved, Rewrapped, Save, Saved, Token, Vault,
 };
 
 #[derive(Clone)]
@@ -110,5 +110,14 @@ impl OpdClient {
 
     pub async fn rewrap(&self, token: &Token) -> Result<Rewrapped, OpError> {
         self.call("/v1/rewrap", token).await
+    }
+
+    /// Wrap a token's data key again with `opd`'s current key.
+    pub async fn rekey(&self, req: &Rekey) -> Result<Rewrapped, OpError> {
+        self.call("/v1/rekey", req).await
+    }
+
+    pub async fn keys(&self) -> Result<Keys, OpError> {
+        self.call("/v1/keys", &serde_json::json!({})).await
     }
 }

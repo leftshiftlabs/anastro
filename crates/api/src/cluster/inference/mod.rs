@@ -10,6 +10,7 @@ mod accounts;
 pub(crate) mod agent;
 mod gateway;
 mod reach;
+pub mod rekey;
 
 pub(crate) use gateway::{OnBehalf, Serving, complete, sample, sample_with, serving_pinned};
 
@@ -34,6 +35,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(accounts::router())
         .merge(gateway::router())
+        .merge(rekey::router())
 }
 
 /// The longest personal token by default (`inference.token_ttl.personal_max`).

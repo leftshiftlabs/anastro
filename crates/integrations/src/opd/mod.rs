@@ -64,8 +64,27 @@ pub struct Token {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rewrapped {
     pub sealed: String,
-    /// It was sealed with the cluster's key, and `sealed` is new.
+    /// It was sealed with the cluster's key or `opd`'s previous one, and
+    /// `sealed` is new.
     pub changed: bool,
+    /// It was sealed with `opd`'s previous key (`onepassword/kek_previous`).
+    #[serde(default)]
+    pub previous: bool,
+}
+
+/// Seal a token's data key again with `opd`'s key, org-keyed or not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rekey {
+    pub token: Token,
+    pub org_keyed: bool,
+}
+
+/// `opd`'s keys, by ID (`seal::key_id`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Keys {
+    pub kek: String,
+    #[serde(default)]
+    pub previous: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +214,9 @@ pub struct Saved {
     pub reference: String,
 }
 
+/// [`OpError::unopened`]'s detail.
+const UNOPENED: &str = "the connection's token doesn't open with opd's key";
+
 /// Why 1Password (or `opd`) refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -233,6 +255,16 @@ impl OpError {
         Self::NotFound {
             detail: detail.to_string(),
         }
+    }
+
+    /// The token doesn't open with `opd`'s keys: sealed with a key it doesn't
+    /// hold (yet, during a rotation, §8.7), or not by `opd` at all.
+    pub fn unopened() -> Self {
+        Self::invalid(UNOPENED)
+    }
+
+    pub fn is_unopened(&self) -> bool {
+        matches!(self, Self::Invalid { detail } if detail == UNOPENED)
     }
 
     pub fn invalid(detail: impl std::fmt::Display) -> Self {

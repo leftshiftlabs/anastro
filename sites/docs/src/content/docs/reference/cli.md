@@ -4124,7 +4124,7 @@ anastroctl cluster bundle [OPTIONS] <COMMAND>
 | [`set`](#anastroctl-cluster-bundle-set) | Set a secret, from stdin or a prompt. |
 | [`list`](#anastroctl-cluster-bundle-list) | Secret paths in the bundle. Never values. |
 | [`delete`](#anastroctl-cluster-bundle-delete) | Remove a secret. |
-| [`rekey`](#anastroctl-cluster-bundle-rekey) | Rotate the cluster secret-store KEK or DWFS root. |
+| [`rekey`](#anastroctl-cluster-bundle-rekey) | Rotate one of the cluster's keys. |
 
 ## anastroctl cluster bundle init
 
@@ -4200,18 +4200,21 @@ anastroctl cluster bundle delete [OPTIONS] <PATH>
 
 ## anastroctl cluster bundle rekey
 
-Rotate the cluster secret-store KEK or DWFS root.
+Rotate one of the cluster's keys.
 
-A new one in the bundle, sent to every node, every data key re-wrapped with it, and the old one dropped.
+A new one in the bundle, sent to every node that holds it with the old one beside it, every data key re-wrapped with it, and the old one dropped. Run again after a failure, it goes on with the rotation the bundle shows started.
 
 ```sh
-anastroctl cluster bundle rekey [OPTIONS]
+anastroctl cluster bundle rekey [OPTIONS] <--kek|--dwfs-root|--integrations|--onepassword|--inference>
 ```
 
 | Option | Description |
 | --- | --- |
-| `--kek` |  |
+| `--kek` | The cluster secret store's KEK (`secrets/kek`). |
 | `--dwfs-root` | Rewrap org KEKs with a new DWFS root, keeping every workspace readable. |
+| `--integrations` | `apid`'s key for integration credentials (`integrations/kek`): GitHub, MCP servers, Linear, git tokens, queued saves and triggers. |
+| `--onepassword` | `opd`'s key for 1Password service account tokens (`onepassword/kek`). |
+| `--inference` | The key for inference account credentials (`inference/kek`). |
 
 ## anastroctl cluster secret
 

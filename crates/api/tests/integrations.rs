@@ -66,8 +66,32 @@ async fn exec(pool: &PgPool, sql: &'static str, binds: &[Uuid]) {
     q.execute(pool).await.unwrap();
 }
 
+/// `apid`'s integrations, with `kek`, and an in-process `opd` with `op`,
+/// against the fakes.
+fn integrations_with(
+    kek: Kek,
+    op: Kek,
+    github: &FakeGithub,
+    linear: &anastro_integrations::fake_linear::FakeLinear,
+    connect: &FakeConnect,
+) -> Integrations {
+    let opd = server::router(Arc::new(server::Opd {
+        kek: op,
+        backend: Backend::Connect(ConnectApi::new(&connect.url)),
+    }));
+    Integrations::new(kek)
+        .with_github(Github::new(&github.url, &github.url), false)
+        .with_linear(anastro_integrations::linear::Linear::new(&linear.url))
+        .with_opd(OpdClient::InProcess(opd))
+        .with_public_url(Some("https://anastro.example.com".into()))
+}
+
 impl Cluster {
     async fn new(pool: PgPool) -> Self {
+        Self::with_keys(pool, Kek::generate(PURPOSE), Kek::generate(server::PURPOSE)).await
+    }
+
+    async fn with_keys(pool: PgPool, kek: Kek, op: Kek) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let db = Db::from(pool.clone());
         let alice = SecretKey::generate().public();
@@ -139,19 +163,11 @@ impl Cluster {
         let github = FakeGithub::start().await;
         let linear = anastro_integrations::fake_linear::FakeLinear::start().await;
         let connect = FakeConnect::start().await;
-        let opd = server::router(Arc::new(server::Opd {
-            kek: Kek::generate(server::PURPOSE),
-            backend: Backend::Connect(ConnectApi::new(&connect.url)),
-        }));
         let state = AppState {
             db: Some(db),
-            integrations: Some(Arc::new(
-                Integrations::new(Kek::generate(PURPOSE))
-                    .with_github(Github::new(&github.url, &github.url), false)
-                    .with_linear(anastro_integrations::linear::Linear::new(&linear.url))
-                    .with_opd(OpdClient::InProcess(opd))
-                    .with_public_url(Some("https://anastro.example.com".into())),
-            )),
+            integrations: Some(Arc::new(integrations_with(
+                kek, op, &github, &linear, &connect,
+            ))),
             ..Default::default()
         };
         Self {
@@ -169,6 +185,24 @@ impl Cluster {
             carol: carol.1,
             host,
             machine,
+        }
+    }
+
+    /// The same cluster's API as an `apid` and `opd` with other keys.
+    fn with(&self, kek: Kek, op: Kek) -> Router {
+        app(self.state_with(kek, op), ServeOptions { ui_dir: None })
+    }
+
+    fn state_with(&self, kek: Kek, op: Kek) -> AppState {
+        AppState {
+            integrations: Some(Arc::new(integrations_with(
+                kek,
+                op,
+                &self.github,
+                &self.linear,
+                &self.connect,
+            ))),
+            ..self.state.clone()
         }
     }
 
@@ -4552,5 +4586,247 @@ async fn package_refusals_from_the_host_reach_the_machines_viewers(pool: PgPool)
     assert!(
         matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
         "{status}"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn rotating_the_integration_and_1password_keys(pool: PgPool) {
+    let secret = |n: u8| [n; 32];
+    let (old, old_op) = (
+        Kek::from_bytes(secret(1), PURPOSE),
+        Kek::from_bytes(secret(2), server::PURPOSE),
+    );
+    let (new, new_op) = (
+        Kek::from_bytes(secret(3), PURPOSE),
+        Kek::from_bytes(secret(4), server::PURPOSE),
+    );
+    let c = Cluster::with_keys(pool.clone(), old.clone(), old_op.clone()).await;
+
+    // A 1Password connection (opd's key) and a linked GitHub account (the
+    // cluster's), under the old keys.
+    let conns = format!("/v1/orgs/{}/secrets/connections", c.org);
+    let conn = c
+        .ok(
+            Method::POST,
+            &conns,
+            c.alice,
+            Some(
+                json!({ "token": CONNECT_TOKEN, "label": "acme", "vaults": ["Anastro – acme"],
+                         "write_vault": "Anastro – acme" }),
+            ),
+        )
+        .await;
+    let vaults = format!(
+        "{conns}/{}/vaults/{}/items",
+        conn["id"].as_str().unwrap(),
+        conn["vaults"][0]["id"].as_str().unwrap()
+    );
+    let context = format!("github_user:{}", c.bob.0);
+    let token = json!({ "access_token": "ghu_x", "refresh_token": "ghr_x", "expires_at": null });
+    let sealed = old.seal_json(&context, &token);
+    sqlx::query(
+        "insert into integrations.github_users (user_id, github_id, login, email, wrapped_dek, ciphertext) \
+         values ($1, 7, 'bob', 'bob@users.noreply.github.com', $2, $3)",
+    )
+    .bind(c.bob.0)
+    .bind(&sealed.wrapped_dek)
+    .bind(&sealed.ciphertext)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let github_user = || async {
+        let (w, ct): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "select wrapped_dek, ciphertext from integrations.github_users where user_id = $1",
+        )
+        .bind(c.bob.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        anastro_integrations::seal::Sealed {
+            wrapped_dek: w,
+            ciphertext: ct,
+        }
+    };
+
+    // A save an agent made, approved and queued under the old keys.
+    let save = json!({ "name": "STRIPE_RESTRICTED_KEY", "value": "rk_test_51Hnew", "kind": "api-credential",
+                       "host": "api.stripe.com", "command": "anastro-secret save ..." });
+    let (status, saved) = c.host("/secrets/save", save).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let saves = format!("/v1/projects/{}/secret-saves", c.project);
+    let id = c.ok(Method::GET, &saves, c.bob.1, None).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(
+        Method::POST,
+        &format!("{saves}/{id}"),
+        c.bob.1,
+        Some(json!({ "approve": true })),
+    )
+    .await;
+
+    // The new keys alone open neither. A node on them that claims the save
+    // keeps it for later instead of giving it up.
+    integrations::run_once(&c.state_with(new.clone(), new_op.clone()))
+        .await
+        .unwrap();
+    assert_eq!(c.connect.state.lock().unwrap().writes, 0);
+    let card = &c.ok(Method::GET, &saves, c.bob.1, None).await[0];
+    assert_ne!(card["status"], "failed", "{card}");
+    sqlx::query("update integrations.secret_saves set next_attempt_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let only_new = c.with(new.clone(), new_op.clone());
+    let (status, _) = c
+        .send(&only_new, Method::GET, &vaults, Some(c.alice), None)
+        .await;
+    assert!(!status.is_success(), "{status}");
+
+    // Without a previous key, nothing to do.
+    let (status, st) = c
+        .call(
+            Method::POST,
+            "/v1/cluster/integrations/rekey",
+            c.alice,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{st}");
+    assert_eq!(st["kek"], old.id());
+    assert!(st["previous"].is_null());
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/cluster/integrations/rekey",
+            c.bob.1,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "cluster admins only");
+
+    // With both, everything opens, and each pass moves it under the new keys.
+    let both = c.with(
+        new.clone().with_previous(old.clone()),
+        new_op.clone().with_previous(old_op.clone()),
+    );
+    let (status, v) = c
+        .send(&both, Method::GET, &vaults, Some(c.alice), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, st) = c
+        .send(
+            &both,
+            Method::POST,
+            "/v1/cluster/integrations/rekey",
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{st}");
+    assert_eq!(st["kek"], new.id());
+    assert_eq!(st["previous"], old.id());
+    // The GitHub account and the queued save.
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(2), Some(0))
+    );
+    let moved = github_user().await;
+    assert_eq!(
+        moved.ciphertext, sealed.ciphertext,
+        "only the data key is wrapped again"
+    );
+    assert_eq!(new.open_json::<Value>(&context, &moved).unwrap(), token);
+    assert!(old.open(&context, &moved).is_err());
+
+    let (status, st) = c
+        .send(
+            &both,
+            Method::POST,
+            "/v1/cluster/integrations/onepassword/rekey",
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{st}");
+    assert_eq!(st["kek"], new_op.id());
+    assert_eq!(st["previous"], old_op.id());
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(1), Some(0))
+    );
+    for path in [
+        "/v1/cluster/integrations/rekey",
+        "/v1/cluster/integrations/onepassword/rekey",
+    ] {
+        let (_, st) = c.send(&both, Method::POST, path, Some(c.alice), None).await;
+        assert_eq!(
+            (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+            (Some(0), Some(0)),
+            "{path}"
+        );
+    }
+
+    // Now the new keys alone do, the queued save too.
+    let (status, v) = c
+        .send(&only_new, Method::GET, &vaults, Some(c.alice), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    integrations::run_once(&c.state_with(new.clone(), new_op.clone()))
+        .await
+        .unwrap();
+    assert_eq!(c.connect.state.lock().unwrap().writes, 1);
+    let card = &c.ok(Method::GET, &saves, c.bob.1, None).await[0];
+    assert_eq!(card["status"], "saved", "{card}");
+
+    // A value an `apid` still on the old key writes meanwhile is counted,
+    // then moved by the next pass.
+    let late = old.seal_json(&context, &token);
+    sqlx::query(
+        "update integrations.github_users set wrapped_dek = $1, ciphertext = $2 where user_id = $3",
+    )
+    .bind(&late.wrapped_dek)
+    .bind(&late.ciphertext)
+    .bind(c.bob.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, st) = c
+        .send(
+            &both,
+            Method::POST,
+            "/v1/cluster/integrations/rekey",
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(1), Some(0))
+    );
+    // One neither key opens isn't counted: dropping the old key loses nothing.
+    sqlx::query("update integrations.github_users set wrapped_dek = $1 where user_id = $2")
+        .bind(vec![9u8; 72])
+        .bind(c.bob.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, st) = c
+        .send(
+            &both,
+            Method::POST,
+            "/v1/cluster/integrations/rekey",
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
+        (Some(0), Some(0))
     );
 }

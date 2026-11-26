@@ -14,8 +14,8 @@ use axum::{Json, Router};
 
 use super::backend::{Backend, ConnectApi, OpSdk, find_vault};
 use super::{
-    Connect, Connected, GetItem, ItemFields, ItemSummary, ListItems, OpError, Resolve, Resolved,
-    Rewrapped, Save, Saved, Token, Vault, token_context,
+    Connect, Connected, GetItem, ItemFields, ItemSummary, Keys, ListItems, OpError, Rekey, Resolve,
+    Resolved, Rewrapped, Save, Saved, Token, Vault, token_context,
 };
 use crate::seal::{Kek, Sealed};
 
@@ -35,6 +35,11 @@ pub struct Args {
     /// The key sealing service account tokens (`onepassword/kek`).
     #[arg(long, env = "ANASTRO_OPD_KEY_FILE")]
     pub key_file: PathBuf,
+
+    /// The key before it (`onepassword/kek_previous`), while it's rotated:
+    /// tokens open with either, and `apid` moves them under the new one.
+    #[arg(long, env = "ANASTRO_OPD_PREVIOUS_KEY_FILE")]
+    pub previous_key_file: Option<PathBuf>,
 
     /// `integrations.onepassword.connect_url`: a 1Password Connect server
     /// instead of 1Password's SDK.
@@ -59,7 +64,13 @@ impl Opd {
     pub fn from_args(args: &Args) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(&args.key_file)
             .with_context(|| format!("reading {}", args.key_file.display()))?;
-        let kek = Kek::parse(&text, PURPOSE).context("onepassword/kek")?;
+        let mut kek = Kek::parse(&text, PURPOSE).context("onepassword/kek")?;
+        if let Some(path) = &args.previous_key_file {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            kek =
+                kek.with_previous(Kek::parse(&text, PURPOSE).context("onepassword/kek_previous")?);
+        }
         let backend = match args.connect_url.as_deref().filter(|u| !u.is_empty()) {
             Some(url) => Backend::Connect(ConnectApi::new(url)),
             None => Backend::Sdk(OpSdk::new(args.sdk_socket.clone())),
@@ -75,7 +86,7 @@ impl Opd {
             Some(org) => self.kek.open_for_org(org, &context, &sealed),
             None => self.kek.open(&context, &sealed),
         }
-        .map_err(|_| OpError::invalid("the connection's token doesn't open with opd's key"))?;
+        .map_err(|_| OpError::unopened())?;
         String::from_utf8(plain).map_err(|_| OpError::invalid("bad token"))
     }
 
@@ -119,6 +130,8 @@ pub fn router(opd: Arc<Opd>) -> Router {
         .route("/v1/resolve", post(resolve))
         .route("/v1/save", post(save))
         .route("/v1/rewrap", post(rewrap))
+        .route("/v1/rekey", post(rekey))
+        .route("/v1/keys", post(keys))
         .with_state(opd)
 }
 
@@ -190,7 +203,7 @@ async fn rewrap(State(opd): State<Arc<Opd>>, Json(t): Json<Token>) -> Answer<Rew
     let rewrapped = opd
         .kek
         .rewrap_for_org(org, &token_context(t.connection), &sealed.wrapped_dek)
-        .map_err(|_| OpError::invalid("the connection's token doesn't open with opd's key"))?;
+        .map_err(|_| OpError::unopened())?;
     let changed = rewrapped.is_some();
     if let Some(w) = rewrapped {
         sealed.wrapped_dek = w;
@@ -199,7 +212,39 @@ async fn rewrap(State(opd): State<Arc<Opd>>, Json(t): Json<Token>) -> Answer<Rew
     Ok(Json(Rewrapped {
         sealed: sealed.to_text(),
         changed,
+        previous: false,
     }))
+}
+
+async fn rekey(State(opd): State<Arc<Opd>>, Json(req): Json<Rekey>) -> Answer<Rewrapped> {
+    let t = &req.token;
+    let mut sealed = Sealed::from_text(&t.sealed)
+        .map_err(|_| OpError::invalid("the connection's token doesn't open"))?;
+    let context = token_context(t.connection);
+    let previous = !opd
+        .kek
+        .opens_with_current(t.org, &context, &sealed.wrapped_dek);
+    let rewrapped = opd
+        .kek
+        .rewrap(t.org, req.org_keyed, &context, &sealed.wrapped_dek)
+        .map_err(|_| OpError::unopened())?;
+    let changed = rewrapped.is_some();
+    if let Some(w) = rewrapped {
+        sealed.wrapped_dek = w;
+        tracing::debug!(connection = %t.connection, previous, "sealed a 1Password token with opd's key");
+    }
+    Ok(Json(Rewrapped {
+        sealed: sealed.to_text(),
+        changed,
+        previous,
+    }))
+}
+
+async fn keys(State(opd): State<Arc<Opd>>) -> Json<Keys> {
+    Json(Keys {
+        kek: opd.kek.id().to_owned(),
+        previous: opd.kek.previous_id().map(str::to_owned),
+    })
 }
 
 async fn save(State(opd): State<Arc<Opd>>, Json(req): Json<Save>) -> Answer<Saved> {
