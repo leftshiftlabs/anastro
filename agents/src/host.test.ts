@@ -889,7 +889,7 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
 
   it("pauses running work on access revocation and refuses new input until takeover", async () => {
     const thread=crypto.randomUUID(), user=crypto.randomUUID(), org=crypto.randomUUID(), project=crypto.randomUUID();
-    await db.sql`insert into auth.users(id,name) values(${user},${user})`;
+    await db.sql`insert into auth.users(id,name) values(${user},${`u-${user}`})`;
     await db.sql`insert into auth.orgs(id,name) values(${org},${org})`;
     await db.sql`insert into auth.projects(id,org_id,name) values(${project},${org},'revocation')`;
     await db.sql`insert into auth.project_members(project_id,user_id,role) values(${project},${user},'editor')`;
