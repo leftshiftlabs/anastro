@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anastro_api_types::{Alert, BaseBackup, PostgresMember, WalArchiver};
 use anastro_config::{Config, Schedule};
+use anastro_objstore::Root;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -28,6 +29,24 @@ const STALLED: time::Duration = time::Duration::minutes(5);
 const LATE: time::Duration = time::Duration::hours(1);
 /// Replication further behind than this is high.
 const LAG: u64 = 16 << 20;
+/// A certificate ending within this is expiring soon.
+const EXPIRING: time::Duration = time::Duration::days(30);
+/// The stores in use are probed this often, and every round while one
+/// doesn't answer.
+const PROBE_EVERY: Duration = Duration::from_secs(300);
+/// A store that doesn't answer in this long is unreachable.
+const PROBE_WITHIN: Duration = Duration::from_secs(10);
+
+/// What a round keeps for the next: reads that aren't made every round.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The base backups, as last listed.
+    listed: Option<(std::time::Instant, Vec<BaseBackup>)>,
+    /// When the stores were last probed, and each that didn't answer, why.
+    probed: Option<(std::time::Instant, Vec<(String, String)>)>,
+    /// When this node first found the filesystem on and no GC pass recorded.
+    no_gc_since: Option<OffsetDateTime>,
+}
 
 /// What a round found besides its alerts, for the metrics (§10).
 #[derive(Debug, Default)]
@@ -47,11 +66,11 @@ pub(super) struct Facts {
 pub fn spawn_alerts(state: NodeState) {
     tokio::spawn(async move {
         let mut raised = Raised::default();
-        let mut listed: Option<(std::time::Instant, Vec<BaseBackup>)> = None;
+        let mut kept = Kept::default();
         let mut exporter = otlp::Exporter::new();
         loop {
             if let Some(cfg) = state.config.config() {
-                let (alerts, facts) = check(&state, &cfg, &mut listed).await;
+                let (alerts, facts) = check(&state, &cfg, &mut kept).await;
                 let primary = facts.primary;
                 // Started on the primary, take what the events say is raised,
                 // so a restart doesn't raise it again; a replica keeps its own.
@@ -75,7 +94,8 @@ pub fn spawn_alerts(state: NodeState) {
                     }
                 }
                 *state.alerts.lock().expect("alerts lock") = alerts.clone();
-                let base_backups = listed
+                let base_backups = kept
+                    .listed
                     .as_ref()
                     .filter(|_| primary && cfg.backup.enabled)
                     .map(|(_, list)| list.as_slice());
@@ -89,11 +109,7 @@ pub fn spawn_alerts(state: NodeState) {
 }
 
 /// This node's alerts, and what else it found.
-async fn check(
-    state: &NodeState,
-    cfg: &Config,
-    listed: &mut Option<(std::time::Instant, Vec<BaseBackup>)>,
-) -> (Vec<Alert>, Facts) {
+async fn check(state: &NodeState, cfg: &Config, kept: &mut Kept) -> (Vec<Alert>, Facts) {
     let mut alerts = Vec::new();
     let mut facts = Facts::default();
     let mut alert = |name: &str, detail: String| {
@@ -141,6 +157,30 @@ async fn check(
             "SecretStoreUnavailable",
             format!("{} isn't running", services::SECRETD),
         );
+    }
+    // Upgrades admit no release once the image's Secure Boot certificate
+    // has ended; etcd peers stop trusting each other once theirs has (§11.1).
+    let mut certs = Vec::new();
+    if let Some(path) = std::env::var_os("ANASTRO_SECURE_BOOT_CERTIFICATE")
+        && let Ok(pem) = std::fs::read(path)
+    {
+        certs.extend(ends(SECURE_BOOT, &pem));
+    }
+    if services::ha(cfg)
+        && services::controlplane(cfg)
+        && let Some(secrets) = state.secrets.as_deref()
+    {
+        for (what, path) in [
+            (ETCD_PEER, "etcd/peer_certificate"),
+            (ETCD_CA, "etcd/trusted_ca"),
+        ] {
+            if let Some(pem) = secrets.read(path) {
+                certs.extend(ends(what, pem.as_bytes()));
+            }
+        }
+    }
+    if let Some(detail) = expiring(&certs, OffsetDateTime::now_utc()) {
+        alert("CertExpiringSoon", detail);
     }
     // A worker-only node runs none of what the rest checks (§2.3).
     if !services::controlplane(cfg) {
@@ -207,6 +247,49 @@ async fn check(
     if !facts.primary {
         return (alerts, facts);
     }
+    // One HEAD per store in use, from the primary alone.
+    if let Some(layout) = state.layout.as_deref() {
+        let stores = in_use(cfg);
+        let due = kept
+            .probed
+            .as_ref()
+            .is_none_or(|(at, down)| !down.is_empty() || at.elapsed() >= PROBE_EVERY);
+        if due {
+            let mut down = Vec::new();
+            for name in &stores {
+                let probe = match Root::from_config(cfg, name, &layout.secrets_dir) {
+                    Ok(root) => anastro_objstore::reachable(&root, PROBE_WITHIN).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = probe {
+                    down.push((name.to_string(), format!("{e:#}")));
+                }
+            }
+            kept.probed = Some((std::time::Instant::now(), down));
+        }
+        if let Some((_, down)) = &kept.probed
+            && let Some(detail) = unreachable(down)
+        {
+            alert("StoreUnreachable", detail);
+        }
+    }
+    if cfg.filesystem.enabled
+        && let Some(b) = state.backups.as_deref()
+        && let Ok(schedule) = cfg.filesystem.gc.schedule.parse::<Schedule>()
+        && let Some((last, report)) = last_gc(b).await
+    {
+        let now = OffsetDateTime::now_utc();
+        let since = match last {
+            Some(_) => {
+                kept.no_gc_since = None;
+                now
+            }
+            None => *kept.no_gc_since.get_or_insert(now),
+        };
+        if let Some(detail) = gc_stalled(last, &report, &schedule, since, now) {
+            alert("GcStalled", detail);
+        }
+    }
     if !cfg.backup.enabled {
         alert(
             "BackupsDisabled",
@@ -234,15 +317,16 @@ async fn check(
             missed(list, &schedule, OffsetDateTime::now_utc())
         };
         // While it's missed, look again every round: a backup clears it.
-        let stale = listed
+        let stale = kept
+            .listed
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() >= LIST_EVERY);
-        if (stale || missing(listed).is_some())
+        if (stale || missing(&kept.listed).is_some())
             && let Ok(list) = backup::list(b).await
         {
-            *listed = Some((std::time::Instant::now(), list));
+            kept.listed = Some((std::time::Instant::now(), list));
         }
-        if let Some(detail) = missing(listed) {
+        if let Some(detail) = missing(&kept.listed) {
             alert("BaseBackupMissed", detail);
         }
     }
@@ -273,6 +357,134 @@ fn tunnel(watchdog: bool, hooks: bool, ready: bool) -> Option<(&'static str, Str
             "this node's cloudflared isn't connected to Cloudflare's edge".into(),
         )
     })
+}
+
+/// A certificate, and what to do about it ending.
+type Kind = (&'static str, &'static str);
+
+const SECURE_BOOT: Kind = (
+    "this image's Secure Boot certificate",
+    "past it the node admits no upgrade, so upgrade before then to a release whose image trusts a new one",
+);
+const ETCD_PEER: Kind = (
+    "etcd's peer certificate",
+    "`anastroctl cluster bundle renew-etcd`, then `anastroctl cluster unseal`",
+);
+const ETCD_CA: Kind = (
+    "etcd's CA",
+    "roll it over with `anastroctl cluster bundle etcd-ca prepare`, `activate` and `finish`, unsealing every node after each",
+);
+
+/// When each certificate in `pem` ends.
+fn ends(kind: Kind, pem: &[u8]) -> Vec<(Kind, OffsetDateTime)> {
+    x509_cert::Certificate::load_pem_chain(pem)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            let end = c.tbs_certificate.validity.not_after.to_system_time();
+            (kind, OffsetDateTime::from(end))
+        })
+        .collect()
+}
+
+/// The certificates that end within `EXPIRING`, or have ended.
+fn expiring(certs: &[(Kind, OffsetDateTime)], now: OffsetDateTime) -> Option<String> {
+    let soon: Vec<String> = certs
+        .iter()
+        .filter(|(_, end)| *end - now < EXPIRING)
+        .map(|((what, fix), end)| {
+            if *end <= now {
+                format!("{what} expired at {}: {fix}", show(Some(*end)))
+            } else {
+                format!(
+                    "{what} expires at {} (in {} days): {fix}",
+                    show(Some(*end)),
+                    (*end - now).whole_days()
+                )
+            }
+        })
+        .collect();
+    (!soon.is_empty()).then(|| soon.join("; "))
+}
+
+/// The stores the config uses: for backups, the filesystem and Pi Durable's
+/// payloads.
+fn in_use(cfg: &Config) -> BTreeSet<&str> {
+    [
+        (cfg.backup.enabled, &cfg.backup.store),
+        (cfg.filesystem.enabled, &cfg.filesystem.store),
+        (cfg.pidurable.enabled, &cfg.pidurable.payload_store),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .filter_map(|(_, store)| store.as_deref())
+    .collect()
+}
+
+/// Each store that didn't answer, and why.
+fn unreachable(down: &[(String, String)]) -> Option<String> {
+    let each: Vec<String> = down
+        .iter()
+        .map(|(name, why)| {
+            format!(
+                "storage.{name} doesn't answer: {why} (`anastroctl cluster storage test {name}`)"
+            )
+        })
+        .collect();
+    (!each.is_empty()).then(|| each.join("; "))
+}
+
+/// The last DWFS GC pass recorded (§13.12): when it finished, and its report.
+async fn last_gc(b: &Backups) -> Option<(Option<OffsetDateTime>, Value)> {
+    let out = verify::query(
+        b,
+        Path::new(&b.pg_socket),
+        "anastro",
+        "select coalesce(extract(epoch from last_gc_at)::text, ''), \
+         coalesce(last_gc::text, 'null') from dwfs.state",
+    )
+    .await
+    .ok()?;
+    let (at, report) = out.trim().split_once('|')?;
+    Some((verify::epoch(at), serde_json::from_str(report).ok()?))
+}
+
+/// No GC pass has finished `LATE` after one was due (or, with none recorded,
+/// `LATE` after `since`), or the last one had errors.
+fn gc_stalled(
+    last: Option<OffsetDateTime>,
+    report: &Value,
+    schedule: &Schedule,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let Some(last) = last else {
+        return (now - since > LATE).then(|| {
+            "no DWFS GC pass has finished yet, an hour after this node first found none (schedd's logs on its leader say why)"
+                .into()
+        });
+    };
+    let due = schedule.next_after(last);
+    if now > due + LATE {
+        return Some(format!(
+            "no DWFS GC pass has finished since {}; the next was due at {} (schedd's logs on its leader say why)",
+            show(Some(last)),
+            show(Some(due))
+        ));
+    }
+    let errors: Vec<&str> = ["orgs", "deleted_orgs"]
+        .iter()
+        .flat_map(|k| report[k].as_array().into_iter().flatten())
+        .flat_map(|o| o["errors"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let first = errors.first()?;
+    Some(format!(
+        "the last DWFS GC pass, at {}, had {} error{}, the first: {first} (`anastroctl cluster fs gc` shows them, `--now` runs another)",
+        show(Some(last)),
+        errors.len(),
+        if errors.len() == 1 { "" } else { "s" }
+    ))
 }
 
 /// Archiving fails, and hasn't worked for `STALLED`.
@@ -619,6 +831,109 @@ mod tests {
         let m = missed(&list, &daily, at("2026-11-06T04:16:00Z")).unwrap();
         assert!(m.contains("next was due at 2026-11-06T03:15:00Z"), "{m}");
         assert!(missed(&[], &daily, at("2026-11-06T04:00:00Z")).is_some());
+    }
+
+    #[test]
+    fn a_certificate_is_expiring_thirty_days_before_it_ends() {
+        let pem = include_bytes!("../../../../nix/dev/secureboot/public/db.crt");
+        let certs = ends(SECURE_BOOT, pem);
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].1, at("2036-11-02T21:56:07Z"));
+        assert!(expiring(&certs, at("2036-10-01T00:00:00Z")).is_none());
+        let soon = expiring(&certs, at("2036-10-10T00:00:00Z")).unwrap();
+        assert!(
+            soon.starts_with(
+                "this image's Secure Boot certificate expires at 2036-11-02T21:56:07Z (in 23 days)"
+            ),
+            "{soon}"
+        );
+        let gone = expiring(&certs, at("2036-12-01T00:00:00Z")).unwrap();
+        assert!(gone.contains("expired at 2036-11-02T21:56:07Z"), "{gone}");
+
+        // A rollover's trust holds both CAs; each is checked.
+        let both = [pem.as_slice(), pem.as_slice()].concat();
+        let mut certs = ends(ETCD_CA, &both);
+        assert_eq!(certs.len(), 2);
+        certs.push((ETCD_PEER, at("2037-01-01T00:00:00Z")));
+        let soon = expiring(&certs, at("2036-12-15T00:00:00Z")).unwrap();
+        assert_eq!(soon.matches("etcd's CA expired").count(), 2, "{soon}");
+        assert!(
+            soon.contains("etcd's peer certificate expires at"),
+            "{soon}"
+        );
+        assert!(soon.contains("renew-etcd"), "{soon}");
+        assert!(ends(ETCD_PEER, b"not a certificate").is_empty());
+    }
+
+    #[test]
+    fn the_stores_probed_are_the_ones_in_use() {
+        let cfg = |extra: &str| -> Config {
+            toml::from_str(&format!(
+                r#"
+                [cluster]
+                name = "prod"
+                id = "c_1"
+                control_plane = ["cp1"]
+                [storage.backups]
+                provider = "r2"
+                account_id = "a"
+                bucket = "b"
+                [storage.workspaces]
+                provider = "local"
+                path = "/var/lib/anastro-objects/ws"
+                [storage.old]
+                provider = "local"
+                path = "/var/lib/anastro-objects/old"
+                read_only = true
+                {extra}
+                "#
+            ))
+            .unwrap()
+        };
+        assert!(in_use(&cfg("")).is_empty());
+        let both = cfg(
+            "[backup]\nenabled = true\nstore = \"backups\"\n[filesystem]\nenabled = true\nstore = \"workspaces\"\n[pidurable]\npayload_store = \"workspaces\"",
+        );
+        assert_eq!(in_use(&both), BTreeSet::from(["backups", "workspaces"]));
+        let off = cfg("[backup]\nenabled = false\nstore = \"backups\"");
+        assert!(in_use(&off).is_empty());
+
+        assert!(unreachable(&[]).is_none());
+        let u = unreachable(&[("backups".into(), "403 Forbidden".into())]).unwrap();
+        assert_eq!(
+            u,
+            "storage.backups doesn't answer: 403 Forbidden (`anastroctl cluster storage test backups`)"
+        );
+    }
+
+    #[test]
+    fn gc_stalls_an_hour_after_a_pass_was_due_or_when_the_last_had_errors() {
+        let daily: Schedule = "daily 04:30".parse().unwrap();
+        let ok = serde_json::json!({ "orgs": [{ "errors": [] }], "deleted_orgs": [] });
+        let last = Some(at("2026-11-05T04:31:00Z"));
+        let start = at("2026-11-01T00:00:00Z");
+        assert!(gc_stalled(last, &ok, &daily, start, at("2026-11-06T05:00:00Z")).is_none());
+        let s = gc_stalled(last, &ok, &daily, start, at("2026-11-06T05:31:00Z")).unwrap();
+        assert!(
+            s.contains("since 2026-11-05T04:31:00Z; the next was due at 2026-11-06T04:30:00Z"),
+            "{s}"
+        );
+
+        let failed = serde_json::json!({
+            "orgs": [{ "errors": ["deleting a pack: 503"] }, { "errors": [] }],
+            "deleted_orgs": [{ "errors": ["listing: timeout"] }],
+        });
+        let s = gc_stalled(last, &failed, &daily, start, at("2026-11-05T05:00:00Z")).unwrap();
+        assert!(
+            s.contains("had 2 errors, the first: deleting a pack: 503"),
+            "{s}"
+        );
+
+        // None recorded: an hour after this node first found none.
+        let none = serde_json::Value::Null;
+        let first = at("2026-11-06T12:00:00Z");
+        assert!(gc_stalled(None, &none, &daily, first, at("2026-11-06T12:59:00Z")).is_none());
+        assert!(gc_stalled(None, &none, &daily, first, at("2026-11-06T13:01:00Z")).is_some());
     }
 
     /// A round on the primary whose events all write, to `events` as

@@ -23,15 +23,18 @@ use super::{services, system};
 
 /// The alerts a node raises (`super::alerts`). Each is exported every round,
 /// 0 while it isn't raised, so a cleared alert shows as cleared.
-const ALERTS: [&str; 11] = [
+const ALERTS: [&str; 14] = [
     "BackupsDisabled",
     "BaseBackupMissed",
     "BackupVerifyFailed",
+    "CertExpiringSoon",
     "EtcdQuorumAtRisk",
+    "GcStalled",
     "KeyProviderUnavailable",
     "PostgresNoPrimary",
     "ReplicationLagHigh",
     "SecretStoreUnavailable",
+    "StoreUnreachable",
     "TunnelDown",
     "TunnelStopped",
     "WalArchiveStalled",

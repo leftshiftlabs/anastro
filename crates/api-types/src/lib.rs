@@ -443,7 +443,8 @@ pub struct Alert {
     /// `BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,
     /// `BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh`,
     /// `EtcdQuorumAtRisk`, `KeyProviderUnavailable`,
-    /// `SecretStoreUnavailable`, `TunnelDown` or `TunnelStopped`.
+    /// `SecretStoreUnavailable`, `TunnelDown`, `TunnelStopped`,
+    /// `CertExpiringSoon`, `StoreUnreachable` or `GcStalled`.
     pub name: String,
     pub detail: String,
 }

@@ -163,6 +163,9 @@ Runs an end-to-end probe from the node: put, get, range-get, list, delete, and a
 and verifies neither can delete, overwrite, or read outside its org prefix. Run this after unsealing
 secrets.
 
+The Postgres primary also checks every store in use with a single HEAD request every 5 minutes, and
+raises `StoreUnreachable` when one doesn't answer within 10 seconds.
+
 ## Workspace garbage collection
 
 A workspace checkpoint becomes **Portable** once its data packs reach object storage; before that,
@@ -192,6 +195,9 @@ anastroctl cluster fs status      # last GC pass and whether GC is waiting on a 
 anastroctl cluster fs gc          # full summary of last pass
 anastroctl cluster fs gc --now    # run GC immediately and wait
 ```
+
+`GcStalled` fires when no pass has finished for an hour past its scheduled time, or the last pass
+reported errors.
 
 The agents sidecar also cleans up abandoned rollback branches in Postgres after
 `[pidurable] rolled_back_retention` (default `30d`), while preserving any history needed by

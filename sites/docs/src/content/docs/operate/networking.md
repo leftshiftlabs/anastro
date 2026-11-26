@@ -92,7 +92,8 @@ Dedicated Mac workers use Tart's isolated Softnet network instead
 ## `etcd` peer certificates
 
 HA clusters secure `etcd` peer traffic with mutual TLS using per-member certificates stored in
-`secrets.age`. Renew leaf certificates before expiry:
+`secrets.age`. Leaf certificates last a year and the CA ten; each control-plane node raises `CertExpiringSoon`
+30 days before either ends. Renew leaf certificates before expiry:
 
 ```sh
 anastroctl cluster bundle renew-etcd
