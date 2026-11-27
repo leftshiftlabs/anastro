@@ -333,10 +333,13 @@ pub async fn rekey(
             {
                 // Holding the KEK before, it restarted with the new one.
                 Ok(st) if rotating(&st) => {
-                    println!(
-                        "{node}: on {kind} {}; re-wrapped {} keys",
-                        st.kek, st.rewrapped
-                    );
+                    // The node re-wraps on its own too, at start and every
+                    // minute, so this call often finds nothing left to do.
+                    let rewrapped = match st.rewrapped {
+                        0 => String::new(),
+                        n => format!("; re-wrapped {n} keys"),
+                    };
+                    println!("{node}: on {kind} {}{rewrapped}", st.kek);
                     break;
                 }
                 Ok(_) => {}
