@@ -314,53 +314,59 @@ pub async fn rekey(
         secrets::save(repo, &bundle)?;
         eprintln!("wrote {BUNDLE} with a new {key}, and the old one as {previous}");
     }
-    secrets::unseal(operator, repo, &bundle, &[]).await?;
+    let others: Vec<String> = available
+        .iter()
+        .filter(|n| !nodes.contains(n))
+        .cloned()
+        .collect();
+    if !others.is_empty() {
+        secrets::unseal(operator, repo, &bundle, &others).await?;
+    }
 
     let Some(first) = nodes.first().cloned() else {
         bail!("no control-plane node runs the requested key provider");
     };
-    let expected = which.id(&bundle[key])?;
-    let old = Some(which.id(&bundle[previous])?);
-    // On the new key, and holding this rotation's old one: not one left
-    // from another, or from an older bundle.
-    let rotating = |st: &RekeyStatus| st.kek == expected && st.previous == old;
-    let deadline = Instant::now() + REKEY_WAIT;
+    let new = which.id(&bundle[key])?;
+    let old = which.id(&bundle[previous])?;
+    let holds = |st: &RekeyStatus, kek: &str, prev: Option<&str>| {
+        st.kek == kek && st.previous.as_deref() == prev
+    };
+    // One node at a time, each back before the next restarts: first the new
+    // key only beside the old, then the two swapped, then the old dropped.
+    // Every node can open what's under either key while another switches.
+    let mut learning = bundle.clone();
+    learning.insert(key.into(), bundle[previous].clone());
+    learning.insert(previous.into(), bundle[key].clone());
     for node in &nodes {
-        loop {
-            match device
-                .call::<RekeyStatus>(Some(node), Method::POST, endpoint, None)
-                .await
-            {
-                // Holding the KEK before, it restarted with the new one.
-                Ok(st) if rotating(&st) => {
-                    // The node re-wraps on its own too, at start and every
-                    // minute, so this call often finds nothing left to do.
-                    let rewrapped = match st.rewrapped {
-                        0 => String::new(),
-                        n => format!("; re-wrapped {n} keys"),
-                    };
-                    println!("{node}: on {kind} {}{rewrapped}", st.kek);
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) if Instant::now() >= deadline => return Err(e),
-                Err(_) => {}
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "{node}: the key provider didn't come back with the new {kind} in {} min; retry this rotation",
-                    REKEY_WAIT.as_secs() / 60
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+        let st = status(device, node, endpoint).await?;
+        if !holds(&st, &old, Some(&new)) && !holds(&st, &new, Some(&old)) {
+            send(operator, repo, &learning, node).await?;
+            wait(device, node, endpoint, kind, |st| {
+                holds(st, &old, Some(&new))
+            })
+            .await?;
         }
     }
-    // Once more, now that every node is on the new KEK: what a node still
-    // on the old one wrote meanwhile.
-    let st: RekeyStatus = device
-        .call(Some(&first), Method::POST, endpoint, None)
+    for node in &nodes {
+        if !holds(&status(device, node, endpoint).await?, &new, Some(&old)) {
+            send(operator, repo, &bundle, node).await?;
+        }
+        let st = wait(device, node, endpoint, kind, |st| {
+            holds(st, &new, Some(&old))
+        })
         .await?;
-    if !rotating(&st) {
+        // The node re-wraps on its own too, at start and every minute, so
+        // this call often finds nothing left to do.
+        let rewrapped = match st.rewrapped {
+            0 => String::new(),
+            n => format!("; re-wrapped {n} keys"),
+        };
+        println!("{node}: on {kind} {}{rewrapped}", st.kek);
+    }
+    // Once more, now that every node is on the new key: what a node still
+    // on the old one wrote meanwhile.
+    let st = status(device, &first, endpoint).await?;
+    if !holds(&st, &new, Some(&old)) {
         bail!("{first} no longer holds both the new {kind} and {previous}; retry this rotation");
     }
     if st.remaining > 0 {
@@ -378,6 +384,9 @@ pub async fn rekey(
         let _: SecretsStatus = operator
             .call_node(Some(node), Method::PUT, "/v1/secrets", Some(&forget))
             .await?;
+        wait(device, node, endpoint, kind, |st| holds(st, &new, None))
+            .await
+            .with_context(|| format!("{previous} is already gone from {BUNDLE}; commit it"))?;
     }
     println!(
         "every wrapped key is under {kind} {}; {previous} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
@@ -385,6 +394,64 @@ pub async fn rekey(
         nodes.join(", ")
     );
     Ok(())
+}
+
+/// What `node`'s key provider reports, after a re-wrap pass like the one
+/// it runs every minute.
+async fn status(device: &Session, node: &str, endpoint: &str) -> anyhow::Result<RekeyStatus> {
+    device
+        .call(Some(node), Method::POST, endpoint, None)
+        .await
+        .with_context(|| format!("{node}: asking its key provider"))
+}
+
+/// Send `node` the secrets its config needs from `bundle`.
+async fn send(
+    operator: &Session,
+    repo: &Repo,
+    bundle: &secrets::Bundle,
+    node: &str,
+) -> anyhow::Result<()> {
+    let body = secrets::values(repo, bundle, node)?;
+    let _: SecretsStatus = operator
+        .call_node(
+            Some(node),
+            Method::PUT,
+            "/v1/secrets",
+            Some(&serde_json::to_value(&body)?),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Until `node`'s key provider, restarted with what it was sent, reports
+/// `done`.
+async fn wait(
+    device: &Session,
+    node: &str,
+    endpoint: &str,
+    kind: &str,
+    done: impl Fn(&RekeyStatus) -> bool,
+) -> anyhow::Result<RekeyStatus> {
+    let deadline = Instant::now() + REKEY_WAIT;
+    loop {
+        match device
+            .call::<RekeyStatus>(Some(node), Method::POST, endpoint, None)
+            .await
+        {
+            Ok(st) if done(&st) => return Ok(st),
+            Ok(_) => {}
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "{node}: the key provider didn't come back with the new {kind} in {} min; retry this rotation",
+                REKEY_WAIT.as_secs() / 60
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
 }
 
 fn ensure_rotation_nodes(required: &[String], available: &[String]) -> anyhow::Result<()> {
