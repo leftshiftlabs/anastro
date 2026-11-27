@@ -981,10 +981,16 @@ mod tests {
             secs,
         };
         let one = lagging(&[b("auth-repro", "w1", 1500)]).unwrap();
-        assert!(one.starts_with("machine auth-repro's workspace on w1 is 25 min behind"), "{one}");
+        assert!(
+            one.starts_with("machine auth-repro's workspace on w1 is 25 min behind"),
+            "{one}"
+        );
         assert!(!one.contains("more"), "{one}");
         let three = lagging(&[b("a", "", 3600), b("b", "w1", 1000), b("c", "w2", 950)]).unwrap();
-        assert!(three.starts_with("machine a's workspace is 60 min behind"), "{three}");
+        assert!(
+            three.starts_with("machine a's workspace is 60 min behind"),
+            "{three}"
+        );
         assert!(three.contains("; 2 more over 15 min"), "{three}");
     }
 
