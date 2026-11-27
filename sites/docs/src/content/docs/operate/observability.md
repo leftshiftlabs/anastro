@@ -82,12 +82,16 @@ node-local alerts come from each node. All active alerts appear in `anastroctl n
 | `CertExpiringSoon` | A certificate the node depends on ends within 30 days, or has ended: the image's Secure Boot certificate (past it, the node admits no upgrade), or on HA control-plane nodes etcd's peer certificate or CA |
 | `StoreUnreachable` | A store in use (`backup.store`, `filesystem.store`, `pidurable.payload_store`) doesn't answer the primary within 10 seconds; checked every 5 minutes |
 | `GcStalled` | Filesystem GC hasn't finished a pass for an hour past its scheduled time, or the last pass reported errors |
+| `PortabilityLagHigh` | A machine's workspace has a snapshot that hasn't reached the store for over 15 minutes: if its host were lost, the machine would resume that far back |
 
 For `CertExpiringSoon` on etcd's peer certificate, run `anastroctl cluster bundle renew-etcd`, then
 `anastroctl cluster unseal`; for etcd's CA, roll it over with `anastroctl cluster bundle etcd-ca
 prepare`, `activate` and `finish`, unsealing every node after each. For `StoreUnreachable`, run
 `anastroctl cluster storage test <store>` to see which operation fails. For `GcStalled`,
-`anastroctl cluster fs gc` shows the last pass and `--now` runs another.
+`anastroctl cluster fs gc` shows the last pass and `--now` runs another. For
+`PortabilityLagHigh`, the host's `dwfsd` logs say why its uploads are behind: usually a slow
+uplink after large writes, or a store that refuses them. A planned move or drain never loses that
+work; only a lost host does.
 
 ## Export metrics and alerts over OTLP
 

@@ -451,6 +451,7 @@ mod tests {
             move_avoid: Vec::new(),
             move_max_pause_ms: None,
             last_move: None,
+            unportable_since: None,
         }
     }
 

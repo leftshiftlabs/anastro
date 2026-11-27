@@ -27,6 +27,9 @@ const LIST_EVERY: Duration = Duration::from_secs(600);
 const STALLED: time::Duration = time::Duration::minutes(5);
 /// A base backup this late after its schedule's time is missed.
 const LATE: time::Duration = time::Duration::hours(1);
+/// A workspace further behind than this on its uploads raises
+/// `PortabilityLagHigh` (§13.7).
+const UNPORTABLE: time::Duration = time::Duration::minutes(15);
 /// Replication further behind than this is high.
 const LAG: u64 = 16 << 20;
 /// A certificate ending within this is expiring soon.
@@ -290,6 +293,13 @@ async fn check(state: &NodeState, cfg: &Config, kept: &mut Kept) -> (Vec<Alert>,
             alert("GcStalled", detail);
         }
     }
+    if cfg.filesystem.enabled
+        && let Some(b) = state.backups.as_deref()
+        && let Some(behind) = unportable(b).await
+        && let Some(detail) = lagging(&behind)
+    {
+        alert("PortabilityLagHigh", detail);
+    }
     if !cfg.backup.enabled {
         alert(
             "BackupsDisabled",
@@ -447,6 +457,62 @@ async fn last_gc(b: &Backups) -> Option<(Option<OffsetDateTime>, Value)> {
     .ok()?;
     let (at, report) = out.trim().split_once('|')?;
     Some((verify::epoch(at), serde_json::from_str(report).ok()?))
+}
+
+/// A workspace behind on its uploads by more than [`UNPORTABLE`], as its
+/// host reports it.
+struct Behind {
+    machine: String,
+    node: String,
+    secs: i64,
+}
+
+/// The machines (not destroyed) whose workspaces are over [`UNPORTABLE`]
+/// behind, furthest first.
+async fn unportable(b: &Backups) -> Option<Vec<Behind>> {
+    let out = verify::query(
+        b,
+        Path::new(&b.pg_socket),
+        "anastro",
+        &format!(
+            "select extract(epoch from now() - m.unportable_since)::bigint, coalesce(h.node, ''), m.name \
+             from machines.machines m left join machines.hosts h on h.id = m.host_id \
+             where m.destroyed_at is null and m.unportable_since < now() - interval '{} seconds' \
+             order by m.unportable_since",
+            UNPORTABLE.whole_seconds()
+        ),
+    )
+    .await
+    .ok()?;
+    Some(
+        out.lines()
+            .filter_map(|l| {
+                let mut f = l.splitn(3, '|');
+                Some(Behind {
+                    secs: f.next()?.parse().ok()?,
+                    node: f.next()?.to_owned(),
+                    machine: f.next()?.to_owned(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn lagging(behind: &[Behind]) -> Option<String> {
+    let worst = behind.first()?;
+    let on = match worst.node.as_str() {
+        "" => String::new(),
+        n => format!(" on {n}"),
+    };
+    let more = match behind.len() - 1 {
+        0 => String::new(),
+        n => format!("; {n} more over {} min", UNPORTABLE.whole_minutes()),
+    };
+    Some(format!(
+        "machine {}'s workspace{on} is {} min behind on its uploads: if its host were lost now, it would resume that far back{more} (dwfsd's logs on the host say why)",
+        worst.machine,
+        worst.secs / 60
+    ))
 }
 
 /// No GC pass has finished `LATE` after one was due (or, with none recorded,
@@ -904,6 +970,22 @@ mod tests {
             u,
             "storage.backups doesn't answer: 403 Forbidden (`anastroctl cluster storage test backups`)"
         );
+    }
+
+    #[test]
+    fn names_the_workspace_furthest_behind() {
+        assert_eq!(lagging(&[]), None);
+        let b = |machine: &str, node: &str, secs| Behind {
+            machine: machine.into(),
+            node: node.into(),
+            secs,
+        };
+        let one = lagging(&[b("auth-repro", "w1", 1500)]).unwrap();
+        assert!(one.starts_with("machine auth-repro's workspace on w1 is 25 min behind"), "{one}");
+        assert!(!one.contains("more"), "{one}");
+        let three = lagging(&[b("a", "", 3600), b("b", "w1", 1000), b("c", "w2", 950)]).unwrap();
+        assert!(three.starts_with("machine a's workspace is 60 min behind"), "{three}");
+        assert!(three.contains("; 2 more over 15 min"), "{three}");
     }
 
     #[test]

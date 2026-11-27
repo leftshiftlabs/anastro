@@ -478,6 +478,56 @@ async fn a_machine_from_create_to_destroy(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_hosts_upload_lag_is_kept_as_unportable_since(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "lagging" })).await;
+    let id: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let behind = || async {
+        sqlx::query_scalar::<_, Option<f64>>(
+            "select extract(epoch from now() - unportable_since)::float8 \
+             from machines.machines where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(behind().await, None);
+
+    host.lag(id, Some(1200));
+    host.heartbeat().await.unwrap();
+    let first = behind().await.unwrap();
+    assert!((1199.0..1215.0).contains(&first), "{first}");
+    // A lag that stays within its slack isn't written again.
+    host.lag(id, Some(1210));
+    host.heartbeat().await.unwrap();
+    let kept: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("select unportable_since from machines.machines where id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    host.lag(id, Some(1205));
+    host.heartbeat().await.unwrap();
+    let again: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("select unportable_since from machines.machines where id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, again);
+
+    host.lag(id, None);
+    host.heartbeat().await.unwrap();
+    assert_eq!(behind().await, None, "all Portable again");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn project_roles_decide(pool: PgPool) {
     let c = Cluster::new(pool.clone(), None).await;
     let m = c.create(json!({})).await;

@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anastro_agent_proto::dwfsd::{HandedOver, Mount, MountRequest};
 use anastro_agent_proto::{CheckpointLink, Checkpointed, WorkspaceSpec};
@@ -144,6 +144,11 @@ pub struct Mounted {
     uncommitted: Mutex<Vec<SnapshotId>>,
     /// Committed, not yet Portable, oldest first.
     queue: Mutex<VecDeque<SnapshotId>>,
+    /// When each snapshot in `uncommitted` or `queue` was sealed; one sealed
+    /// before this mount counts from `mounted`. Wall-clock time: a host
+    /// asleep still owes the uploads.
+    sealed_at: Mutex<HashMap<SnapshotId, SystemTime>>,
+    mounted: SystemTime,
     paused: AtomicBool,
     fenced: AtomicBool,
     /// Handed to another host in a live move: read-only, the lease released.
@@ -175,7 +180,31 @@ impl Mounted {
             paused: self.paused.load(Ordering::SeqCst),
             fenced: self.fenced.load(Ordering::SeqCst),
             handed_over: self.handed_over.load(Ordering::SeqCst),
+            portability_lag_secs: self.portability_lag().map(|d| d.as_secs()),
         }
+    }
+
+    /// How long the oldest snapshot not yet Portable has waited since it
+    /// was sealed.
+    fn portability_lag(&self) -> Option<Duration> {
+        if self.fenced.load(Ordering::SeqCst) || self.handed_over.load(Ordering::SeqCst) {
+            return None;
+        }
+        // One lock at a time: `done_uploading` takes them the other way.
+        let mut owed: Vec<SnapshotId> = self.queue.lock().expect("queue").iter().copied().collect();
+        owed.extend(
+            self.uncommitted
+                .lock()
+                .expect("uncommitted")
+                .iter()
+                .copied(),
+        );
+        let mut sealed = self.sealed_at.lock().expect("sealed_at");
+        sealed.retain(|s, _| owed.contains(s));
+        owed.iter()
+            .map(|s| sealed.get(s).copied().unwrap_or(self.mounted))
+            .min()
+            .map(|t| t.elapsed().unwrap_or_default())
     }
 
     fn head(&self) -> Option<SnapshotId> {
@@ -550,6 +579,8 @@ impl Runner {
             head: Mutex::new(head),
             uncommitted: Mutex::new(owed),
             queue: Mutex::default(),
+            sealed_at: Mutex::default(),
+            mounted: SystemTime::now(),
             paused: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             handed_over: AtomicBool::new(false),
@@ -783,6 +814,11 @@ impl Runner {
         );
         let before = m.head();
         if !sealed.unchanged {
+            m.sealed_at
+                .lock()
+                .expect("sealed_at")
+                .entry(sealed.snapshot_id)
+                .or_insert_with(SystemTime::now);
             m.uncommitted
                 .lock()
                 .expect("uncommitted")

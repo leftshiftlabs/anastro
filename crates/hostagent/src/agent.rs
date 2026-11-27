@@ -183,6 +183,7 @@ impl Agent {
         proof: &NodeProof,
         host_id: Uuid,
     ) -> anyhow::Result<u64> {
+        self.manager.refresh_lags().await;
         let beat = Heartbeat {
             host_id,
             machines: self.manager.observed(),

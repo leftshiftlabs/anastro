@@ -206,6 +206,8 @@ struct Inner {
     live_moves: BTreeMap<Uuid, MigrateOut>,
     /// And how they ended, reported from then on.
     migrations: BTreeMap<Uuid, MigrationReport>,
+    /// Portability lags to report, by machine.
+    lags: BTreeMap<Uuid, u64>,
 }
 
 /// One fake host agent on one node.
@@ -390,6 +392,7 @@ impl FakeHost {
                         last_activity: m.last_activity,
                         error: (m.state == ObservedState::Failed).then(|| "fake failure".into()),
                         migration: inner.migrations.get(id).cloned(),
+                        portability_lag_secs: inner.lags.get(id).copied(),
                     })
                     .collect(),
                 free: Resources {
@@ -616,6 +619,16 @@ impl FakeHost {
 
     pub fn trusted(&self) -> Vec<String> {
         self.inner.lock().unwrap().trusted.clone()
+    }
+
+    /// Report this machine's workspace as `secs` behind on its uploads, or
+    /// all Portable (None).
+    pub fn lag(&self, machine: Uuid, secs: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        match secs {
+            Some(s) => inner.lags.insert(machine, s),
+            None => inner.lags.remove(&machine),
+        };
     }
 
     /// Report this machine as failed whenever it should run.

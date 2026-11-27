@@ -264,6 +264,9 @@ pub struct ObservedMachine {
     /// How its last live move ended, on this side (§9.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<MigrationReport>,
+    /// Its workspace mount's [`dwfsd::Mount::portability_lag_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portability_lag_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

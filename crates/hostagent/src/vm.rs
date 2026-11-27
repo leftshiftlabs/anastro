@@ -55,6 +55,10 @@ const SAVED: &str = "saved";
 /// Longest a guest connection that ended waits to learn whether the live
 /// move under way went through.
 const MOVE_SETTLES: Duration = Duration::from_secs(120);
+/// How often the heartbeat asks `dwfsd` how far behind each workspace's
+/// uploads are, and how long it waits for the answer.
+const LAG_EVERY: Duration = Duration::from_secs(10);
+const LAG_WITHIN: Duration = Duration::from_secs(1);
 
 /// What a machine boots: the guest image (a Nix package with a kernel and a
 /// root filesystem; §14). A directory holding `kernel`, `rootfs` (a raw
@@ -445,6 +449,15 @@ pub struct Manager {
     /// Rung when a machine's state or a live move's outcome changes, so the
     /// agent heartbeats then rather than at its next interval.
     changed: Arc<tokio::sync::Notify>,
+    lags: Mutex<Lags>,
+}
+
+/// What `dwfsd` last said of its mounts' portability lags.
+#[derive(Default, Clone)]
+struct Lags {
+    asked: Option<Instant>,
+    answered: Option<Instant>,
+    by_machine: HashMap<Uuid, u64>,
 }
 
 impl Manager {
@@ -465,6 +478,7 @@ impl Manager {
             dialer: std::sync::OnceLock::new(),
             stopping: AtomicBool::new(false),
             changed: Arc::default(),
+            lags: Mutex::default(),
         });
         #[cfg(target_os = "linux")]
         if let Some(net) = &manager.settings.net {
@@ -594,7 +608,44 @@ impl Manager {
         self.changed.clone()
     }
 
+    /// Ask `dwfsd` for each mount's portability lag, at most every
+    /// [`LAG_EVERY`]; the last answer stands while it doesn't give one.
+    pub async fn refresh_lags(&self) {
+        let Some(d) = &self.settings.dwfsd else {
+            return;
+        };
+        if self
+            .lags
+            .lock()
+            .expect("lags")
+            .asked
+            .is_some_and(|at| at.elapsed() < LAG_EVERY)
+        {
+            return;
+        }
+        let answer = tokio::time::timeout(LAG_WITHIN, d.list()).await;
+        let mut lags = self.lags.lock().expect("lags");
+        lags.asked = Some(Instant::now());
+        match answer {
+            Ok(Ok(mounts)) => {
+                lags.answered = Some(Instant::now());
+                lags.by_machine = mounts
+                    .into_iter()
+                    .filter_map(|m| Some((m.machine, m.portability_lag_secs?)))
+                    .collect();
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "asking dwfsd how far behind its uploads are"),
+            Err(_) => tracing::warn!("dwfsd didn't say in time how far behind its uploads are"),
+        }
+    }
+
     pub fn observed(&self) -> Vec<ObservedMachine> {
+        let Lags {
+            answered,
+            by_machine: lags,
+            ..
+        } = self.lags.lock().expect("lags").clone();
+        let since = answered.map_or(0, |at| at.elapsed().as_secs());
         let machines: Vec<_> = self
             .machines
             .lock()
@@ -619,6 +670,7 @@ impl Manager {
                     last_activity: s.last_activity,
                     error: s.error,
                     migration: m.migration.lock().expect("migration").clone(),
+                    portability_lag_secs: lags.get(&m.id).map(|lag| lag + since),
                 }
             })
             .collect()

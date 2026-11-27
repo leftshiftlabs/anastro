@@ -85,6 +85,9 @@ pub struct Machine {
     pub move_max_pause_ms: Option<i32>,
     /// `{live, from, to, pause_ms, max_pause_ms, at}`.
     pub last_move: Option<Value>,
+    /// When its workspace's oldest snapshot not yet Portable was sealed, as
+    /// its host last reported it (§13.7).
+    pub unportable_since: Option<OffsetDateTime>,
 }
 
 impl Machine {
@@ -126,7 +129,7 @@ macro_rules! machine {
     m.workspace_id, m.branch_id, w.org_id as workspace_org, b.head, \
     m.move_from, m.move_to, hf.node as move_from_node, ht.node as move_to_node, m.move_waiting, \
     m.slot, m.move_mode, m.move_named, m.move_allow_stop, m.move_attempt, m.move_attempt_at, \
-    m.move_failures, m.move_avoid, m.move_max_pause_ms, m.last_move \
+    m.move_failures, m.move_avoid, m.move_max_pause_ms, m.last_move, m.unportable_since \
     from machines.machines m left join machines.hosts h on h.id = m.host_id \
     left join dwfs.workspaces w on w.id = m.workspace_id left join dwfs.branches b on b.id = m.branch_id \
     left join machines.hosts hf on hf.id = m.move_from left join machines.hosts ht on ht.id = m.move_to"
@@ -1168,6 +1171,23 @@ pub async fn heartbeat(
     }))
 }
 
+/// What to keep as `unportable_since` for a report of `lag` seconds: kept
+/// as it was while within [`UNPORTABLE_SLACK`] of what the lag says, so a
+/// steady lag reported every heartbeat isn't a write each time.
+fn unportable_since(
+    kept: Option<OffsetDateTime>,
+    lag: Option<u64>,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let reported = now - time::Duration::seconds(lag? as i64);
+    match kept {
+        Some(k) if (k - reported).abs() <= UNPORTABLE_SLACK => Some(k),
+        _ => Some(reported),
+    }
+}
+
+const UNPORTABLE_SLACK: time::Duration = time::Duration::seconds(30);
+
 /// Take one machine's report. Only a report for the current generation
 /// changes its state; any report counts as activity.
 async fn observe(
@@ -1183,6 +1203,18 @@ async fn observe(
     .bind(o.last_activity)
     .execute(&mut **tx)
     .await?;
+    let since = unportable_since(
+        m.unportable_since,
+        o.portability_lag_secs,
+        OffsetDateTime::now_utc(),
+    );
+    if since != m.unportable_since {
+        sqlx::query("update machines.machines set unportable_since = $2 where id = $1")
+            .bind(m.id)
+            .bind(since)
+            .execute(&mut **tx)
+            .await?;
+    }
     if o.generation as i64 != m.generation || m.state == "destroying" || m.state == "pending" {
         return Ok(());
     }
@@ -2835,4 +2867,20 @@ pub async fn package_refusals(
     .bind(limit)
     .fetch_all(&mut *conn)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unportable_since_moves_only_past_the_slack() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let at = |secs: i64| Some(now - time::Duration::seconds(secs));
+        assert_eq!(unportable_since(None, None, now), None);
+        assert_eq!(unportable_since(at(60), None, now), None, "all Portable");
+        assert_eq!(unportable_since(None, Some(60), now), at(60));
+        assert_eq!(unportable_since(at(60), Some(75), now), at(60), "kept");
+        assert_eq!(unportable_since(at(60), Some(5), now), at(5), "caught up");
+    }
 }

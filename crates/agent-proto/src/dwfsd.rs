@@ -56,6 +56,11 @@ pub struct Mount {
     /// its lease released.
     #[serde(default)]
     pub handed_over: bool,
+    /// How long the oldest snapshot sealed here that isn't Portable yet has
+    /// waited, in seconds: how far back a forced move would resume (§13.7).
+    /// None: everything is Portable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portability_lag_secs: Option<u64>,
 }
 
 /// `POST /v1/mounts/{machine}/handover`: hand the workspace to another

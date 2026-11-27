@@ -356,6 +356,7 @@ pub mod fake {
                     paused: false,
                     fenced: false,
                     handed_over: false,
+                    portability_lag_secs: None,
                 },
                 req.path.clone(),
             )
