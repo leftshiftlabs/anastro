@@ -382,25 +382,19 @@ function ProjectFolder({ project, current, open, onOpen, children }: { project: 
             />
           </div>
         ) : (
-          <Link
-            to="/projects/$projectId"
-            params={{ projectId: project.id }}
-            className={cn(row, "group h-8 ps-8 pe-14 max-md:h-11 max-md:pe-24")}
-            onDoubleClick={() => setRenaming(project.display_name)}
-          >
-            <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.display_name}</span>
-          </Link>
-        )}
-        {renaming === null && (
           <button
             type="button"
             aria-label={`${open ? "Close" : "Open"} ${project.display_name}`}
             aria-expanded={open}
             onClick={() => onOpen(!open)}
-            className="absolute inset-y-0 left-1 flex w-7 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onDoubleClick={() => setRenaming(project.display_name)}
+            className={cn(row, "group h-8 w-full cursor-pointer ps-1 pe-14 text-left max-md:h-11 max-md:pe-24")}
           >
-            <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform duration-150", open && "rotate-90")} />
+            <span className="-me-2.5 flex w-7 shrink-0 items-center justify-center text-sidebar-muted-foreground group-hover:text-sidebar-foreground">
+              <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform duration-150", open && "rotate-90")} />
+            </span>
+            <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.display_name}</span>
           </button>
         )}
         {renaming === null && (
@@ -859,22 +853,30 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       <SortableContext items={listed.map(itemId)} strategy={drag?.out ? stationary : verticalListSortingStrategy}>
       <ul className="mb-3 space-y-0.5">
         <li>
-          <div className="relative">
-            <Link to="/one-off" className={cn(row, "h-8 ps-8 max-md:h-11 text-sm font-medium")}>
-              <FolderPenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-              One-off threads
-            </Link>
-            {oneOffProject && (
-              <button
-                type="button"
-                aria-label={`${oneOffOpen ? "Close" : "Open"} One-off threads`}
-                aria-expanded={oneOffOpen}
-                onClick={() => setFolder(oneOffProject.id, !oneOffOpen)}
-                className="absolute inset-y-0 left-1 flex w-7 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
+          <div className="group/project-folder relative">
+            <button
+              type="button"
+              aria-label={`${oneOffOpen ? "Close" : "Open"} One-off threads`}
+              aria-expanded={oneOffOpen}
+              onClick={() => (oneOffProject ? setFolder(oneOffProject.id, !oneOffOpen) : void navigate({ to: "/one-off" }))}
+              className={cn(row, "group h-8 w-full cursor-pointer ps-1 pe-8 text-left text-sm font-medium max-md:h-11")}
+            >
+              <span className="-me-2.5 flex w-7 shrink-0 items-center justify-center text-sidebar-muted-foreground group-hover:text-sidebar-foreground">
                 <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform duration-150", oneOffOpen && "rotate-90")} />
-              </button>
-            )}
+              </span>
+              <FolderPenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate">One-off threads</span>
+            </button>
+            <span className="absolute inset-y-0 right-1 flex items-center opacity-0 max-md:opacity-100 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+              <Tooltip>
+                <TooltipTrigger
+                  render={<Button size="icon-micro" variant="ghost-muted" aria-label="New one-off thread" onClick={() => void navigate({ to: "/one-off" })} />}
+                >
+                  <SquarePenIcon />
+                </TooltipTrigger>
+                <TooltipPopup>New one-off thread</TooltipPopup>
+              </Tooltip>
+            </span>
           </div>
           {threadsOf(groupOf(oneOffProject?.id))}
         </li>

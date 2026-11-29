@@ -68,13 +68,13 @@ test("switches orgs, and shows the current org's projects", async () => {
   fakeApi(signedIn);
   const { router } = renderApp("/");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  expect(await within(nav).findByRole("link", { name: /api-server/ })).toBeInTheDocument();
-  expect(within(nav).queryByRole("link", { name: /ios-app/ })).not.toBeInTheDocument();
+  expect(await within(nav).findByRole("button", { name: /^(Open|Close) api-server$/ })).toBeInTheDocument();
+  expect(within(nav).queryByRole("button", { name: /^(Open|Close) ios-app$/ })).not.toBeInTheDocument();
 
   fireEvent.click(within(nav).getByRole("button", { name: /^Org: / }));
   fireEvent.click(await screen.findByRole("menuitemradio", { name: /acme/ }));
-  expect(await within(nav).findByRole("link", { name: /ios-app/ })).toBeInTheDocument();
-  expect(within(nav).queryByRole("link", { name: /api-server/ })).not.toBeInTheDocument();
+  expect(await within(nav).findByRole("button", { name: /^(Open|Close) ios-app$/ })).toBeInTheDocument();
+  expect(within(nav).queryByRole("button", { name: /^(Open|Close) api-server$/ })).not.toBeInTheDocument();
   expect(router.state.location.pathname).toBe("/");
 });
 
@@ -87,7 +87,7 @@ test("follows the org of the project you open, and leaves it when you switch", a
   fireEvent.click(await screen.findByRole("menuitemradio", { name: /frank/ }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/"));
   await within(nav).findByRole("button", { name: /^Org: frank/ });
-  expect(await within(nav).findByRole("link", { name: /api-server/ })).toBeInTheDocument();
+  expect(await within(nav).findByRole("button", { name: /^(Open|Close) api-server$/ })).toBeInTheDocument();
 });
 
 test("lists the project's threads and moves through them with j and k", async () => {
@@ -146,14 +146,14 @@ test("⌘⇧O starts a thread: in the org's one project, or picked in the palett
   fakeApi(signedIn);
   const { router, unmount } = renderApp("/settings");
   await screen.findByRole("complementary", { name: "Navigation" });
-  await screen.findByRole("link", { name: /api-server/ });
+  await screen.findByRole("button", { name: /^(Open|Close) api-server$/ });
   fireEvent.keyDown(document.body, { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
   unmount();
 
   fakeApi({ ...signedIn, "GET /v1/projects": [...signedIn["GET /v1/projects"], docs] });
   const second = renderApp("/");
-  await within(await screen.findByRole("complementary", { name: "Navigation" })).findByRole("link", { name: /docs/ });
+  await within(await screen.findByRole("complementary", { name: "Navigation" })).findByRole("button", { name: /^(Open|Close) docs$/ });
   fireEvent.keyDown(document.body, { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
   const dialog = await screen.findByRole("dialog", { name: "Command palette" });
   fireEvent.click(await within(dialog).findByRole("option", { name: "docs" }));
@@ -284,7 +284,7 @@ test("renaming a project keeps its ID in step with the display name", async () =
   });
   renderApp("/");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  fireEvent.doubleClick(await within(nav).findByRole("link", { name: "api-server" }));
+  fireEvent.doubleClick(await within(nav).findByRole("button", { name: "Close api-server" }));
   const name = within(nav).getByRole("textbox", { name: "Project name" });
   expect(name).toHaveValue("api-server");
   fireEvent.change(name, { target: { value: " API Gateway " } });
@@ -318,6 +318,7 @@ test("collects settled threads from every project and one-offs in one shelf, sco
   fireEvent.click(within(nav).getByRole("button", { name: "Close One-off threads" }));
   expect(within(nav).getByRole("button", { name: "Open One-off threads" })).toHaveAttribute("aria-expanded", "false");
   expect(within(nav).getAllByText("All settled")).toHaveLength(1);
+  expect(within(nav).getByRole("button", { name: "New one-off thread" })).toBeInTheDocument();
   fireEvent.click(toggle);
   const links = within(shelf).getAllByRole("link");
   expect(links.map((l) => l.textContent)).toEqual([
@@ -325,7 +326,7 @@ test("collects settled threads from every project and one-offs in one shelf, sco
   ]);
   expect(links[0]).toHaveAttribute("href", "/projects/p3/threads/other");
   expect(within(shelf).queryByRole("link", { name: /Active work|Another org/ })).not.toBeInTheDocument();
-  expect(within(nav).getByRole("link", { name: "Website" }).compareDocumentPosition(shelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(nav).getByRole("button", { name: "Close Website" }).compareDocumentPosition(shelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
   // Navigation follows the row's own project, and collapsing retains the open thread.
   fireEvent.keyDown(document.body, { key: "j" });
@@ -680,7 +681,7 @@ test("+ by Projects opens the add-project dialog, not a field over the list", as
   fakeApi(signedIn);
   renderApp("/");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  await within(nav).findByRole("link", { name: /api-server/ });
+  await within(nav).findByRole("button", { name: /^(Open|Close) api-server$/ });
   fireEvent.click(within(nav).getByRole("button", { name: "New project" }));
   expect(await screen.findByRole("dialog", { name: "Add project" })).toBeInTheDocument();
   expect(within(nav).queryByRole("textbox", { name: "Project name" })).not.toBeInTheDocument();
