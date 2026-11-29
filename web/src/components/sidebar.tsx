@@ -832,6 +832,9 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
           ...g.rows.filter((r) => r.section === "active").map(renderRow),
         ]}
         {query?.data?.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
+        {!drag && !!query?.data?.length && g.shelves.pinned.length + g.shelves.active.length + g.shelves.snoozed.length === 0 && (
+          <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">All settled</li>
+        )}
         {renderShelf("snoozed", "Snoozed", g)}
       </ul>
     );

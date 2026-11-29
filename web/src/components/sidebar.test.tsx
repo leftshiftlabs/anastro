@@ -310,6 +310,9 @@ test("collects settled threads from every project and one-offs in one shelf, sco
   const toggle = await within(shelf).findByRole("button", { name: /Settled\s*3/ });
   expect(within(nav).getAllByRole("button", { name: /Settled\s*3/ })).toHaveLength(1);
   expect(toggle).toHaveAttribute("aria-expanded", "false");
+  // A project whose threads are all settled says so, rather than showing an empty folder.
+  expect(within(within(nav).getByRole("list", { name: "Website threads" })).getByText("All settled")).toBeInTheDocument();
+  expect(within(nav).getAllByText("All settled")).toHaveLength(1);
   fireEvent.click(toggle);
   const links = within(shelf).getAllByRole("link");
   expect(links.map((l) => l.textContent)).toEqual([
