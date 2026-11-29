@@ -40,7 +40,7 @@ function Root() {
         <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-sm text-muted sm:px-8">
           <span className="flex items-center gap-2">
             <img src={mark} alt="" width={20} height={20} />
-            Anastro is open source under the Apache 2.0 license.
+            Anastro is open source under the AGPL-3.0 license.
           </span>
           <span className="flex gap-5">
             <a className="hover:text-ink" href={`${docsUrl}/start/quickstart/`}>

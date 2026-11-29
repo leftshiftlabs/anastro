@@ -4,8 +4,8 @@
     "title": "Anastro node API",
     "description": "Node operations served by machined over iroh (anastro/node/1).",
     "license": {
-      "name": "Apache-2.0",
-      "identifier": "Apache-2.0"
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
     },
     "version": "0.1.0"
   },

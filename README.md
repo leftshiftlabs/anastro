@@ -134,4 +134,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev shell, local stacks, VM clust
 
 ## License
 
-[Apache License 2.0](LICENSE).
+Anastro is free software under the [GNU Affero General Public License v3.0 or later](LICENSE).
+If you distribute Anastro, or run a modified version as a service others use over a network, you
+must offer them its source under the same license. [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md)
+grants an additional permission for the Claude Agent SDK, which the agents sidecar bundles.

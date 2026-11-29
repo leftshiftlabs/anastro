@@ -4,8 +4,8 @@
     "title": "Anastro maintenance API",
     "description": "Served by machined over iroh (anastro/node/1) while a node has no config (§3.4).",
     "license": {
-      "name": "Apache-2.0",
-      "identifier": "Apache-2.0"
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
     },
     "version": "0.1.0"
   },

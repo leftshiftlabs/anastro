@@ -39,7 +39,7 @@ categories = [
     "network-programming",
     "filesystem",
 ]
-license = "AGPL-3.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/barre/nfsserve"
 
 [features]

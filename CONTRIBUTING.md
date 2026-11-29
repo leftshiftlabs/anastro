@@ -87,3 +87,9 @@ Fix the notes lane step's use of an unset exit code
 ```
 
 Keep each commit focused on one change, including its tests, generated files, and spec notes.
+
+## License
+
+By contributing, you agree that your contribution is licensed under the
+[AGPL-3.0-or-later](LICENSE), with the additional permission in
+[LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md).

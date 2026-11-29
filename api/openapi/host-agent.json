@@ -4,8 +4,8 @@
     "title": "Anastro anastro/agent/1",
     "description": "What host agents call on apid (anastro/agent/1, §5.2, §11.4). The bodies are agent-proto's Rust types; this document is here for the roles.",
     "license": {
-      "name": "Apache-2.0",
-      "identifier": "Apache-2.0"
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
     },
     "version": "0.1.0"
   },
