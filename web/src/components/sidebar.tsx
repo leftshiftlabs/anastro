@@ -30,6 +30,7 @@ import {
   ClockIcon,
   EllipsisIcon,
   FolderIcon,
+  FolderPenIcon,
   HexagonIcon,
   LogOutIcon,
   MessageCircleQuestionIcon,
@@ -540,7 +541,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   const folders = useUi((s) => s.folders);
   const setFolder = useUi((s) => s.setFolder);
   useEffect(() => {
-    if (project && !project.one_off_for) setFolder(project.id, true);
+    if (project) setFolder(project.id, true);
   }, [project, setFolder]);
   const [settledShown, setSettledShown] = useState(SETTLED_INITIAL);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
@@ -555,11 +556,11 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   const shown = (shelf: Shelf, ts: Thread[]) => (open[shelf] ? ts : ts.filter((t) => t.id === threadId));
   const settledRows = shown("settled", allShelves.settled.slice(0, settledShown));
   if (!settledRows.some((t) => t.id === threadId)) settledRows.push(...allShelves.settled.filter((t) => t.id === threadId));
-  // The one-off threads show while you're in them; each project's while its folder is open, and closed, the thread you're on.
-  const groups: Folder[] = [...(project?.one_off_for ? [project] : []), ...projects].map((p) => {
+  // Each folder's threads show while it is open, and closed, the thread you're on. The one-off threads are a folder too.
+  const groups: Folder[] = [...(oneOffProject ? [oneOffProject] : []), ...projects].map((p) => {
     const mine = (ts: Thread[]) => ts.filter((t) => t.project === p.id);
     const sh = { pinned: mine(allShelves.pinned), active: mine(allShelves.active), snoozed: mine(allShelves.snoozed) };
-    const isOpen = !!p.one_off_for || (folders[p.id] ?? true);
+    const isOpen = folders[p.id] ?? true;
     const keep = (ts: Thread[]) => (isOpen ? ts : ts.filter((t) => t.id === threadId));
     const as = (section: Section) => (thread: Thread) => ({ thread, section });
     const rows = [
@@ -840,6 +841,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     );
   };
   const groupOf = (id: string | undefined) => groups.find((g) => g.project.id === id);
+  const oneOffOpen = !!oneOffProject && (folders[oneOffProject.id] ?? true);
 
   return (
     <DndContext
@@ -857,11 +859,24 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       <SortableContext items={listed.map(itemId)} strategy={drag?.out ? stationary : verticalListSortingStrategy}>
       <ul className="mb-3 space-y-0.5">
         <li>
-          <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
-            <SquarePenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-            One-off threads
-          </Link>
-          {project?.id === oneOffProject?.id && threadsOf(groupOf(project?.id))}
+          <div className="relative">
+            <Link to="/one-off" className={cn(row, "h-8 ps-8 max-md:h-11 text-sm font-medium")}>
+              <FolderPenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+              One-off threads
+            </Link>
+            {oneOffProject && (
+              <button
+                type="button"
+                aria-label={`${oneOffOpen ? "Close" : "Open"} One-off threads`}
+                aria-expanded={oneOffOpen}
+                onClick={() => setFolder(oneOffProject.id, !oneOffOpen)}
+                className="absolute inset-y-0 left-1 flex w-7 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform duration-150", oneOffOpen && "rotate-90")} />
+              </button>
+            )}
+          </div>
+          {threadsOf(groupOf(oneOffProject?.id))}
         </li>
       </ul>
       <div className="relative flex h-7 shrink-0 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
