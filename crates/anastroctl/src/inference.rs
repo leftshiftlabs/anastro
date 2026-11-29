@@ -470,6 +470,10 @@ async fn finish(session: &Session, out: LinkOutcome) -> anyhow::Result<()> {
         LinkOutcome::Pending { login } => login,
     };
     if login.kind == "antigravity" {
+        eprintln!(
+            "Note: Google's terms restrict third-party access to Antigravity and it has suspended accounts over it. \
+             Anastro only runs Google's own agent, but that is no guarantee. Everyone in the org will use this Google account.\n"
+        );
         println!(
             "Open this link on any device and sign in with Google:\n\n  {}\n\nAntigravity's page then shows a code. (expires {})",
             login.verification_uri,

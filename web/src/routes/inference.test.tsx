@@ -292,6 +292,7 @@ test("links an Antigravity plan by its Google sign-in and the code pasted back",
   fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
   fireEvent.click(await screen.findByRole("button", { name: /^Antigravity/ }));
   expect(screen.queryByLabelText("API key")).toBeNull();
+  expect(screen.getByText("Use your own plan, for your own threads")).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Label"), { target: { value: "My Antigravity" } });
   fireEvent.click(screen.getByRole("button", { name: "Get a link" }));
   const link = await screen.findByRole("link", { name: new RegExp("accounts.google.com") });

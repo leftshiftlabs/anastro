@@ -28,6 +28,15 @@ stay on the control plane; threads and machines only receive short-lived gateway
   control plane. Available models (including Gemini and, on some plans, Claude and GPT) depend on
   your [Antigravity plan](https://antigravity.google/docs/plans).
 
+:::caution[Antigravity plans]
+Google's [Antigravity terms](https://antigravity.google/terms) restrict reaching the service through
+third-party software, and Google says running `agy` inside other applications isn't supported on
+consumer plans. Google has suspended accounts over this. Anastro only ever runs Google's own
+unmodified `agy` and never calls Google with your sign-in itself, but that is no guarantee. Link a
+plan only in an org you alone use, for threads you start yourself; in a shared org everyone draws
+from the same Google account.
+:::
+
 :::caution[ChatGPT plans]
 ChatGPT sign-in uses the same unofficial private backend as Codex CLI and other community tools,
 which OpenAI can change without notice. Those tools describe it as personal use—in a personal org

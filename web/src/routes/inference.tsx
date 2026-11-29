@@ -529,6 +529,16 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
                       : "You'll get a Google sign-in link. Antigravity's page then shows a code to paste back here. Requests run through Antigravity's own agent and use your plan's limits."}
                   </p>
                   {!reauth && (
+                    <Alert variant="warning" controlAlignment="first-line">
+                      <CircleAlert />
+                      <AlertTitle>Use your own plan, for your own threads</AlertTitle>
+                      <AlertDescription>
+                        Google's terms restrict third-party access to Antigravity and it has suspended accounts over it. Anastro only
+                        runs Google's own agent, but that is no guarantee. Everyone in this org will use this Google account.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  {!reauth && (
                     <Field label="Label" hint="Shown in the model picker.">
                       <Input aria-label="Label" placeholder="My Antigravity" value={label} onChange={(e) => setLabel(e.target.value)} />
                     </Field>
