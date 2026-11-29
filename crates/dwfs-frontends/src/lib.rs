@@ -6,6 +6,8 @@
 #[cfg(target_os = "linux")]
 pub mod fuse;
 
+#[cfg(not(target_os = "ios"))]
 pub mod nfs;
 
+#[cfg(not(target_os = "ios"))]
 mod mount_policy;

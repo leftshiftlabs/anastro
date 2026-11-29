@@ -791,7 +791,6 @@ dependencies = [
  "tower",
  "uuid",
  "yrs",
- "zerofs_nfsserve",
 ]
 
 [[package]]

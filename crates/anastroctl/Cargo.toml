@@ -22,7 +22,6 @@ anastro-dwfs-engine.workspace = true
 anastro-dwfs-frontends.workspace = true
 async-trait.workspace = true
 tokio-util = "0.7"
-zerofs_nfsserve = "0.19.1"
 anastro-config.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
