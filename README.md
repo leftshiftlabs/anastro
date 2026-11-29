@@ -134,4 +134,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev shell, local stacks, VM clust
 
 ## License
 
-Apache License 2.0.
+[Apache License 2.0](LICENSE).

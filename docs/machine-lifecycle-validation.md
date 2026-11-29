@@ -40,7 +40,7 @@ only. Migration 0047 belongs to this feature; 0046 and 0065 through 0069 are pre
 
 ## T3 Code references
 
-Read-only source checkout `/Users/fcjr/git/t3code`, commit
+Read-only source checkout of T3 Code at commit
 `f7b81e1d1115bc7284b39161d3cd6c7f3184eb1c`. No T3 Code server was run and
 `~/.t3/userdata` was not used.
 
@@ -63,7 +63,7 @@ Read-only source checkout `/Users/fcjr/git/t3code`, commit
 ## Integration and hardware gates
 
 The storage workstream owns the NFS frontend and peer transport. Its checkout
-`/Users/fcjr/.t3/worktrees/anastro/t3-28005c5d` at `93be4290` was inspected
+(a separate worktree) at `93be4290` was inspected
 read only. `dwfs-frontends/src/nfs.rs:387` supplies the loopback mount;
 `dwfsd/src/peer.rs:139` and `hostagent/src/upstream.rs:96` provide peer routes.
 The expected socket is `dwfsd.peer.sock`, with authenticated peer identity

@@ -2,7 +2,7 @@
 
 Round 3 recovered the four feature/review commits through `93be4290` and the
 cancelled review's complete pending binary diff from
-`/Users/fcjr/.t3/worktrees/anastro/t3-28005c5d`. That checkout remained read only.
+the storage workstream's worktree, which remained read only.
 The saved patch and the reference's final diff both hash to
 `a524a2f6c651fd9726a7fb4e36954ea846f795b3bad26bc9bfe7de0830c8e1b0`.
 Work is isolated in `t3-b5f5fcba`, rebased through main `f6201f42`. Migrations 0046,
@@ -51,7 +51,7 @@ PostgreSQL records in this repository; no writer uses a `pd/` object prefix.
 ## Read-only reference study
 
 T3 Code was inspected at
-`f7b81e1d1115bc7284b39161d3cd6c7f3184eb1c` in `/Users/fcjr/git/t3code`.
+`f7b81e1d1115bc7284b39161d3cd6c7f3184eb1c` in a read-only checkout.
 No T3 Code process was started and `~/.t3/userdata` was not used.
 
 - `apps/server/src/sourceControl/sourceControlHostSecrets.ts:85` resolves
