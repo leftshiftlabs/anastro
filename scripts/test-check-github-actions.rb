@@ -4935,6 +4935,280 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  RELEASE_TRIGGER = "on:\n  push:\n    tags:\n      - \"v*\"\n"
+  RELEASE_X86_BUILD = "      - run: ./scripts/release-build.sh x86_64\n"
+  RELEASE_X86_SIGN = "      - run: ./scripts/release-sign.sh x86_64\n"
+  RELEASE_PUBLISH_PERMISSIONS = "    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n"
+  RELEASE_PUBLISH_RUN = "      - run: ./scripts/release-publish.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+  RELEASE_SIGNING_ENV = "        env:\n          SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n" \
+                        "          SECUREBOOT_PCR_KEY: ${{ secrets.SECUREBOOT_PCR_KEY }}\n"
+
+  def test_committed_release_workflow_passes
+    assert_empty check_release(release_workflow)
+  end
+
+  def test_release_policy_matches_the_committed_release_workflow
+    root = Psych.parse(release_workflow).root
+    checker = WorkflowSecurityChecker.new(Dir.pwd)
+
+    assert checker.send(:yaml_node_matches_policy?, root, WorkflowSecurityChecker::RELEASE_WORKFLOW_POLICY)
+  end
+
+  def test_release_trigger_is_rejected_outside_release_yml
+    shapes = [
+      '{ push: { tags: ["v*"] } }',
+      '{ push: { branches: [main], tags: ["v*"] } }',
+      '{ push: { branches: [main] }, pull_request: { branches: [main] }, release: { types: [published] } }'
+    ]
+    shapes.each do |shape|
+      assert_error check(base_workflow(on: shape)), "workflow trigger must be exactly push with branches: [main]"
+      assert_error check_ci(base_workflow(on: shape)), "workflow trigger must be exactly push with branches: [main]"
+    end
+
+    %w[release.yaml Release.yml release-v2.yml].each do |name|
+      errors = check_tree { |root| write_yaml(root, ".github/workflows/#{name}", release_workflow) }
+
+      assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+      assert_error errors, "environment is allowed only as environment: release"
+      assert_error errors, "actions/upload-artifact is approved only in .github/workflows/release.yml"
+      assert_error errors, "permission scope \"id-token\" is outside the top-level policy"
+      assert_error errors, 'environment variable "SECUREBOOT_DB_KEY" must not use expressions'
+      assert_error errors, "release-sign.sh invocation is outside the approved workflow command policy"
+    end
+  end
+
+  def test_release_workflow_accepts_only_the_exact_tag_trigger
+    triggers = [
+      "on:\n  push:\n    branches: [main]\n",
+      "on:\n  push:\n    tags: [\"*\"]\n",
+      "on:\n  push:\n    tags: [\"v*\", \"release-*\"]\n",
+      "on:\n  push:\n    tags: [\"v*\"]\n    branches: [main]\n",
+      "on:\n  push:\n    tags: [\"v*\"]\n  pull_request:\n    branches: [main]\n",
+      "on:\n  push:\n    tags: [\"v*\"]\n  workflow_dispatch: {}\n",
+      "on:\n  push:\n    tags-ignore: [\"x*\"]\n",
+      "on: [push]\n",
+      "on: push\n"
+    ]
+    triggers.each do |trigger|
+      errors = check_release(mutate_release(RELEASE_TRIGGER, trigger))
+      assert_error errors, 'workflow trigger must be exactly push with tags: ["v*"]'
+    end
+  end
+
+  def test_release_workflow_must_match_the_reviewed_shape_exactly
+    cases = {
+      "extra step" => [RELEASE_X86_BUILD, RELEASE_X86_BUILD + "      - run: ./scripts/release-runner-setup.sh\n"],
+      "missing step" => [RELEASE_X86_BUILD, ""],
+      "reordered steps" => [RELEASE_X86_BUILD + RELEASE_X86_SIGN, RELEASE_X86_SIGN + RELEASE_X86_BUILD],
+      "missing timeout" => ["    timeout-minutes: 360\n", ""],
+      "missing environment" => ["    environment: release\n", ""],
+      "extra job key" => ["  publish:\n", "  publish:\n    continue-on-error: true\n"],
+      "extra step key" => [RELEASE_X86_BUILD, RELEASE_X86_BUILD + "        working-directory: .\n"],
+      "swapped artifact" => ["          name: image-x86_64\n", "          name: image-aarch64\n"],
+      "missing needs" => ["    needs: [image-x86_64, image-aarch64]\n", ""],
+      "renamed workflow" => ["name: release\n", "name: release images\n"]
+    }
+    cases.each do |label, (original, replacement)|
+      errors = check_release(mutate_release(original, replacement))
+      assert_error errors, "release.yml must match the reviewed release workflow exactly"
+      refute_empty errors, label
+    end
+
+    extra_job = release_workflow + "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: ./scripts/release-runner-setup.sh\n"
+    assert_error check_release(extra_job), "release.yml must match the reviewed release workflow exactly"
+  end
+
+  def test_release_environment_is_limited_to_release_image_jobs
+    elsewhere = workflow_with_run(job_lines: ["environment: release"])
+    assert_error check(elsewhere), 'job "test" environment is allowed only as environment: release'
+    assert_error check_ci(elsewhere), 'job "test" environment is allowed only as environment: release'
+
+    cases = [
+      ["    environment: release\n", "    environment: production\n"],
+      ["    environment: release\n", "    environment: { name: release }\n"],
+      ["    environment: release\n", "    environment: ${{ github.ref_name }}\n"],
+      ["  publish:\n", "  publish:\n    environment: release\n"]
+    ]
+    cases.each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert_error errors, "environment is allowed only as environment: release on the image-x86_64 and image-aarch64 jobs"
+    end
+  end
+
+  def test_release_write_permissions_are_limited_to_the_publish_job
+    publish_permissions = ["permissions:", "  contents: write", "  id-token: write", "  attestations: write"]
+    assert_error check(workflow_with_run(job_lines: publish_permissions)), "contents: write exceeds top-level contents: read"
+    assert_error check(workflow_with_run(job_lines: publish_permissions)), 'permission scope "id-token" is outside the top-level policy'
+
+    image_permissions = mutate_release("    environment: release\n", "    environment: release\n#{RELEASE_PUBLISH_PERMISSIONS}")
+    assert_error check_release(image_permissions), 'job "image-x86_64" permission contents: write exceeds top-level contents: read'
+
+    wider = mutate_release(RELEASE_PUBLISH_PERMISSIONS, "#{RELEASE_PUBLISH_PERMISSIONS}      packages: write\n")
+    assert_error check_release(wider), 'job "publish" permission scope "packages" is outside the top-level policy'
+
+    partial = mutate_release(RELEASE_PUBLISH_PERMISSIONS, "    permissions:\n      contents: write\n")
+    assert_error check_release(partial), 'job "publish" permission contents: write exceeds top-level contents: read'
+
+    shorthand = mutate_release(RELEASE_PUBLISH_PERMISSIONS, "    permissions: write-all\n")
+    assert_error check_release(shorthand), 'job "publish" permissions must not use write-all'
+
+    top_level = mutate_release("permissions:\n  contents: read\n", "permissions:\n  contents: write\n")
+    assert_error check_release(top_level), "top-level permissions must contain only contents: read"
+  end
+
+  def test_release_signing_secrets_are_limited_to_the_sign_steps
+    other_workflow = workflow_with_run(
+      run: "./scripts/release-sign.sh x86_64",
+      job_lines: ["environment: release"],
+      step_lines: RELEASE_SIGNING_ENV.lines.map { |line| line.delete_prefix("        ").chomp }
+    )
+    errors = check(other_workflow)
+    assert_error errors, 'environment variable "SECUREBOOT_DB_KEY" must not use expressions'
+    assert_error errors, "expression references secrets or a token outside the approved release signing and publish steps"
+
+    cases = {
+      "build step" => [RELEASE_X86_BUILD, RELEASE_X86_BUILD + RELEASE_SIGNING_ENV],
+      "job env" => ["    timeout-minutes: 360\n", "    timeout-minutes: 360\n    env:\n      SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n"],
+      "workflow env" => ["jobs:\n", "env:\n  SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\njobs:\n"],
+      "publish step" => [RELEASE_PUBLISH_RUN, RELEASE_PUBLISH_RUN + "          SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n"],
+      "renamed variable" => ["          SECUREBOOT_DB_KEY: ${{", "          SIGNING_KEY: ${{"],
+      "other secret" => ["secrets.SECUREBOOT_DB_KEY }}", "secrets.GITHUB_TOKEN }}"],
+      "swapped secrets" => ["SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}", "SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_PCR_KEY }}"],
+      "extra sign step key" => [RELEASE_X86_SIGN, "#{RELEASE_X86_SIGN}        shell: bash\n"],
+      "wrong arch on sign step" => [RELEASE_X86_SIGN, "      - run: ./scripts/release-sign.sh aarch64\n"]
+    }
+    cases.each do |label, (original, replacement)|
+      errors = check_release(mutate_release(original, replacement))
+      assert errors.any? { |error| error.include?("must not use expressions") }, "#{label}:\n#{errors.join("\n")}"
+    end
+  end
+
+  def test_credential_expressions_outside_env_are_rejected
+    step_condition = mutate_release(RELEASE_X86_BUILD, "#{RELEASE_X86_BUILD}        if: secrets.SECUREBOOT_DB_KEY != ''\n")
+    assert_error check_release(step_condition),
+                 "expression references secrets or a token outside the approved release signing and publish steps"
+
+    [
+      ["name: ${{ secrets.SECUREBOOT_DB_KEY }}"],
+      ["if: ${{ github.token != '' }}"],
+      ["if: SECRETS.SECUREBOOT_DB_KEY"],
+      ["timeout-minutes: ${{ secrets['SECUREBOOT_DB_KEY'] }}"]
+    ].each do |step_lines|
+      errors = check(workflow_with_run(step_lines: step_lines))
+      assert_error errors, "expression references secrets or a token outside the approved release signing and publish steps"
+    end
+
+    job_condition = check(workflow_with_run(job_lines: ["if: github.token"]))
+    assert_error job_condition, "expression references secrets or a token outside the approved release signing and publish steps"
+
+    assert_empty check(workflow_with_run(job_lines: ["if: github.event_name == 'pull_request'"]))
+  end
+
+  def test_github_token_is_limited_to_the_release_publish_step
+    other_workflow = workflow_with_run(
+      run: "./scripts/release-publish.sh",
+      step_lines: ["env:", "  GH_TOKEN: ${{ github.token }}"]
+    )
+    errors = check(other_workflow)
+    assert_error errors, 'environment variable "GH_TOKEN" must not use expressions'
+    assert_error errors, "release-publish.sh invocation is outside the approved workflow command policy"
+
+    cases = [
+      [RELEASE_X86_SIGN, "#{RELEASE_X86_SIGN}        env:\n          GH_TOKEN: ${{ github.token }}\n"],
+      [RELEASE_X86_BUILD, "#{RELEASE_X86_BUILD}        env:\n          GH_TOKEN: ${{ github.token }}\n"],
+      ["GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}"],
+      ["GH_TOKEN: ${{ github.token }}", "GITHUB_TOKEN: ${{ github.token }}"],
+      ["        env:\n          GH_TOKEN", "        name: publish\n        env:\n          GH_TOKEN"]
+    ]
+    cases.each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert errors.any? { |error| error.include?("must not use expressions") }, "#{replacement}:\n#{errors.join("\n")}"
+    end
+  end
+
+  def test_release_actions_are_limited_to_release_yml
+    {
+      "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0" => nil,
+      "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2" =>
+        "{ name: image-x86_64, path: dist/, if-no-files-found: error }",
+      "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2" =>
+        "{ path: dist, merge-multiple: true }",
+      "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2" =>
+        "{ subject-path: dist/* }"
+    }.each do |uses, with|
+      identity = uses[/\A[^@]+/]
+      step = "      - uses: #{uses}\n"
+      step += "        with: #{with}\n" if with
+      workflow = <<~YAML
+        name: release actions elsewhere
+        on: { push: { branches: [main] } }
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+      YAML
+      [check(workflow + step), check_ci(workflow + step)].each do |errors|
+        assert_error errors, "#{identity} is approved only in .github/workflows/release.yml"
+      end
+    end
+  end
+
+  def test_release_action_inputs_are_exact
+    cases = [
+      ["          name: image-x86_64\n", "          name: image-other\n", "actions/upload-artifact must set exactly"],
+      ["          path: dist/\n          if", "          path: .\n          if", "actions/upload-artifact must set exactly"],
+      ["if-no-files-found: error\n", "if-no-files-found: warn\n", "actions/upload-artifact must set exactly"],
+      ["if-no-files-found: error\n", "if-no-files-found: error\n          retention-days: 90\n", 'actions/upload-artifact input "retention-days" is not allowed'],
+      ["          name: image-x86_64\n", "          name: ${{ github.ref_name }}\n", 'actions/upload-artifact input "name" uses an unapproved expression'],
+      ["          merge-multiple: true\n", "          merge-multiple: true\n          github-token: ${{ github.token }}\n", 'actions/download-artifact input "github-token" is not allowed'],
+      ["          merge-multiple: true\n", "          merge-multiple: true\n          run-id: \"1\"\n", 'actions/download-artifact input "run-id" is not allowed'],
+      ["          path: dist\n", "          path: ..\n", "actions/download-artifact must set exactly"],
+      ["subject-path: dist/*\n", "subject-path: \"**\"\n", "actions/attest-build-provenance must set exactly"],
+      ["subject-path: dist/*\n", "subject-path: dist/*\n          push-to-registry: true\n", 'actions/attest-build-provenance input "push-to-registry" is not allowed'],
+      [
+        "# v32.1.0\n      - run: ./scripts/release-build.sh x86_64\n",
+        "# v32.1.0\n        with: { install_url: https://example.invalid/install }\n      - run: ./scripts/release-build.sh x86_64\n",
+        "cachix/install-nix-action does not allow a with mapping"
+      ],
+      ["install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877", "install-nix-action@#{"a" * 40}", "cachix/install-nix-action must use approved commit SHA"],
+      ["# v7.0.2\n", "# v7.0.1\n", 'actions/upload-artifact version annotation must be exactly "v7.0.2"']
+    ]
+    cases.each do |original, replacement, message|
+      assert_error check_release(mutate_release(original, replacement)), message
+    end
+  end
+
+  def test_release_run_commands_are_scoped_to_release_yml
+    RunCommandScanner::RELEASE_WORKFLOW_COMMANDS.each do |command|
+      errors = check(workflow_with_run(run: command.join(" ")))
+      assert_error errors, "invocation is outside the approved workflow command policy"
+    end
+
+    [
+      [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh riscv64\n"],
+      [RELEASE_X86_BUILD, "      - run: cargo test --workspace\n"],
+      [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh x86_64 --debug\n"],
+      [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh x86_64 && ./scripts/release-publish.sh\n"]
+    ].each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert_error errors, "cannot safely interpret run command"
+    end
+  end
+
+  def test_arm_runner_is_limited_to_the_release_aarch64_job
+    assert_error check(workflow_with_run(runs_on: "ubuntu-24.04-arm")), 'runner OS cannot be determined from runs-on "ubuntu-24.04-arm"'
+
+    [
+      ["  image-x86_64:\n    runs-on: ubuntu-24.04\n", "  image-x86_64:\n    runs-on: ubuntu-24.04-arm\n"],
+      ["  publish:\n    needs: [image-x86_64, image-aarch64]\n    runs-on: ubuntu-24.04\n",
+       "  publish:\n    needs: [image-x86_64, image-aarch64]\n    runs-on: ubuntu-24.04-arm\n"]
+    ].each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert_error errors, 'runner OS cannot be determined from runs-on "ubuntu-24.04-arm"'
+    end
+  end
+
   def test_ci_runs_on_main_pushes_and_pull_requests_but_not_pull_request_target
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
     refute_includes ci, "pull_request_target"
@@ -5428,6 +5702,20 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def check_ci(workflow)
     check_tree { |root| write_yaml(root, ".github/workflows/ci.yml", workflow) }
+  end
+
+  def release_workflow
+    File.binread(File.join(__dir__, "..", ".github/workflows/release.yml"))
+  end
+
+  def check_release(workflow)
+    check_tree { |root| write_yaml(root, ".github/workflows/release.yml", workflow) }
+  end
+
+  def mutate_release(original, replacement)
+    changed = release_workflow.sub(original, replacement)
+    refute_equal release_workflow, changed, "fixture mutation did not match #{original.inspect}"
+    changed
   end
 
   def check_with_reusable_workflows(workflow, policies)

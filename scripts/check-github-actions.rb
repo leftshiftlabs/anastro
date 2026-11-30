@@ -398,6 +398,16 @@ class RunCommandScanner
     %w[git diff --exit-code src/api/cluster.d.ts],
     %w[git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts]
   ].map(&:freeze).freeze
+  # The release workflow runs only these commands, and no other workflow may
+  # run them. The scripts build, sign, and publish release images.
+  RELEASE_WORKFLOW_COMMANDS = [
+    %w[./scripts/release-runner-setup.sh],
+    %w[./scripts/release-build.sh x86_64],
+    %w[./scripts/release-build.sh aarch64],
+    %w[./scripts/release-sign.sh x86_64],
+    %w[./scripts/release-sign.sh aarch64],
+    %w[./scripts/release-publish.sh]
+  ].map(&:freeze).freeze
   APPROVED_WORKFLOW_PROGRAMS = (
     APPROVED_WORKFLOW_COMMANDS.map { |command| command.map { |word| [:word, word].freeze }.freeze } +
     [
@@ -501,9 +511,10 @@ class RunCommandScanner
     ["podman", "play"] => { arguments: [], flags: [], terminal: %w[--help] }
   }.freeze
 
-  def initialize(digest_pattern, approved_container_images = [])
+  def initialize(digest_pattern, approved_container_images = [], approved_commands = APPROVED_WORKFLOW_COMMANDS)
     @digest_pattern = digest_pattern
     @approved_container_images = approved_container_images
+    @approved_commands = approved_commands
   end
 
   # This is deliberately a conservative static policy, not a shell emulator.
@@ -846,7 +857,7 @@ class RunCommandScanner
     # Privileged setup is allowed only when the complete wrapper and payload
     # match one reviewed command. The ordinary wrapper path stays fail-closed.
     full_command = values[index..]
-    return if assignments.empty? && APPROVED_WORKFLOW_COMMANDS.include?(full_command)
+    return if assignments.empty? && @approved_commands.include?(full_command)
 
     unless assignments.empty?
       findings << "#{UNSAFE_ERROR}: command-scoped environment assignments are outside the static command policy"
@@ -897,7 +908,7 @@ class RunCommandScanner
     else
       command = values[index..]
       direct = direct_index == index && assignments.empty?
-      unless direct && APPROVED_WORKFLOW_COMMANDS.include?(command)
+      unless direct && @approved_commands.include?(command)
         findings << "#{UNSAFE_ERROR}: #{executable_name} invocation is outside the approved workflow command policy"
       end
     end
@@ -1458,6 +1469,11 @@ class WorkflowSecurityChecker
     { "push" => MAIN_BRANCH_FILTER }.freeze,
     { "push" => MAIN_BRANCH_FILTER, "pull_request" => MAIN_BRANCH_FILTER }.freeze
   ].freeze
+  # release.yml runs only for pushed v* tags. A tag ruleset limits who can push
+  # them, and the release environment's required reviewer gates the jobs that
+  # receive secrets. No other workflow may use this trigger.
+  RELEASE_WORKFLOW = ".github/workflows/release.yml"
+  RELEASE_TRIGGER_POLICY = { "push" => { "tags" => ["v*"].freeze }.freeze }.freeze
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
   MAX_SOURCE_BYTES = 1024 * 1024
   MAX_AST_NODES = 10_000
@@ -1504,7 +1520,9 @@ class WorkflowSecurityChecker
   ACTION_MANIFEST_ROOT_PROPERTIES = %w[name description inputs outputs runs].freeze
   SUPPORTED_LOCAL_ACTION_RUNTIMES = %w[docker composite node12 node16 node20 node24].freeze
   ActionInputPolicy = Struct.new(:literal_values, :expression_values, :optional, keyword_init: true)
-  ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
+  # `workflows` limits an action to the listed workflow files; nil allows it
+  # in every workflow.
+  ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, :workflows, keyword_init: true)
   LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
   RUST_TOOLCHAIN_VERSION = "1.100.0"
   RUSTUP_TOOLCHAIN_OVERRIDE_NAMES = %w[rust-toolchain rust-toolchain.toml].freeze
@@ -1571,6 +1589,61 @@ class WorkflowSecurityChecker
           expression_values: [].freeze
         ).freeze
       }.freeze
+    ).freeze,
+    "cachix/install-nix-action" => ActionPolicy.new(
+      sha: "382a9ed9481c7c1f94f68b72ef105b3417c73877",
+      annotation: "v32.1.0",
+      step_keys: %w[uses].freeze,
+      inputs: {}.freeze,
+      workflows: [RELEASE_WORKFLOW].freeze
+    ).freeze,
+    "actions/upload-artifact" => ActionPolicy.new(
+      sha: "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      annotation: "v7.0.2",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "name" => ActionInputPolicy.new(
+          literal_values: %w[image-x86_64 image-aarch64].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "path" => ActionInputPolicy.new(
+          literal_values: ["dist/"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "if-no-files-found" => ActionInputPolicy.new(
+          literal_values: ["error"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze,
+      workflows: [RELEASE_WORKFLOW].freeze
+    ).freeze,
+    "actions/download-artifact" => ActionPolicy.new(
+      sha: "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      annotation: "v8.0.2",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "path" => ActionInputPolicy.new(
+          literal_values: ["dist"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "merge-multiple" => ActionInputPolicy.new(
+          literal_values: ["true"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze,
+      workflows: [RELEASE_WORKFLOW].freeze
+    ).freeze,
+    "actions/attest-build-provenance" => ActionPolicy.new(
+      sha: "4d101475d8b20a2381f78447822ac1eab6504dd8",
+      annotation: "v4.2.2",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "subject-path" => ActionInputPolicy.new(
+          literal_values: ["dist/*"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze,
+      workflows: [RELEASE_WORKFLOW].freeze
     ).freeze
   }.freeze
   # Local actions execute code from this repository with the caller's runner
@@ -1641,6 +1714,81 @@ class WorkflowSecurityChecker
   ENVIRONMENT_NAME = /\A[A-Za-z_][A-Za-z0-9_]*\z/
   TOP_LEVEL_PERMISSIONS = { "contents" => "read" }.freeze
   PERMISSION_LEVELS = { "none" => 0, "read" => 1, "write" => 2 }.freeze
+  # Secrets and github.token reach a workflow only through the exact release
+  # step policies below. Any other expression naming a credential fails.
+  CREDENTIAL_EXPRESSION = /secrets|token/i
+  RELEASE_ENVIRONMENT = "release"
+  RELEASE_IMAGE_JOBS = {
+    "image-x86_64" => { arch: "x86_64", runner: "ubuntu-24.04" }.freeze,
+    "image-aarch64" => { arch: "aarch64", runner: "ubuntu-24.04-arm" }.freeze
+  }.freeze
+  RELEASE_ONLY_RUNNER_OS = { "ubuntu-24.04-arm" => "linux" }.freeze
+  RELEASE_PUBLISH_JOB = "publish"
+  RELEASE_PUBLISH_PERMISSIONS = {
+    "contents" => "write",
+    "id-token" => "write",
+    "attestations" => "write"
+  }.freeze
+  RELEASE_SIGNING_ENVIRONMENT = {
+    "SECUREBOOT_DB_KEY" => "${{ secrets.SECUREBOOT_DB_KEY }}",
+    "SECUREBOOT_PCR_KEY" => "${{ secrets.SECUREBOOT_PCR_KEY }}"
+  }.freeze
+  RELEASE_PUBLISH_STEP_POLICY = {
+    "run" => "./scripts/release-publish.sh",
+    "env" => { "GH_TOKEN" => "${{ github.token }}" }.freeze
+  }.freeze
+
+  def self.release_sign_step_policy(arch)
+    { "run" => "./scripts/release-sign.sh #{arch}", "env" => RELEASE_SIGNING_ENVIRONMENT }.freeze
+  end
+
+  def self.release_action_step_policy(identity, inputs = nil)
+    step = { "uses" => "#{identity}@#{APPROVED_ACTIONS.fetch(identity).sha}" }
+    step["with"] = inputs.freeze if inputs
+    step.freeze
+  end
+
+  def self.release_image_job_policy(arch, runner)
+    {
+      "runs-on" => runner,
+      "environment" => RELEASE_ENVIRONMENT,
+      "timeout-minutes" => "360",
+      "steps" => [
+        release_action_step_policy("actions/checkout", { "persist-credentials" => "false" }),
+        { "run" => "./scripts/release-runner-setup.sh" }.freeze,
+        release_action_step_policy("cachix/install-nix-action"),
+        { "run" => "./scripts/release-build.sh #{arch}" }.freeze,
+        release_sign_step_policy(arch),
+        release_action_step_policy(
+          "actions/upload-artifact",
+          { "name" => "image-#{arch}", "path" => "dist/", "if-no-files-found" => "error" }
+        )
+      ].freeze
+    }.freeze
+  end
+
+  # The complete reviewed release workflow. Every key, step, and value must
+  # match, so release.yml cannot gain jobs, steps, keys, or inputs.
+  RELEASE_WORKFLOW_POLICY = {
+    "name" => "release",
+    "on" => RELEASE_TRIGGER_POLICY,
+    "permissions" => TOP_LEVEL_PERMISSIONS,
+    "jobs" => RELEASE_IMAGE_JOBS.to_h do |job, settings|
+      [job, release_image_job_policy(settings.fetch(:arch), settings.fetch(:runner))]
+    end.merge(
+      RELEASE_PUBLISH_JOB => {
+        "needs" => RELEASE_IMAGE_JOBS.keys.freeze,
+        "runs-on" => "ubuntu-24.04",
+        "permissions" => RELEASE_PUBLISH_PERMISSIONS,
+        "steps" => [
+          release_action_step_policy("actions/checkout", { "persist-credentials" => "false" }),
+          release_action_step_policy("actions/download-artifact", { "path" => "dist", "merge-multiple" => "true" }),
+          release_action_step_policy("actions/attest-build-provenance", { "subject-path" => "dist/*" }),
+          RELEASE_PUBLISH_STEP_POLICY
+        ].freeze
+      }.freeze
+    ).freeze
+  }.freeze
   EXECUTABLE_REDIRECTING_ENVIRONMENT = %w[
     BASH_ENV BASHOPTS ENV HOME PATH PATHEXT SHELLOPTS
     XDG_CONFIG_DIRS XDG_CONFIG_HOME XDG_DATA_DIRS XDG_DATA_HOME XDG_RUNTIME_DIR
@@ -2303,7 +2451,10 @@ class WorkflowSecurityChecker
     if parsed.label == ".github/workflows/ci.yml"
       check_required_rust_security_job(parsed, jobs, workflow_defaults)
     end
+    check_release_workflow(parsed, root) if parsed.label == RELEASE_WORKFLOW
 
+    credential_nodes = []
+    reusable_jobs = []
     mapping_pairs(jobs).each do |job_key, job|
       next unless job_key.is_a?(Psych::Nodes::Scalar)
 
@@ -2313,14 +2464,114 @@ class WorkflowSecurityChecker
       end
 
       job_permissions = mapping_value(job, "permissions")
-      if job_permissions
+      if job_permissions && !release_publish_permissions?(parsed, job_key, job_permissions)
         check_job_permissions(parsed, job_permissions, "job #{job_key.value.inspect}")
       end
+      check_job_environment(parsed, job_key, job)
 
       if mapping_value(job, "uses")
+        reusable_jobs << job
         check_reusable_workflow_job(parsed, job_key, job)
       else
+        credential_nodes.concat(approved_release_credential_nodes(parsed, job_key, job))
         check_ordinary_job(parsed, job_key, job, workflow_environment, workflow_defaults)
+      end
+    end
+
+    check_credential_expressions(parsed, root, credential_nodes, reusable_jobs)
+  end
+
+  def check_release_workflow(parsed, root)
+    return if yaml_node_matches_policy?(root, RELEASE_WORKFLOW_POLICY)
+
+    jobs = mapping_value(root, "jobs")
+    mismatched = RELEASE_WORKFLOW_POLICY.fetch("jobs").reject do |name, policy|
+      jobs.is_a?(Psych::Nodes::Mapping) && yaml_node_matches_policy?(mapping_value(jobs, name), policy)
+    end.keys
+    detail = mismatched.empty? ? "" : " (differs in job #{mismatched.join(', ')})"
+    add_error("#{parsed.label} must match the reviewed release workflow exactly#{detail}")
+  end
+
+  def release_image_job(parsed, job_key)
+    return unless parsed.label == RELEASE_WORKFLOW
+
+    RELEASE_IMAGE_JOBS[job_key.value]
+  end
+
+  def release_publish_permissions?(parsed, job_key, permissions)
+    parsed.label == RELEASE_WORKFLOW &&
+      job_key.value == RELEASE_PUBLISH_JOB &&
+      yaml_node_matches_policy?(permissions, RELEASE_PUBLISH_PERMISSIONS)
+  end
+
+  # Deployment environments expose environment secrets to a job. Only the
+  # release image jobs may bind to one, and only to the protected release
+  # environment.
+  def check_job_environment(parsed, job_key, job)
+    environment = mapping_value(job, "environment")
+    return unless environment
+    return if release_image_job(parsed, job_key) && yaml_node_matches_policy?(environment, RELEASE_ENVIRONMENT)
+
+    add_node_error(
+      parsed,
+      environment,
+      "job #{job_key.value.inspect} environment is allowed only as environment: #{RELEASE_ENVIRONMENT} " \
+      "on the #{RELEASE_IMAGE_JOBS.keys.join(' and ')} jobs of #{RELEASE_WORKFLOW}"
+    )
+  end
+
+  def approved_release_step_environment(parsed, job_key, step)
+    return {} unless parsed.label == RELEASE_WORKFLOW
+
+    image_job = release_image_job(parsed, job_key)
+    if image_job && yaml_node_matches_policy?(step, self.class.release_sign_step_policy(image_job.fetch(:arch)))
+      return RELEASE_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
+    end
+    if job_key.value == RELEASE_PUBLISH_JOB && yaml_node_matches_policy?(step, RELEASE_PUBLISH_STEP_POLICY)
+      return RELEASE_PUBLISH_STEP_POLICY.fetch("env").transform_values { |value| [value] }
+    end
+
+    {}
+  end
+
+  def approved_release_credential_nodes(parsed, job_key, job)
+    steps = mapping_value(job, "steps")
+    return [] unless steps.is_a?(Psych::Nodes::Sequence)
+
+    steps.children.each_with_object([]) do |step, nodes|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+      next if approved_release_step_environment(parsed, job_key, step).empty?
+
+      mapping_pairs(mapping_value(step, "env")).each { |_name, value| nodes << value }
+    end
+  end
+
+  # `if` values are expressions with or without ${{ }}; elsewhere only ${{ }}
+  # evaluates. Reusable-workflow jobs are skipped because their secrets and
+  # inputs must exactly match an approved policy.
+  def check_credential_expressions(parsed, root, approved_nodes, reusable_jobs)
+    stack = [[root, nil]]
+    until stack.empty?
+      node, key = stack.pop
+      next if reusable_jobs.any? { |job| job.equal?(node) }
+
+      case node
+      when Psych::Nodes::Mapping
+        mapping_pairs(node).each do |name, value|
+          stack << [value, name.is_a?(Psych::Nodes::Scalar) ? name.value : nil]
+        end
+      when Psych::Nodes::Sequence
+        node.children.each { |child| stack << [child, key] }
+      when Psych::Nodes::Scalar
+        next unless key == "if" || node.value.include?("${{")
+        next unless CREDENTIAL_EXPRESSION.match?(node.value)
+        next if approved_nodes.any? { |approved| approved.equal?(node) }
+
+        add_node_error(
+          parsed,
+          node,
+          "expression references secrets or a token outside the approved release signing and publish steps"
+        )
       end
     end
   end
@@ -2458,7 +2709,8 @@ class WorkflowSecurityChecker
       add_node_error(parsed, key, "#{location} mixes reusable-workflow key #{key.value.inspect} with an ordinary job")
     end
 
-    runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location)
+    release_runner = release_image_job(parsed, job_key)&.fetch(:runner)
+    runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location, release_runner: release_runner)
     postgres_service = check_job_services(parsed, job_key, job, location)
     job_environment = read_environment(parsed, mapping_value(job, "env"), location)
     job_defaults = read_run_defaults(parsed, mapping_value(job, "defaults"), location)
@@ -2480,6 +2732,7 @@ class WorkflowSecurityChecker
 
       step_location = "#{location} step #{index + 1}"
       approved_environment = approved_postgres_step_environment(postgres_service, step)
+        .merge(approved_release_step_environment(parsed, job_key, step))
       step_environment = read_environment(
         parsed,
         mapping_value(step, "env"),
@@ -2726,7 +2979,8 @@ class WorkflowSecurityChecker
         next
       end
 
-      if value.value.include?("${{")
+      step_approved = approved_environment.fetch(name.value, []).include?(value.value)
+      if value.value.include?("${{") && !step_approved
         add_node_error(parsed, value, "#{location} environment variable #{name.value.inspect} must not use expressions")
       end
 
@@ -2758,7 +3012,7 @@ class WorkflowSecurityChecker
     effective
   end
 
-  def runner_os(parsed, runs_on, location)
+  def runner_os(parsed, runs_on, location, release_runner: nil)
     unless runs_on.is_a?(Psych::Nodes::Scalar) && !runs_on.value.include?("${{")
       add_node_error(parsed, runs_on || parsed.root, "#{location} runner OS cannot be determined from runs-on")
       return
@@ -2766,6 +3020,8 @@ class WorkflowSecurityChecker
 
     os = APPROVED_RUNNER_OS[runs_on.value]
     return os if os
+    # ubuntu-24.04-arm is approved only for the release image job that uses it.
+    return RELEASE_ONLY_RUNNER_OS[runs_on.value] if runs_on.value == release_runner
 
     add_node_error(parsed, runs_on, "#{location} runner OS cannot be determined from runs-on #{runs_on.value.inspect}")
     nil
@@ -3051,10 +3307,17 @@ class WorkflowSecurityChecker
       key.is_a?(Psych::Nodes::Scalar) && key.value == "on"
     end
     trigger = on_pairs.one? ? on_pairs.first.last : nil
-    return if on_pairs.one? && TRIGGER_POLICIES.any? { |policy| yaml_node_matches_policy?(trigger, policy) }
+    release = parsed.label == RELEASE_WORKFLOW
+    policies = release ? [RELEASE_TRIGGER_POLICY] : TRIGGER_POLICIES
+    return if on_pairs.one? && policies.any? { |policy| yaml_node_matches_policy?(trigger, policy) }
 
     names = workflow_trigger_names(trigger)
     diagnostic = names.empty? ? "" : "uses #{names.join(' or ')}; "
+    if release
+      add_error("#{parsed.label} #{diagnostic}workflow trigger must be exactly push with tags: [\"v*\"]")
+      return
+    end
+
     add_error(
       "#{parsed.label} #{diagnostic}workflow trigger must be exactly push with branches: [main], " \
       "optionally with pull_request with branches: [main]"
@@ -3245,6 +3508,15 @@ class WorkflowSecurityChecker
         parsed,
         value,
         "#{action.canonical_identity} must use approved commit SHA #{policy.sha}"
+      )
+      return
+    end
+
+    if policy.workflows && !policy.workflows.include?(parsed.label)
+      add_node_error(
+        parsed,
+        value,
+        "#{action.canonical_identity} is approved only in #{policy.workflows.join(', ')}"
       )
       return
     end
@@ -3860,7 +4132,12 @@ class WorkflowSecurityChecker
     # step policies below. No other psql command is accepted by the scanner.
     return if value.value == POSTGRES_BOOTSTRAP_COMMAND
 
-    RunCommandScanner.new(SHA_256_IMAGE, APPROVED_CONTAINER_IMAGES).scan(value.value).each do |message|
+    commands = if parsed.label == RELEASE_WORKFLOW
+      RunCommandScanner::RELEASE_WORKFLOW_COMMANDS
+    else
+      RunCommandScanner::APPROVED_WORKFLOW_COMMANDS
+    end
+    RunCommandScanner.new(SHA_256_IMAGE, APPROVED_CONTAINER_IMAGES, commands).scan(value.value).each do |message|
       add_node_error(parsed, value, message)
     end
   end
