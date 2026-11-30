@@ -407,7 +407,7 @@ fn parse_uki_release_identity(osrel: &[u8]) -> Result<UkiReleaseIdentity, String
     })
 }
 
-fn validate_rsa_key(key: &rsa::PublicKey, name: &str) -> Result<(), String> {
+pub(crate) fn validate_rsa_key(key: &rsa::PublicKey, name: &str) -> Result<(), String> {
     if !(MIN_RSA_BYTES..=MAX_RSA_BYTES).contains(&key.size()) {
         return Err(format!(
             "{name} must be an RSA key between {} and {} bits",
@@ -792,7 +792,7 @@ fn strict_authenticode_signer(data: &[u8]) -> Result<Certificate, String> {
     }
 }
 
-fn null_or_absent(parameters: Option<&der::Any>) -> bool {
+pub(crate) fn null_or_absent(parameters: Option<&der::Any>) -> bool {
     parameters.is_none_or(|parameters| parameters == &der::Any::null())
 }
 
