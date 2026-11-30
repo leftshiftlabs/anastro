@@ -88,6 +88,14 @@ Fix the notes lane step's use of an unset exit code
 
 Keep each commit focused on one change, including its tests, generated files, and spec notes.
 
+## Sign off your commits
+
+Anastro uses the [Developer Certificate of Origin](https://developercertificate.org/) (DCO). By
+adding a `Signed-off-by` line to a commit, you certify that you wrote the change or otherwise have
+the right to submit it under the project's license. Add it with `git commit -s`, or sign off
+commits you already made with `git rebase --signoff main`. The line must use the same email as the
+commit's author. CI checks every commit in a pull request.
+
 ## License
 
 By contributing, you agree that your contribution is licensed under the

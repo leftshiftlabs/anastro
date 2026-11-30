@@ -1091,7 +1091,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
           steps:
             - uses: actions/checkout@#{SHA} # v4.4.0
     YAML
-    assert_error missing, "actions/checkout must set only persist-credentials: false"
+    assert_error missing, "actions/checkout must set persist-credentials: false and at most fetch-depth: 0"
 
     ["true", "${{ false }}", "FALSE"].each do |value|
       errors = check(<<~YAML)
@@ -1106,8 +1106,52 @@ class WorkflowSecurityCheckerTest < Minitest::Test
                 with: { persist-credentials: #{value.dump} }
       YAML
 
-      assert_error errors, "actions/checkout must set only persist-credentials: false"
+      assert_error errors, "actions/checkout must set persist-credentials: false and at most fetch-depth: 0"
     end
+  end
+
+  def test_checkout_allows_only_full_history_fetch_depth
+    allowed = check(<<~YAML)
+      name: checkout history
+      on: { push: { branches: [main] }, pull_request: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@#{SHA} # v4.4.0
+              with: { fetch-depth: 0, persist-credentials: false }
+    YAML
+    assert_empty allowed
+
+    ["1", "${{ 0 }}", ""].each do |value|
+      errors = check(<<~YAML)
+        name: checkout history
+        on: { push: { branches: [main] }, pull_request: { branches: [main] } }
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@#{SHA} # v4.4.0
+                with: { fetch-depth: #{value.dump}, persist-credentials: false }
+      YAML
+
+      refute_empty errors, value
+    end
+
+    missing_credentials = check(<<~YAML)
+      name: checkout history
+      on: { push: { branches: [main] }, pull_request: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@#{SHA} # v4.4.0
+              with: { fetch-depth: 0 }
+    YAML
+    assert_error missing_credentials, "actions/checkout must set persist-credentials: false and at most fetch-depth: 0"
   end
 
   def test_rejects_checkout_step_controls_and_multiple_or_late_checkouts

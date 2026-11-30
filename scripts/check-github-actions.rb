@@ -372,6 +372,7 @@ class RunCommandScanner
     %w[./scripts/check-rustsec.sh],
     %w[./scripts/run-rustsec-2024-0429-regression.sh],
     %w[./scripts/check-cargo-cache-size.sh],
+    %w[./scripts/check-dco.sh],
     %w[python3 -I scripts/test-check-rustsec-2024-0429.py],
     %w[ruby scripts/test-check-github-actions.rb],
     %w[cargo fmt --all --check],
@@ -1502,7 +1503,7 @@ class WorkflowSecurityChecker
   # fields use OrdinalIgnoreCase.
   ACTION_MANIFEST_ROOT_PROPERTIES = %w[name description inputs outputs runs].freeze
   SUPPORTED_LOCAL_ACTION_RUNTIMES = %w[docker composite node12 node16 node20 node24].freeze
-  ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
+  ActionInputPolicy = Struct.new(:literal_values, :expression_values, :optional, keyword_init: true)
   ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
   LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
   RUST_TOOLCHAIN_VERSION = "1.100.0"
@@ -1522,6 +1523,11 @@ class WorkflowSecurityChecker
         "persist-credentials" => ActionInputPolicy.new(
           literal_values: ["false"].freeze,
           expression_values: [].freeze
+        ).freeze,
+        "fetch-depth" => ActionInputPolicy.new(
+          literal_values: ["0"].freeze,
+          expression_values: [].freeze,
+          optional: true
         ).freeze
       }.freeze
     ).freeze,
@@ -3271,6 +3277,7 @@ class WorkflowSecurityChecker
 
     valid = policy.inputs.all? do |name, input_policy|
       input = mapping_value(with, name)
+      next true if input.nil? && input_policy.optional
       unless input.is_a?(Psych::Nodes::Scalar)
         next false
       end
@@ -3646,7 +3653,7 @@ class WorkflowSecurityChecker
 
   def add_required_action_inputs_error(parsed, node, identity, policy)
     if identity == "actions/checkout"
-      add_node_error(parsed, node, "actions/checkout must set only persist-credentials: false")
+      add_node_error(parsed, node, "actions/checkout must set persist-credentials: false and at most fetch-depth: 0")
       return
     end
 
