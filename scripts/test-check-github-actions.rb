@@ -5132,10 +5132,15 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error errors, 'job "rust-security" must run on ubuntu-24.04'
   end
 
-  def test_advisory_policy_has_no_exceptions_and_covers_transitive_findings
+  def test_advisory_policy_pins_its_exceptions_and_covers_transitive_findings
     expected = <<~TOML
       [advisories]
-      ignore = []
+      # No maintained release exists for either crate; both arrive through
+      # cedar-policy, object_store and iroh-relay. Drop these once upstream moves off them.
+      ignore = [
+          { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no successor release; pulled in by cedar-policy, object_store and iroh-relay" },
+          { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained with no successor release; also pulled in by object_store" },
+      ]
       unmaintained = "all"
       unsound = "all"
 

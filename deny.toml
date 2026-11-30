@@ -1,5 +1,10 @@
 [advisories]
-ignore = []
+# No maintained release exists for either crate; both arrive through
+# cedar-policy, object_store and iroh-relay. Drop these once upstream moves off them.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no successor release; pulled in by cedar-policy, object_store and iroh-relay" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained with no successor release; also pulled in by object_store" },
+]
 unmaintained = "all"
 unsound = "all"
 
