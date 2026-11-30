@@ -32,8 +32,20 @@ let
 
   # readDir follows its argument when that argument is a symlink. Walk from
   # the filesystem root so a symlink in the supplied directory path cannot
-  # hide that fact.
-  pathComponents = lib.filter (component: component != "") (lib.splitString "/" (toString source));
+  # hide that fact. A directory in a flake's source (the project's keys) is
+  # walked from that store path, since pure evaluation can't read / itself.
+  allComponents = lib.filter (component: component != "") (lib.splitString "/" (toString source));
+  storeComponents = lib.filter (component: component != "") (lib.splitString "/" builtins.storeDir);
+  inStore =
+    lib.length allComponents > lib.length storeComponents
+    && lib.take (lib.length storeComponents) allComponents == storeComponents;
+  walkStart =
+    if inStore then
+      /. + "/${lib.concatStringsSep "/" (lib.take (lib.length storeComponents + 1) allComponents)}"
+    else
+      /.;
+  pathComponents =
+    if inStore then lib.drop (lib.length storeComponents + 1) allComponents else allComponents;
   pathHasOnlyDirectories =
     let
       walk =
@@ -48,7 +60,7 @@ let
           in
           entryType == "directory" && walk (current + "/${component}") (builtins.tail remaining);
     in
-    sourceIsPath && walk /. pathComponents;
+    sourceIsPath && walk walkStart pathComponents;
   directoryShapeIsSafe =
     directoryAttempt.success
     && pathHasOnlyDirectories

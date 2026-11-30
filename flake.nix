@@ -45,6 +45,7 @@
 
       # The node image as it ships (§3.1), per architecture:
       # .#nixosConfigurations.node-<arch>.config.system.build.{image,installer,iso,release}.
+      # Signed for the project's Secure Boot keys unless a build sets its own.
       nixosConfigurations = nixpkgs.lib.genAttrs' [ "aarch64-linux" "x86_64-linux" ] (
         system:
         nixpkgs.lib.nameValuePair "node-${nixpkgs.lib.head (nixpkgs.lib.splitString "-" system)}" (
@@ -55,6 +56,7 @@
               ./nix/modules/image.nix
               {
                 anastro.image.generation = nixpkgs.lib.mkDefault 1;
+                anastro.image.secureBoot.publicKeys = nixpkgs.lib.mkDefault ./nix/release/secureboot-public;
                 services.anastro.enable = true;
                 networking.hostName = "";
                 system.stateVersion = "25.11";

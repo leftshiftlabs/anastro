@@ -111,7 +111,9 @@ private=$(nix_path "$private_source")
 safe=$(configuration "{ publicKeys = $public; }" "{}")
 old=$(configuration "{ keys = $private; }" "{}")
 unsafe=$(configuration "{ publicKeys = $private; }" "{}")
-production=$(configuration "{}" "{}")
+production=$(configuration "{ publicKeys = null; }" "{}")
+project=$(configuration "{}" "{}")
+project_explicit=$(configuration "{ publicKeys = $(nix_path "$repo/nix/release/secureboot-public"); }" "{}")
 development=$(configuration "{}" "{ development = true; }")
 
 for name in incomplete renamed nested hidden arbitrary hardlink nested-symlink required-symlink case-variant special; do
@@ -133,6 +135,8 @@ nix eval --impure --json --expr "{
   old_accepted = (builtins.tryEval $old.config.system.build.image.drvPath).success;
   unsafe_accepted = (builtins.tryEval $unsafe.config.system.build.image.drvPath).success;
   production_accepted = (builtins.tryEval $production.config.system.build.release.drvPath).success;
+  project_cert = $project.config.systemd.services.anastro-machined.environment.ANASTRO_SECURE_BOOT_CERTIFICATE;
+  project_explicit_cert = $project_explicit.config.systemd.services.anastro-machined.environment.ANASTRO_SECURE_BOOT_CERTIFICATE;
   development_mode = $development.config.anastro.image.development;
   development_signer = (builtins.tryEval $development.config.system.build.secureBootSign.drvPath).success;
   incomplete_accepted = (builtins.tryEval $configuration_incomplete.config.system.build.image.drvPath).success;
@@ -169,6 +173,13 @@ case "$(jq -r .admission_pcr_key "$tmp/evaluation.json")" in
   */tpm2-pcr-public-key.pem) ;;
   *) echo "node admission PCR key is not configured" >&2; exit 1 ;;
 esac
+# Without keys of its own, a production image carries the project's.
+project_cert=$(jq -r .project_cert "$tmp/evaluation.json")
+[ "$project_cert" = "$(jq -r .project_explicit_cert "$tmp/evaluation.json")" ] &&
+  [ "$project_cert" != "$(jq -r .admission_cert "$tmp/evaluation.json")" ] || {
+  echo "a production image without keys of its own doesn't carry the project's" >&2
+  exit 1
+}
 for refused in \
   old_accepted unsafe_accepted production_accepted incomplete_accepted renamed_accepted nested_accepted \
   hidden_accepted arbitrary_accepted hardlink_accepted nested_symlink_accepted \
