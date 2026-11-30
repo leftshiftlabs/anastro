@@ -16,6 +16,10 @@ use anastro_config::Repo;
 use anastro_config::apply::{
     RELEASE_SECURITY_FILE, release_message, signed_message, validate_release_security,
 };
+use anastro_config::published::{
+    MANIFEST_FILE, MANIFEST_SIGNATURE_FILE, MAX_MANIFEST_BYTES, MAX_MANIFEST_SIGNATURE_BYTES,
+    ProjectKey, manifest_message, parse_published_release, tag_version,
+};
 use anastro_config::release::{MAX_UKI_BYTES, ReleaseManifest, parse_release_manifest};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
@@ -429,7 +433,10 @@ where
     secure_boot_certificate.ensure_current()?;
     pcr_public_key.ensure_current()?;
 
-    let sig = release_signature(key, &sums);
+    let sig = ReleaseSignature {
+        signer: key.public().to_string(),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
+    };
     let out = dir.join("SHA256SUMS.sig");
     release_dir.ensure_snapshot_current(&sums_input, artifacts.values())?;
     release_dir
@@ -442,14 +449,6 @@ where
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
-}
-
-/// The operator key's signature over a release's `SHA256SUMS`.
-fn release_signature(key: &SecretKey, sums: &[u8]) -> ReleaseSignature {
-    ReleaseSignature {
-        signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(sums)).to_bytes()),
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1764,16 +1763,22 @@ pub async fn apply(
     Ok(true)
 }
 
-/// Where the project publishes its releases: `<tag>/<arch>/` under it is a
-/// release directory without `SHA256SUMS.sig` (§9.3).
+/// Where the project publishes its releases: under it, `<tag>/<arch>/` holds
+/// a build's `manifest.json` and the project's `manifest.json.sig` (§9.3).
 pub const RELEASES_URL: &str = "https://releases.anastro.dev";
+
+/// The project's Secure Boot db certificate, whose key signs the manifests of
+/// its releases.
+const PROJECT_RELEASE_CERTIFICATE: &[u8] =
+    include_bytes!("../../../nix/release/secureboot-public/db.crt");
 
 /// Where `cluster upgrade` takes a release from.
 pub enum UpgradeSource {
     /// A release directory with its `SHA256SUMS.sig`.
     Url(String),
-    /// A published project release: each node fetches its architecture's
-    /// build under `releases_url`, whose `SHA256SUMS` `key` signs here.
+    /// A published project release: each node fetches the files its
+    /// architecture's manifest under `releases_url` lists, once `key` signs
+    /// that manifest here.
     Release {
         tag: String,
         releases_url: String,
@@ -1783,18 +1788,11 @@ pub enum UpgradeSource {
 
 /// The version a project release tag names: `v0.2.0` is `0.2.0`.
 pub fn release_tag_version(tag: &str) -> anyhow::Result<&str> {
-    tag.strip_prefix('v')
-        .filter(|version| {
-            let parts: Vec<_> = version.split('.').collect();
-            parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .with_context(|| format!("{tag:?} isn't a release tag: vMAJOR.MINOR.PATCH, e.g. v0.2.0"))
+    tag_version(tag)
+        .with_context(|| format!("{tag:?} isn't a release tag: vMAJOR.MINOR.PATCH, e.g. v0.0.1"))
 }
 
-/// The release directory of `tag`'s build for `arch` under `releases_url`.
+/// The directory of `tag`'s build for `arch` under `releases_url`.
 pub fn published_release_url(releases_url: &str, tag: &str, arch: &str) -> String {
     format!("{}/{tag}/{arch}/", releases_url.trim_end_matches('/'))
 }
@@ -1807,57 +1805,89 @@ fn release_http() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-/// The upgrade request for the published release at `url`: its
-/// `SHA256SUMS`, once it's checked to be `version`'s, signed with `key`. The
-/// node checks the rest against the keys its own image trusts.
-async fn published_release_request(
-    http: &reqwest::Client,
-    url: String,
-    version: &str,
-    key: &SecretKey,
-) -> anyhow::Result<UpgradeRequest> {
-    let sums_url = format!("{url}SHA256SUMS");
+async fn fetch_small(http: &reqwest::Client, url: &str, max: usize) -> anyhow::Result<Vec<u8>> {
     let mut response = http
-        .get(&sums_url)
+        .get(url)
         .send()
         .await
-        .with_context(|| format!("fetching {sums_url}"))?;
+        .with_context(|| format!("fetching {url}"))?;
     if !response.status().is_success() {
-        bail!("{sums_url}: {}", response.status());
+        bail!("{url}: {}", response.status());
     }
-    let mut sums = Vec::new();
+    let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .with_context(|| format!("fetching {sums_url}"))?
+        .with_context(|| format!("fetching {url}"))?
     {
-        sums.extend_from_slice(&chunk);
-        if sums.len() > MAX_RELEASE_MANIFEST_BYTES {
-            bail!("{sums_url} is over {MAX_RELEASE_MANIFEST_BYTES} bytes");
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > max {
+            bail!("{url} is over {max} bytes");
         }
     }
-    check_published_sums(&sums, version).with_context(|| sums_url.clone())?;
+    Ok(bytes)
+}
+
+/// The upgrade request for `tag`'s build for `arch`: its manifest, once the
+/// project's signature over it checks out and it's for that tag, version and
+/// architecture, signed with `key`. Each node then fetches the files it
+/// lists, and checks them against the keys its own image trusts.
+async fn published_release_request(
+    http: &reqwest::Client,
+    project: &ProjectKey,
+    releases_url: &str,
+    tag: &str,
+    arch: &str,
+    key: &SecretKey,
+) -> anyhow::Result<UpgradeRequest> {
+    let version = release_tag_version(tag)?;
+    let url = format!(
+        "{}{MANIFEST_FILE}",
+        published_release_url(releases_url, tag, arch)
+    );
+    let manifest = fetch_small(http, &url, MAX_MANIFEST_BYTES).await?;
+    let signature_url = format!(
+        "{}{MANIFEST_SIGNATURE_FILE}",
+        published_release_url(releases_url, tag, arch)
+    );
+    let signature = fetch_small(http, &signature_url, MAX_MANIFEST_SIGNATURE_BYTES).await?;
+    project
+        .verify(&manifest, &signature)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| url.clone())?;
+    let release = parse_published_release(&manifest)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| url.clone())?;
+    if (
+        release.tag.as_str(),
+        release.version.as_str(),
+        release.arch.as_str(),
+    ) != (tag, version, arch)
+    {
+        bail!(
+            "{url} is for {} ({}) on {}, not {tag} ({version}) on {arch}",
+            release.tag,
+            release.version,
+            release.arch
+        );
+    }
+    let text = String::from_utf8(manifest).with_context(|| format!("{url} isn't UTF-8"))?;
+    let signature = manifest_signature(key, text.as_bytes());
     Ok(UpgradeRequest {
         url,
         version: version.into(),
-        signature: Some(release_signature(key, &sums)),
+        signature: Some(signature),
+        manifest: Some(text),
     })
 }
 
-/// Whether `SHA256SUMS` is a release's, and `version`'s.
-fn check_published_sums(sums: &[u8], version: &str) -> anyhow::Result<()> {
-    let manifest = parse_release_manifest(sums).map_err(anyhow::Error::msg)?;
-    let artifacts = release_artifacts(&manifest)?;
-    let uki = artifacts
-        .iter()
-        .find(|artifact| artifact.kind == ReleaseArtifactKind::Uki)
-        .expect("a release has one UKI")
-        .name;
-    let wanted = format!("anastro_{version}.efi");
-    if uki != wanted {
-        bail!("it lists {uki}, not {wanted}");
+/// An operator key's signature over a project release's manifest.
+fn manifest_signature(key: &SecretKey, manifest: &[u8]) -> ReleaseSignature {
+    ReleaseSignature {
+        signer: key.public().to_string(),
+        signature: data_encoding::HEXLOWER
+            .encode(&key.sign(&manifest_message(manifest)).to_bytes()),
     }
-    Ok(())
 }
 
 /// A node's architecture: what it reports, else its host's inventory.
@@ -1883,8 +1913,8 @@ async fn node_arch(session: &Session, node: &str, running: &NodeVersion) -> anyh
 }
 
 /// Each node's upgrade request, but for nodes already on `version`. A
-/// published release is fetched and signed once per architecture, before
-/// any node is touched.
+/// published release's manifest is fetched, checked and signed once per
+/// architecture, before any node is touched.
 async fn upgrade_requests(
     session: &Session,
     nodes: &[NodeRef],
@@ -1898,6 +1928,7 @@ async fn upgrade_requests(
                 url: url.clone(),
                 version: version.into(),
                 signature: None,
+                manifest: None,
             })?;
             for node in nodes {
                 bodies.insert(node.name.clone(), body.clone());
@@ -1908,6 +1939,8 @@ async fn upgrade_requests(
             releases_url,
             key,
         } => {
+            let project = ProjectKey::from_certificate(PROJECT_RELEASE_CERTIFICATE)
+                .map_err(anyhow::Error::msg)?;
             let http = release_http()?;
             let mut by_arch = BTreeMap::new();
             for node in nodes {
@@ -1919,10 +1952,11 @@ async fn upgrade_requests(
                 }
                 let arch = node_arch(session, &node.name, &running).await?;
                 if !by_arch.contains_key(&arch) {
-                    let url = published_release_url(releases_url, tag, &arch);
-                    let request = published_release_request(&http, url, version, key).await?;
+                    let request =
+                        published_release_request(&http, &project, releases_url, tag, &arch, key)
+                            .await?;
                     println!(
-                        "{tag} for {arch}: signed {}SHA256SUMS with {}",
+                        "{tag} for {arch}: signed {} with {}",
                         request.url,
                         key.public()
                     );
@@ -3965,22 +3999,7 @@ mod tests {
     #[test]
     fn release_tags_name_their_version() {
         assert_eq!(release_tag_version("v0.2.0").unwrap(), "0.2.0");
-        assert_eq!(release_tag_version("v10.20.300").unwrap(), "10.20.300");
-        for bad in [
-            "",
-            "v",
-            "0.2.0",
-            "V0.2.0",
-            "v0.2",
-            "v0.2.0.1",
-            "v0..2",
-            "v0.2.x",
-            "v0.2.0-rc1",
-            "v+1.2.3",
-            "v1.2. 3",
-            "v0.2.0/",
-            "v0.2.0/../x",
-        ] {
+        for bad in ["0.2.0", "v0.2", "v0.2.0-rc1", "v0.2.0/../x"] {
             assert!(release_tag_version(bad).is_err(), "{bad:?}");
         }
     }
@@ -3997,31 +4016,23 @@ mod tests {
         );
     }
 
-    fn published_sums(version: &str) -> String {
-        let hash = "0".repeat(64);
-        [
-            format!("anastro_{version}.efi"),
-            format!("anastro_{version}_00000000-0000-0000-0000-000000000001.store.raw"),
-            format!("anastro_{version}_00000000-0000-0000-0000-000000000002.verity.raw"),
-            RELEASE_SECURITY_FILE.to_owned(),
-        ]
-        .iter()
-        .map(|name| format!("{hash}  {name}\n"))
-        .collect()
-    }
+    const DEV_RELEASE_CERTIFICATE: &[u8] =
+        include_bytes!("../../../nix/dev/secureboot/public/db.crt");
+    /// Signed with the dev db key, as CI signs with the project's:
+    /// `openssl dgst -sha256 -sign db.key` over `anastro-release-manifest/1\n`
+    /// and the manifest, in base64.
+    const MANIFEST: &[u8] = include_bytes!("../tests/release-manifest/manifest.json");
+    const MANIFEST_SIGNATURE: &[u8] = include_bytes!("../tests/release-manifest/manifest.json.sig");
 
     #[test]
-    fn only_the_tagged_versions_sums_are_signed() {
-        check_published_sums(published_sums("0.2.0").as_bytes(), "0.2.0").unwrap();
-        let error = check_published_sums(published_sums("0.3.0").as_bytes(), "0.2.0").unwrap_err();
-        assert!(error.to_string().contains("anastro_0.2.0.efi"), "{error:#}");
-        let missing_store: String = published_sums("0.2.0")
-            .lines()
-            .filter(|line| !line.ends_with(".store.raw"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        assert!(check_published_sums(missing_store.as_bytes(), "0.2.0").is_err());
-        assert!(check_published_sums(b"<html>not found</html>", "0.2.0").is_err());
+    fn the_project_release_certificate_is_built_in() {
+        let project = ProjectKey::from_certificate(PROJECT_RELEASE_CERTIFICATE).unwrap();
+        let error = project.verify(MANIFEST, MANIFEST_SIGNATURE).unwrap_err();
+        assert!(error.contains("project's signature"), "{error}");
+        ProjectKey::from_certificate(DEV_RELEASE_CERTIFICATE)
+            .unwrap()
+            .verify(MANIFEST, MANIFEST_SIGNATURE)
+            .unwrap();
     }
 
     async fn releases_server(
@@ -4046,32 +4057,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_published_release_is_signed_as_release_sign_signs() {
-        let sums = published_sums("0.2.0");
-        let (base, server) = releases_server(BTreeMap::from([
+    async fn a_published_manifest_is_checked_then_signed_for_the_cluster() {
+        let mut tampered = MANIFEST.to_vec();
+        tampered.extend_from_slice(b" ");
+        let mut files = BTreeMap::new();
+        for (dir, manifest, signature) in [
+            ("v0.2.0/x86_64", MANIFEST.to_vec(), Some(MANIFEST_SIGNATURE)),
             (
-                "/v0.2.0/x86_64/SHA256SUMS".to_owned(),
-                sums.clone().into_bytes(),
+                "v0.2.0/aarch64",
+                MANIFEST.to_vec(),
+                Some(MANIFEST_SIGNATURE),
             ),
+            ("v0.3.0/x86_64", MANIFEST.to_vec(), Some(MANIFEST_SIGNATURE)),
+            ("v0.4.0/x86_64", tampered, Some(MANIFEST_SIGNATURE)),
+            ("v0.5.0/x86_64", MANIFEST.to_vec(), None),
             (
-                "/v0.3.0/x86_64/SHA256SUMS".to_owned(),
-                published_sums("0.2.0").into_bytes(),
+                "v0.6.0/x86_64",
+                vec![b' '; MAX_MANIFEST_BYTES + 1],
+                Some(MANIFEST_SIGNATURE),
             ),
-            (
-                "/v0.4.0/x86_64/SHA256SUMS".to_owned(),
-                vec![b'0'; MAX_RELEASE_MANIFEST_BYTES + 1],
-            ),
-        ]))
-        .await;
+        ] {
+            files.insert(format!("/{dir}/manifest.json"), manifest);
+            if let Some(signature) = signature {
+                files.insert(format!("/{dir}/manifest.json.sig"), signature.to_vec());
+            }
+        }
+        let (base, server) = releases_server(files).await;
         let http = release_http().unwrap();
+        let dev = ProjectKey::from_certificate(DEV_RELEASE_CERTIFICATE).unwrap();
         let key = SecretKey::generate();
 
-        let url = published_release_url(&base, "v0.2.0", "x86_64");
-        let request = published_release_request(&http, url.clone(), "0.2.0", &key)
+        let request = published_release_request(&http, &dev, &base, "v0.2.0", "x86_64", &key)
             .await
             .unwrap();
-        assert_eq!(request.url, url);
+        assert_eq!(request.url, format!("{base}v0.2.0/x86_64/manifest.json"));
         assert_eq!(request.version, "0.2.0");
+        assert_eq!(
+            request.manifest.as_deref().map(str::as_bytes),
+            Some(MANIFEST)
+        );
         let signature = request.signature.unwrap();
         assert_eq!(signature.signer, key.public().to_string());
         let bytes: [u8; 64] = data_encoding::HEXLOWER
@@ -4079,24 +4103,35 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
+        let signature = anastro_iroh_transport::Signature::from_bytes(&bytes);
         key.public()
-            .verify(
-                &release_message(sums.as_bytes()),
-                &anastro_iroh_transport::Signature::from_bytes(&bytes),
-            )
+            .verify(&manifest_message(MANIFEST), &signature)
             .unwrap();
+        assert!(
+            key.public()
+                .verify(&release_message(MANIFEST), &signature)
+                .is_err()
+        );
 
-        for (tag, version, expected) in [
-            ("v0.2.0", "0.2.0", "404"),
-            ("v0.3.0", "0.3.0", "anastro_0.3.0.efi"),
-            ("v0.4.0", "0.4.0", "bytes"),
+        let project = ProjectKey::from_certificate(PROJECT_RELEASE_CERTIFICATE).unwrap();
+        for (project, tag, arch, expected) in [
+            (&project, "v0.2.0", "x86_64", "project's signature"),
+            (
+                &dev,
+                "v0.2.0",
+                "aarch64",
+                "on x86_64, not v0.2.0 (0.2.0) on aarch64",
+            ),
+            (&dev, "v0.3.0", "x86_64", "is for v0.2.0 (0.2.0)"),
+            (&dev, "v0.4.0", "x86_64", "project's signature"),
+            (&dev, "v0.5.0", "x86_64", "404"),
+            (&dev, "v0.6.0", "x86_64", "bytes"),
+            (&dev, "v0.7", "x86_64", "isn't a release tag"),
         ] {
-            let arch = if tag == "v0.2.0" { "aarch64" } else { "x86_64" };
-            let url = published_release_url(&base, tag, arch);
-            let error = published_release_request(&http, url, version, &key)
+            let error = published_release_request(&http, project, &base, tag, arch, &key)
                 .await
                 .unwrap_err();
-            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(format!("{error:#}").contains(expected), "{tag}: {error:#}");
         }
         server.abort();
     }

@@ -1,6 +1,7 @@
 //! A/B upgrades (§9.3): machined downloads a release that one of the
 //! cluster's operator keys signed (`SHA256SUMS.sig` over `SHA256SUMS`, or the
-//! same signature sent with the request) and
+//! same signature sent with the request; for a project release, a signature
+//! over its manifest, which says where each file is and what it hashes to) and
 //! checks every file against the sums; systemd-sysupdate then writes the
 //! checked copy's store and hash partitions into the inactive slot and its
 //! UKI onto the ESP with three boot tries, and the node reboots into it. The new version is kept once
@@ -19,6 +20,9 @@ use anastro_api_types::{Problem, ReleaseSignature, UpgradeRequest, UpgradeResult
 use anastro_config::ReleaseDownload;
 use anastro_config::apply::{
     RELEASE_SECURITY_FILE, ReleaseSecurity, release_message, validate_release_security,
+};
+use anastro_config::published::{
+    MAX_MANIFEST_BYTES, PublishedFile, PublishedRelease, manifest_message, parse_published_release,
 };
 use anastro_config::release::{
     MAX_RELEASE_GENERATION, MAX_UKI_BYTES, expected_architecture, parse_release_manifest,
@@ -230,19 +234,24 @@ async fn upgrade(
         pcr_public_key: &pcr_public_key,
         architecture,
     };
+    let source = match req.manifest.as_deref() {
+        Some(manifest) => ReleaseSource::Manifest(admit_manifest(
+            &trust,
+            manifest,
+            req.signature.as_ref(),
+            &version,
+        )?),
+        None => ReleaseSource::Directory {
+            base: release_url(&req.url)?,
+            signature: req.signature.as_ref(),
+        },
+    };
     let limits = DownloadLimits::from(&config.upgrade.download);
     let deadline = UpgradeDeadline::after(limits.total_timeout);
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
-    tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
+    tracing::info!(from = ?from, to = req.version, url = req.url, manifest = req.manifest.is_some(), "upgrading");
     let verified = match fetch(
-        &req.url,
-        &version,
-        req.signature.as_ref(),
-        &release,
-        &limits,
-        &trust,
-        &admission,
-        deadline,
+        &source, &version, &release, &limits, &trust, &admission, deadline,
     )
     .await
     {
@@ -1518,6 +1527,7 @@ struct StagedDownload {
     partial: PartialFile,
     file: std::fs::File,
     hash: String,
+    size: u64,
 }
 
 impl StagedDownload {
@@ -2003,11 +2013,112 @@ struct ReleaseChecks<'a> {
     admission: &'a AdmissionFloor,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch(
-    url: &str,
-    version: &ReleaseVersion,
+/// Where a release's files come from.
+enum ReleaseSource<'a> {
+    /// A directory: each file at `base/<name>`, `SHA256SUMS` signed by
+    /// `SHA256SUMS.sig` there, or by `signature`.
+    Directory {
+        base: reqwest::Url,
+        signature: Option<&'a ReleaseSignature>,
+    },
+    /// A project release: each file where its manifest, which an operator
+    /// key signed, says, with the SHA-256 and size it says.
+    Manifest(PublishedRelease),
+}
+
+impl ReleaseSource<'_> {
+    fn locate(&self, name: &str) -> Result<(FileLocation<'_>, Option<&PublishedFile>), ApiError> {
+        match self {
+            Self::Directory { base, .. } => {
+                let url = base
+                    .join(name)
+                    .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+                let location = FileLocation {
+                    url,
+                    redirects: Redirects::SameOrigin(base),
+                };
+                Ok((location, None))
+            }
+            Self::Manifest(manifest) => {
+                let file = manifest
+                    .file(name)
+                    .ok_or_else(|| bad_gateway(format!("{name} isn't in the release manifest")))?;
+                let location = FileLocation {
+                    url: manifest_file_url(&file.url)?,
+                    redirects: Redirects::AnyHttps,
+                };
+                Ok((location, Some(file)))
+            }
+        }
+    }
+}
+
+/// Admit a project release's manifest: signed by one of the node's operator
+/// keys, sound, and for the version asked for and this node's architecture.
+fn admit_manifest(
+    trust: &ReleaseTrust<'_>,
+    manifest: &str,
     signature: Option<&ReleaseSignature>,
+    version: &ReleaseVersion,
+) -> Result<PublishedRelease, ApiError> {
+    let unprocessable = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let signature = signature.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a release manifest must come with an operator key's signature over it",
+        )
+    })?;
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(unprocessable(format!(
+            "the release manifest is over {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    verify_signature(
+        trust.operator_keys,
+        &signature.signer,
+        &signature.signature,
+        &manifest_message(manifest.as_bytes()),
+        "release manifest",
+    )?;
+    let release = parse_published_release(manifest.as_bytes()).map_err(unprocessable)?;
+    if release.version != version.as_str() {
+        return Err(unprocessable(format!(
+            "the release manifest is for version {}, not {}",
+            release.version,
+            version.as_str()
+        )));
+    }
+    if release.arch != trust.architecture {
+        return Err(unprocessable(format!(
+            "the release manifest is for {}, not this node's {}",
+            release.arch, trust.architecture
+        )));
+    }
+    for file in &release.files {
+        manifest_file_url(&file.url)?;
+    }
+    Ok(release)
+}
+
+fn manifest_file_url(url: &str) -> Result<reqwest::Url, ApiError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|error| bad_gateway(format!("release manifest URL {url}: {error}")))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(bad_gateway(format!(
+            "release manifest URL {url} must be https, without credentials or a fragment"
+        )));
+    }
+    Ok(parsed)
+}
+
+async fn fetch(
+    source: &ReleaseSource<'_>,
+    version: &ReleaseVersion,
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     trust: &ReleaseTrust<'_>,
@@ -2015,33 +2126,52 @@ async fn fetch(
     deadline: UpgradeDeadline,
 ) -> Result<VerifiedRelease, ApiError> {
     remove_stale_partials(&release.directory).map_err(internal)?;
-    let base = release_url(url)?;
     let http = release_client(limits)?;
     let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
     let checks = ReleaseChecks { trust, admission };
-    let operation = fetch_bounded(
-        &http, &base, version, signature, release, limits, context, &checks,
-    );
+    let operation = fetch_bounded(&http, source, version, release, limits, context, &checks);
     tokio::time::timeout_at(deadline.0, operation)
         .await
         .map_err(|_| bad_gateway("upgrade exceeded its total time limit while downloading"))?
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Fetch `name` from `source`. A file a manifest lists must have the size
+/// and SHA-256 it says.
+async fn fetch_file(
+    http: &reqwest::Client,
+    source: &ReleaseSource<'_>,
+    name: &str,
+    release: &ReleaseDirectory,
+    max_bytes: u64,
+    limits: &DownloadLimits,
+    context: Arc<DownloadContext>,
+) -> Result<StagedDownload, ApiError> {
+    let (location, listed) = source.locate(name)?;
+    let max_bytes = listed.map_or(max_bytes, |file| max_bytes.min(file.size));
+    let staged = download(http, location, name, release, max_bytes, limits, context).await?;
+    if let Some(file) = listed
+        && (staged.size != file.size || staged.hash != file.sha256)
+    {
+        return Err(bad_gateway(format!(
+            "{name} doesn't match the release manifest"
+        )));
+    }
+    Ok(staged)
+}
+
 async fn fetch_bounded(
     http: &reqwest::Client,
-    base: &reqwest::Url,
+    source: &ReleaseSource<'_>,
     version: &ReleaseVersion,
-    signature: Option<&ReleaseSignature>,
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
     checks: &ReleaseChecks<'_>,
 ) -> Result<VerifiedRelease, ApiError> {
     let trust = checks.trust;
-    let sums_file = download(
+    let sums_file = fetch_file(
         http,
-        base,
+        source,
         "SHA256SUMS",
         release,
         limits.max_manifest_bytes,
@@ -2050,44 +2180,65 @@ async fn fetch_bounded(
     )
     .await?;
     let sums = sums_file.read().map_err(internal)?;
-    let (sig, sig_file) = match signature {
-        Some(sig) => (sig.clone(), None),
-        None => {
-            let sig_file = download(
-                http,
-                base,
-                "SHA256SUMS.sig",
-                release,
-                limits.max_manifest_bytes,
-                limits,
-                Arc::clone(&context),
-            )
-            .await
-            .map_err(|error| {
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "the release isn't signed ({error}); sign it with `anastroctl cluster release sign`"
-                    ),
-                )
-            })?;
-            let sig: ReleaseSignature = serde_json::from_slice(&sig_file.read().map_err(internal)?)
-                .map_err(|error| {
-                    ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
-                })?;
-            (sig, Some(sig_file))
+    // A manifest's operator signature, checked before anything was fetched,
+    // covers SHA256SUMS through its hash.
+    let sig_file = match source {
+        ReleaseSource::Manifest(_) => None,
+        ReleaseSource::Directory { signature, .. } => {
+            let (sig, sig_file) = match signature {
+                Some(sig) => ((*sig).clone(), None),
+                None => {
+                    let sig_file = fetch_file(
+                        http,
+                        source,
+                        "SHA256SUMS.sig",
+                        release,
+                        limits.max_manifest_bytes,
+                        limits,
+                        Arc::clone(&context),
+                    )
+                    .await
+                    .map_err(|error| {
+                        ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "the release isn't signed ({error}); sign it with `anastroctl cluster release sign`"
+                            ),
+                        )
+                    })?;
+                    let sig: ReleaseSignature = serde_json::from_slice(
+                        &sig_file.read().map_err(internal)?,
+                    )
+                    .map_err(|error| {
+                        ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
+                    })?;
+                    (sig, Some(sig_file))
+                }
+            };
+            verify_signature(
+                trust.operator_keys,
+                &sig.signer,
+                &sig.signature,
+                &release_message(&sums),
+                "release's SHA256SUMS",
+            )?;
+            sig_file
         }
     };
-    verify_signature(
-        trust.operator_keys,
-        &sig.signer,
-        &sig.signature,
-        &release_message(&sums),
-        "release's SHA256SUMS",
-    )?;
 
     let entries = parse_release_manifest(&sums)
         .map_err(|error| bad_gateway(format!("release SHA256SUMS: {error}")))?;
+    if let ReleaseSource::Manifest(manifest) = source {
+        for (name, hash) in entries.entries() {
+            if let Some(file) = manifest.file(name)
+                && file.sha256 != hash
+            {
+                return Err(bad_gateway(format!(
+                    "the release manifest and SHA256SUMS disagree about {name}"
+                )));
+            }
+        }
+    }
     let prefix = format!("anastro_{}_", version.as_str());
     let image = |kind: &str| {
         let suffix = format!(".{kind}.raw");
@@ -2137,7 +2288,8 @@ async fn fetch_bounded(
     let downloads = stream::iter(wanted.into_iter().map(|(name, wanted_hash, max_bytes)| {
         let context = Arc::clone(&context);
         async move {
-            let staged = download(http, base, &name, release, max_bytes, limits, context).await?;
+            let staged =
+                fetch_file(http, source, &name, release, max_bytes, limits, context).await?;
             if staged.hash != wanted_hash {
                 return Err(bad_gateway(format!(
                     "{name} doesn't match the release's SHA256SUMS"
@@ -2194,18 +2346,60 @@ async fn fetch_bounded(
     Ok(verified)
 }
 
+/// Which redirects a download follows.
+#[derive(Clone, Copy)]
+enum Redirects<'a> {
+    /// Within the release directory's origin.
+    SameOrigin(&'a reqwest::Url),
+    /// To any https origin, as release assets on GitHub do. Their hashes are
+    /// signed, so where they come from doesn't matter.
+    AnyHttps,
+}
+
+struct FileLocation<'a> {
+    url: reqwest::Url,
+    redirects: Redirects<'a>,
+}
+
+fn check_redirect(
+    redirects: Redirects<'_>,
+    next: &reqwest::Url,
+    name: &str,
+) -> Result<(), ApiError> {
+    if next.fragment().is_some() {
+        return Err(bad_gateway(format!(
+            "fetching {name}: release redirect contains a fragment"
+        )));
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err(bad_gateway(format!(
+            "fetching {name}: release redirect contains credentials"
+        )));
+    }
+    match redirects {
+        Redirects::SameOrigin(base) if !same_origin(base, next) => Err(bad_gateway(format!(
+            "fetching {name}: release redirect leaves its origin"
+        ))),
+        Redirects::AnyHttps if next.scheme() != "https" || next.host_str().is_none() => Err(
+            bad_gateway(format!("fetching {name}: release redirect leaves https")),
+        ),
+        _ => Ok(()),
+    }
+}
+
 async fn download(
     http: &reqwest::Client,
-    base: &reqwest::Url,
+    location: FileLocation<'_>,
     name: &str,
     release: &ReleaseDirectory,
     max_bytes: u64,
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
 ) -> Result<StagedDownload, ApiError> {
-    let mut artifact_url = base
-        .join(name)
-        .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+    let FileLocation {
+        url: mut artifact_url,
+        redirects: policy,
+    } = location;
     let first_byte_deadline = tokio::time::Instant::now() + limits.first_byte_timeout;
     let mut redirects = 0_usize;
     let (response, declared) = loop {
@@ -2231,21 +2425,7 @@ async fn download(
                 "fetching {name}: invalid redirect Location: {error}"
             ))
         })?;
-        if next.fragment().is_some() {
-            return Err(bad_gateway(format!(
-                "fetching {name}: release redirect contains a fragment"
-            )));
-        }
-        if !next.username().is_empty() || next.password().is_some() {
-            return Err(bad_gateway(format!(
-                "fetching {name}: release redirect contains credentials"
-            )));
-        }
-        if !same_origin(base, &next) {
-            return Err(bad_gateway(format!(
-                "fetching {name}: release redirect leaves its origin"
-            )));
-        }
+        check_redirect(policy, &next, name)?;
         if redirects >= limits.max_redirects {
             return Err(bad_gateway(format!(
                 "fetching {name}: too many release redirects"
@@ -2331,6 +2511,7 @@ async fn download(
         partial,
         file,
         hash: data_encoding::HEXLOWER.encode(&hash.finalize()),
+        size: bytes,
     })
 }
 
@@ -2355,6 +2536,12 @@ fn release_url(url: &str) -> Result<reqwest::Url, ApiError> {
 }
 
 fn release_client(limits: &DownloadLimits) -> Result<reqwest::Client, ApiError> {
+    release_client_builder(limits)
+        .build()
+        .map_err(|error| internal(format!("release HTTP client: {error}")))
+}
+
+fn release_client_builder(limits: &DownloadLimits) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .no_gzip()
@@ -2370,8 +2557,6 @@ fn release_client(limits: &DownloadLimits) -> Result<reqwest::Client, ApiError> 
         .http1_max_headers(128)
         .http2_max_header_list_size((64 << 10) + (128 * 32))
         .pool_max_idle_per_host(limits.max_concurrent)
-        .build()
-        .map_err(|error| internal(format!("release HTTP client: {error}")))
 }
 
 fn is_release_redirect(status: StatusCode) -> bool {
@@ -4184,9 +4369,13 @@ mod download_tests {
     ) -> Result<StagedDownload, ApiError> {
         let client = release_client(limits).unwrap();
         let context = DownloadContext::new(Arc::new(FixedFree(free)));
+        let location = FileLocation {
+            url: base.join("artifact").unwrap(),
+            redirects: Redirects::SameOrigin(base),
+        };
         download(
             &client,
-            base,
+            location,
             "artifact",
             release,
             limits.max_artifact_bytes,
@@ -4805,10 +4994,13 @@ mod download_tests {
             None,
         );
 
+        let source = ReleaseSource::Directory {
+            base: base.clone(),
+            signature: None,
+        };
         let error = fetch(
-            base.as_str(),
+            &source,
             &ReleaseVersion::parse("7").unwrap(),
-            None,
             &release,
             &limits,
             &trust,
@@ -5071,11 +5263,14 @@ mod download_tests {
             trust: &trust,
             admission: &admission,
         };
+        let source = ReleaseSource::Directory {
+            base: base.clone(),
+            signature,
+        };
         let result = fetch_bounded(
             &client,
-            &base,
+            &source,
             &ReleaseVersion::parse("7").unwrap(),
-            signature,
             &release,
             limits,
             context,
@@ -5222,6 +5417,472 @@ mod download_tests {
         );
         assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
         server.abort();
+    }
+
+    enum Served {
+        File(Vec<u8>),
+        Redirect(String),
+    }
+
+    /// An https server with a fresh self-signed certificate, answering each
+    /// request target in `routes`; its origin.
+    async fn https_server(routes: HashMap<String, Served>) -> (String, JoinHandle<()>) {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let target = request.split_whitespace().nth(1).unwrap_or("/");
+                    let reply = match routes.get(target) {
+                        Some(Served::File(bytes)) => response(
+                            &format!("Content-Length: {}\r\nConnection: close\r\n", bytes.len()),
+                            bytes,
+                        ),
+                        Some(Served::Redirect(to)) => response_with_status(
+                            "302 Found",
+                            &format!(
+                                "Location: {to}\r\nContent-Length: 0\r\nConnection: close\r\n"
+                            ),
+                            b"",
+                        ),
+                        None => response_with_status(
+                            "404 Not Found",
+                            "Content-Length: 0\r\nConnection: close\r\n",
+                            b"",
+                        ),
+                    };
+                    let _ = tls.write_all(&reply).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (format!("https://{address}"), task)
+    }
+
+    fn operator_signature(key: &SecretKey, message: &[u8]) -> ReleaseSignature {
+        ReleaseSignature {
+            signer: key.public().to_string(),
+            signature: data_encoding::HEXLOWER.encode(&key.sign(message).to_bytes()),
+        }
+    }
+
+    /// A project release as published: its files on an asset host, and on a
+    /// download host that redirects to it, as GitHub's release downloads do,
+    /// but for SHA256SUMS, which the download host serves itself.
+    struct ProjectRelease {
+        files: HashMap<String, Vec<u8>>,
+        downloads: String,
+        assets: String,
+        servers: Vec<JoinHandle<()>>,
+    }
+
+    impl ProjectRelease {
+        async fn serve(files: HashMap<String, Vec<u8>>) -> Self {
+            Self::serve_with(files, HashMap::new()).await
+        }
+
+        /// With `assets` served on the asset host instead of `files`.
+        async fn serve_with(
+            files: HashMap<String, Vec<u8>>,
+            assets: HashMap<String, Vec<u8>>,
+        ) -> Self {
+            let (asset_origin, asset_server) = https_server(
+                files
+                    .iter()
+                    .map(|(name, bytes)| {
+                        let bytes = assets.get(name).unwrap_or(bytes).clone();
+                        (format!("/assets/{name}?sig=x"), Served::File(bytes))
+                    })
+                    .collect(),
+            )
+            .await;
+            let (download_origin, download_server) = https_server(
+                files
+                    .iter()
+                    .map(|(name, bytes)| {
+                        let served = if name == "SHA256SUMS" {
+                            Served::File(bytes.clone())
+                        } else {
+                            Served::Redirect(format!("{asset_origin}/assets/{name}?sig=x"))
+                        };
+                        (format!("/download/v7/{name}"), served)
+                    })
+                    .collect(),
+            )
+            .await;
+            Self {
+                files,
+                downloads: download_origin,
+                assets: asset_origin,
+                servers: vec![asset_server, download_server],
+            }
+        }
+
+        fn manifest(&self) -> serde_json::Value {
+            let mut names: Vec<_> = self.files.keys().collect();
+            names.sort();
+            let files: Vec<_> = names
+                .into_iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "url": format!("{}/download/v7/{name}", self.downloads),
+                        "sha256": data_encoding::HEXLOWER.encode(&Sha256::digest(&self.files[name])),
+                        "size": self.files[name].len(),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "format": 1,
+                "tag": "v7",
+                "version": "7",
+                "arch": "x86_64",
+                "files": files,
+            })
+        }
+    }
+
+    impl Drop for ProjectRelease {
+        fn drop(&mut self) {
+            for server in &self.servers {
+                server.abort();
+            }
+        }
+    }
+
+    fn project_files() -> HashMap<String, Vec<u8>> {
+        let (mut files, _) = signed_release(true, false, 0);
+        files.remove("SHA256SUMS.sig");
+        files
+    }
+
+    fn manifest_trust(operator_keys: &[String]) -> ReleaseTrust<'_> {
+        ReleaseTrust {
+            operator_keys,
+            secure_boot_certificate: include_bytes!("../../../../nix/dev/secureboot/public/db.crt"),
+            pcr_public_key: include_bytes!(
+                "../../../../nix/dev/secureboot/public/tpm2-pcr-public-key.pem"
+            ),
+            architecture: "x86_64",
+        }
+    }
+
+    /// Admit `manifest` as signed by `signature` for an operator `key`, then
+    /// fetch the release it names.
+    async fn fetch_manifest_release(
+        manifest: &serde_json::Value,
+        key: &SecretKey,
+        signature: &ReleaseSignature,
+    ) -> (
+        Result<VerifiedRelease, ApiError>,
+        ReleaseDirectory,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let release = ReleaseDirectory::create(
+            &root.join("downloads"),
+            &ReleaseVersion::parse("7").unwrap(),
+        )
+        .unwrap();
+        let limits = release_limits();
+        let operator_keys = [key.public().to_string()];
+        let trust = manifest_trust(&operator_keys);
+        let version = ReleaseVersion::parse("7").unwrap();
+        let text = serde_json::to_string_pretty(manifest).unwrap();
+        let result = match admit_manifest(&trust, &text, Some(signature), &version) {
+            Err(error) => Err(error),
+            Ok(admitted) => {
+                let client = release_client_builder(&limits)
+                    .tls_danger_accept_invalid_certs(true)
+                    .build()
+                    .unwrap();
+                let admission = AdmissionFloor::for_test(order(1, 1), None);
+                let checks = ReleaseChecks {
+                    trust: &trust,
+                    admission: &admission,
+                };
+                fetch_bounded(
+                    &client,
+                    &ReleaseSource::Manifest(admitted),
+                    &version,
+                    &release,
+                    &limits,
+                    DownloadContext::new(Arc::new(FixedFree(1 << 20))),
+                    &checks,
+                )
+                .await
+            }
+        };
+        (result, release, temp)
+    }
+
+    /// Sign `manifest` as an operator would, and fetch it.
+    async fn fetch_signed_manifest(
+        manifest: &serde_json::Value,
+    ) -> (
+        Result<VerifiedRelease, ApiError>,
+        ReleaseDirectory,
+        tempfile::TempDir,
+    ) {
+        let key = SecretKey::generate();
+        let text = serde_json::to_string_pretty(manifest).unwrap();
+        let signature = operator_signature(&key, &manifest_message(text.as_bytes()));
+        fetch_manifest_release(manifest, &key, &signature).await
+    }
+
+    #[tokio::test]
+    async fn a_manifest_release_comes_from_wherever_it_lists() {
+        let project = ProjectRelease::serve(project_files()).await;
+        assert_ne!(project.downloads, project.assets);
+        let (result, release, _temp) = fetch_signed_manifest(&project.manifest()).await;
+        result.unwrap();
+        assert_eq!(
+            std::fs::read(release.path().join("anastro_7.efi")).unwrap(),
+            include_bytes!("../../../config/tests/signed-uki-x86_64-release-7.efi")
+        );
+        assert!(release.path().join("SHA256SUMS").is_file());
+        assert!(release.path().join(RELEASE_SECURITY_FILE).is_file());
+        assert!(!release.path().join("SHA256SUMS.sig").exists());
+        assert!(partials(&release).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_needs_an_operator_signature_over_it() {
+        let files = project_files();
+        let project = ProjectRelease::serve(files.clone()).await;
+        let manifest = project.manifest();
+        let text = serde_json::to_string_pretty(&manifest).unwrap();
+        let key = SecretKey::generate();
+        let stranger = SecretKey::generate();
+        let operator_keys = [key.public().to_string()];
+        let trust = manifest_trust(&operator_keys);
+        let version = ReleaseVersion::parse("7").unwrap();
+        let refused = |signature: Option<&ReleaseSignature>| {
+            admit_manifest(&trust, &text, signature, &version).unwrap_err()
+        };
+
+        assert_eq!(refused(None).status, StatusCode::FORBIDDEN);
+        for (signature, expected) in [
+            (
+                operator_signature(&key, &manifest_message(b"another manifest")),
+                "doesn't match",
+            ),
+            (
+                operator_signature(&key, &release_message(&files["SHA256SUMS"])),
+                "doesn't match",
+            ),
+            (
+                operator_signature(&key, &release_message(text.as_bytes())),
+                "doesn't match",
+            ),
+            (
+                operator_signature(&stranger, &manifest_message(text.as_bytes())),
+                "isn't one of this node's operator keys",
+            ),
+        ] {
+            let error = refused(Some(&signature));
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            let detail = error.detail.unwrap();
+            assert!(detail.contains(expected), "{detail}");
+        }
+        admit_manifest(
+            &trust,
+            &text,
+            Some(&operator_signature(
+                &key,
+                &manifest_message(text.as_bytes()),
+            )),
+            &version,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_manifest_must_be_for_this_version_and_architecture() {
+        let project = ProjectRelease::serve(project_files()).await;
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(&str, Edit); 4] = [
+            ("for version 8, not 7", |m| {
+                m["tag"] = "v8".into();
+                m["version"] = "8".into();
+            }),
+            ("for aarch64, not this node's x86_64", |m| {
+                m["arch"] = "aarch64".into();
+            }),
+            ("must use https", |m| {
+                let url = m["files"][0]["url"]
+                    .as_str()
+                    .unwrap()
+                    .replace("https:", "http:");
+                m["files"][0]["url"] = url.into();
+            }),
+            ("format 2", |m| m["format"] = 2.into()),
+        ];
+        for (expected, edit) in edits {
+            let mut manifest = project.manifest();
+            edit(&mut manifest);
+            let (result, release, _temp) = fetch_signed_manifest(&manifest).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+            let detail = error.detail.unwrap();
+            assert!(detail.contains(expected), "{expected}: {detail}");
+            assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_manifest_must_agree_with_sha256sums_and_the_files() {
+        let files = project_files();
+        let store = "anastro_7_00000000-0000-0000-0000-000000000001.store.raw";
+        let verity = "anastro_7_00000000-0000-0000-0000-000000000001.verity.raw";
+        let index = |manifest: &serde_json::Value, name: &str| {
+            manifest["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|file| file["name"] == name)
+                .unwrap()
+        };
+
+        // The manifest's hash for a file SHA256SUMS lists differs from
+        // SHA256SUMS's, though the file matches the manifest.
+        let mut changed = files.clone();
+        changed.insert(store.into(), b"other store".to_vec());
+        let project = ProjectRelease::serve(changed.clone()).await;
+        let mut manifest = project.manifest();
+        let sums = files["SHA256SUMS"].clone();
+        let at = index(&manifest, "SHA256SUMS");
+        manifest["files"][at]["sha256"] = data_encoding::HEXLOWER
+            .encode(&Sha256::digest(&sums))
+            .into();
+        manifest["files"][at]["size"] = sums.len().into();
+        let (result, release, _temp) = fetch_signed_manifest(&manifest).await;
+        let detail = result.unwrap_err().detail.unwrap();
+        assert!(
+            detail.contains(&format!("disagree about {store}")),
+            "{detail}"
+        );
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+        drop(project);
+
+        // A file whose bytes don't match the manifest.
+        let project = ProjectRelease::serve_with(
+            files.clone(),
+            HashMap::from([(verity.to_owned(), b"VERITY".to_vec())]),
+        )
+        .await;
+        let (result, release, _temp) = fetch_signed_manifest(&project.manifest()).await;
+        let detail = result.unwrap_err().detail.unwrap();
+        assert!(
+            detail.contains(&format!("{verity} doesn't match the release manifest")),
+            "{detail}"
+        );
+        assert!(partials(&release).is_empty());
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+
+        // A file the node needs that the manifest doesn't list.
+        let mut manifest = project.manifest();
+        let at = index(&manifest, verity);
+        manifest["files"].as_array_mut().unwrap().remove(at);
+        let (result, release, _temp) = fetch_signed_manifest(&manifest).await;
+        let detail = result.unwrap_err().detail.unwrap();
+        assert!(
+            detail.contains(&format!("{verity} isn't in the release manifest")),
+            "{detail}"
+        );
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_release_never_redirects_to_http() {
+        let files = project_files();
+        let (plain, plain_server) = release_server(files.clone()).await;
+        let verity = "anastro_7_00000000-0000-0000-0000-000000000001.verity.raw";
+        let (download_origin, download_server) = https_server(
+            files
+                .iter()
+                .map(|(name, bytes)| {
+                    let served = if name == verity {
+                        Served::Redirect(format!("{plain}{name}"))
+                    } else {
+                        Served::File(bytes.clone())
+                    };
+                    (format!("/download/v7/{name}"), served)
+                })
+                .collect(),
+        )
+        .await;
+        let project = ProjectRelease {
+            files,
+            downloads: download_origin,
+            assets: String::new(),
+            servers: vec![download_server, plain_server],
+        };
+        let (result, release, _temp) = fetch_signed_manifest(&project.manifest()).await;
+        let detail = result.unwrap_err().detail.unwrap();
+        assert!(detail.contains("release redirect leaves https"), "{detail}");
+        assert!(partials(&release).is_empty());
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn manifest_downloads_follow_redirects_only_to_https() {
+        let base = reqwest::Url::parse("https://releases.example/v7/").unwrap();
+        let url = |raw: &str| reqwest::Url::parse(raw).unwrap();
+        let other = url("https://objects.githubusercontent.example/x?sig=1");
+        check_redirect(Redirects::AnyHttps, &other, "f").unwrap();
+        assert!(check_redirect(Redirects::SameOrigin(&base), &other, "f").is_err());
+        check_redirect(
+            Redirects::SameOrigin(&base),
+            &url("https://releases.example/y"),
+            "f",
+        )
+        .unwrap();
+        for (next, expected) in [
+            ("http://objects.githubusercontent.example/x", "leaves https"),
+            (
+                "https://u:p@objects.githubusercontent.example/x",
+                "credentials",
+            ),
+            ("https://objects.githubusercontent.example/x#y", "fragment"),
+        ] {
+            let detail = check_redirect(Redirects::AnyHttps, &url(next), "f")
+                .unwrap_err()
+                .detail
+                .unwrap();
+            assert!(detail.contains(expected), "{next}: {detail}");
+        }
     }
 
     #[tokio::test]

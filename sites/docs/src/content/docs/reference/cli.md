@@ -3988,7 +3988,7 @@ anastroctl cluster upgrade [OPTIONS]
 
 | Option | Description |
 | --- | --- |
-| `--release <TAG>` | A published release, e.g. v0.2.0: each node fetches its architecture's build from the releases site, whose SHA256SUMS this signs with the operator key. |
+| `--release <TAG>` | A published release, e.g. v0.0.1. This checks the project's signature on the manifest of each node architecture's build and signs the manifest with the operator key; nodes then download the files it lists. |
 | `--releases-url <URL>` | Where --release finds releases. Default: `https://releases.anastro.dev`. |
 | `--url <URL>` | Where the release is: a directory with anastro\_&lt;version&gt;.efi, anastro\_&lt;version&gt;.store.raw, SHA256SUMS and SHA256SUMS.sig (`anastroctl cluster release sign`). |
 | `-n, --node <NODES>` | Only these nodes (default: all in the context). |

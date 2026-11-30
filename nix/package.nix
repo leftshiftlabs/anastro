@@ -32,6 +32,8 @@ let
         ../crates
         # anastroctl cluster init writes it out.
         ../examples/single-node
+        # anastroctl checks project release manifests against it.
+        ../nix/release/secureboot-public/db.crt
         ../third_party/yrs
         # The agents client is generated from it at build time (§14.9).
         ../api/openapi/agents.json

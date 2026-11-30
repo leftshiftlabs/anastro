@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "tag": "v0.2.0",
+  "version": "0.2.0",
+  "arch": "x86_64",
+  "files": [
+    {"name": "SHA256SUMS", "url": "https://github.com/leftshiftlabs/anastro/releases/download/v0.2.0/x86_64-SHA256SUMS", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "size": 402},
+    {"name": "ANASTRO-SECURITY.json", "url": "https://github.com/leftshiftlabs/anastro/releases/download/v0.2.0/x86_64-ANASTRO-SECURITY.json", "sha256": "2222222222222222222222222222222222222222222222222222222222222222", "size": 611},
+    {"name": "anastro_0.2.0.efi", "url": "https://github.com/leftshiftlabs/anastro/releases/download/v0.2.0/x86_64-anastro_0.2.0.efi", "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "size": 104857600}
+  ]
+}

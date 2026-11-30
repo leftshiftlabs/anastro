@@ -432,9 +432,10 @@ enum ClusterCmd {
     /// first and uncordoned once it's back (§9.6). A node that doesn't get
     /// healthy on it falls back to the version before, and the rollout stops.
     Upgrade {
-        /// A published release, e.g. v0.2.0: each node fetches its
-        /// architecture's build from the releases site, whose SHA256SUMS this
-        /// signs with the operator key.
+        /// A published release, e.g. v0.0.1. This checks the project's
+        /// signature on the manifest of each node architecture's build and
+        /// signs the manifest with the operator key; nodes then download the
+        /// files it lists.
         #[arg(
             long,
             value_name = "TAG",
@@ -1615,7 +1616,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                 (Some(tag), _, _) => {
                     let version = config::release_tag_version(&tag)?.to_owned();
                     // Nodes take only releases one of their operator keys
-                    // signed, which a published release can't come with.
+                    // signed, so this signs the published release's manifest.
                     let source = config::UpgradeSource::Release {
                         tag,
                         releases_url: releases_url

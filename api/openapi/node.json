@@ -3632,11 +3632,18 @@
           "version"
         ],
         "properties": {
+          "manifest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A project release's `manifest.json`, exactly as published: where each\nfile of the release is, with its SHA-256 and size. `signature` must\nsign it (`anastro-release-manifest/1\\n<manifest>`)."
+          },
           "signature": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ReleaseSignature",
-                "description": "The operator key's signature over the release's `SHA256SUMS`, sent\ninline instead of fetched as `SHA256SUMS.sig`, for a release\ndirectory the operator doesn't publish (a project release)."
+                "description": "An operator key's signature: over the release's `SHA256SUMS`, sent\ninstead of `SHA256SUMS.sig`, or with `manifest`, over the manifest."
               },
               {
                 "type": "null"
@@ -3645,7 +3652,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and, unless `signature`\nis given, `SHA256SUMS.sig` (`anastroctl cluster release sign`)."
+            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and, unless `signature`\nis given, `SHA256SUMS.sig` (`anastroctl cluster release sign`). With\n`manifest`, only where the manifest came from."
           },
           "version": {
             "type": "string"

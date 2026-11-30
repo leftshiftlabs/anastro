@@ -2,8 +2,13 @@ load("//bazel:cargo.bzl", "cargo_package")
 load("//bazel:node.bzl", "node_binary")
 
 cargo_package(
-    # `cluster init` embeds the single-node example (src/init.rs).
-    compile_data = ["//:examples"],
+    # `cluster init` embeds the single-node example (src/init.rs), and
+    # `cluster upgrade --release` the project's release certificate
+    # (src/config.rs).
+    compile_data = [
+        "//:examples",
+        "//:release_certificate",
+    ],
     # The tests load the example config repos (../../examples).
     test_data = ["//:examples"],
 )

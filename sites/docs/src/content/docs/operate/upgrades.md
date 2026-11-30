@@ -15,19 +15,30 @@ into it. If a node fails to come back healthy, it automatically falls back to th
 Nodes installed from a project image upgrade straight from a published release. Name its tag:
 
 ```sh
-anastroctl cluster upgrade --release v0.2.0
-anastroctl cluster upgrade --release v0.2.0 -n cp3   # or test on one replica first
+anastroctl cluster upgrade --release v0.0.1
+anastroctl cluster upgrade --release v0.0.1 -n cp3   # or test on one replica first
 ```
 
-`anastroctl` asks each node for its architecture and downloads that build's `SHA256SUMS` from
-`https://releases.anastro.dev/v0.2.0/<arch>/`. It checks that the file lists `anastro_0.2.0.efi`,
-then signs it with your operator key, the same way `cluster release sign` does. The project can't
-publish that signature, because nodes only take releases signed by one of your
-`cluster.operator_keys`. Each node then downloads the release itself, so nodes need outbound HTTPS
-to `releases.anastro.dev`. A node still checks every hash, the Secure Boot signature, and the PCR
-policy against the keys baked into its own image.
+Two keys sign along the way:
 
-`--releases-url` points `--release` at a mirror with the same `<tag>/<arch>/` layout.
+1. For each architecture, CI publishes `manifest.json` at
+   `https://releases.anastro.dev/v0.0.1/<arch>/`. It lists every file of the signed release with
+   its GitHub release asset URL, SHA-256, and size. The project's Secure Boot db key signs it into
+   `manifest.json.sig`.
+2. `anastroctl` asks each node for its architecture, fetches that build's manifest, and checks the
+   project's signature against the db certificate built into `anastroctl`. It also checks that the
+   manifest is for the tag and architecture you asked for. Then it signs the manifest with your
+   operator key, because nodes only take releases signed by one of your `cluster.operator_keys`,
+   and sends both to the node.
+3. The node checks your signature and downloads each file straight from GitHub, following GitHub's
+   redirect to its asset host. Every file must match the manifest's size and hash, and the
+   manifest must agree with the release's `SHA256SUMS`. As with any release, the node then checks
+   the Secure Boot signature and PCR policy against the keys baked into its own image.
+
+Your machine needs HTTPS access to `releases.anastro.dev`. Nodes need outbound HTTPS to `github.com`
+and GitHub's release asset host.
+
+`--releases-url` points `--release` at a mirror with the same `<tag>/<arch>/manifest.json` layout.
 
 ### From a release you built
 
@@ -55,9 +66,9 @@ the Postgres primary last. For each node:
 1. **Drain:** worker nodes live-move their machines elsewhere ([Hosts](/operate/hosts/)). Single
    nodes save running machines to disk across the reboot. Pass `--allow-stop` to stop machines that
    can't live-move instead of stalling the rollout.
-2. **Verify and write:** the node fetches `SHA256SUMS`, its operator signature (`SHA256SUMS.sig`,
-   or the one `--release` sends), and the release artifacts, verifies the operator signature,
-   Secure Boot certificate, PCR policy, and hashes, writes the inactive OS slot, hands off the
+2. **Verify and write:** the node checks the operator signature (`SHA256SUMS.sig`, or for
+   `--release` the one over the manifest), fetches `SHA256SUMS` and the release artifacts, verifies
+   the hashes, Secure Boot certificate, and PCR policy, writes the inactive OS slot, hands off the
    Postgres primary if needed, and reboots.
 3. **Verify health and uncordon:** waits for the new boot to be blessed healthy, uncordons the
    node, and continues. If a node falls back to its old version, the rollout halts immediately.

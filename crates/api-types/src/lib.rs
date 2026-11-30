@@ -304,14 +304,19 @@ pub struct NodeVersion {
 pub struct UpgradeRequest {
     /// Where the release is: a directory holding `anastro_<version>.efi`,
     /// `anastro_<version>.store.raw`, `SHA256SUMS` and, unless `signature`
-    /// is given, `SHA256SUMS.sig` (`anastroctl cluster release sign`).
+    /// is given, `SHA256SUMS.sig` (`anastroctl cluster release sign`). With
+    /// `manifest`, only where the manifest came from.
     pub url: String,
     pub version: String,
-    /// The operator key's signature over the release's `SHA256SUMS`, sent
-    /// inline instead of fetched as `SHA256SUMS.sig`, for a release
-    /// directory the operator doesn't publish (a project release).
+    /// An operator key's signature: over the release's `SHA256SUMS`, sent
+    /// instead of `SHA256SUMS.sig`, or with `manifest`, over the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<ReleaseSignature>,
+    /// A project release's `manifest.json`, exactly as published: where each
+    /// file of the release is, with its SHA-256 and size. `signature` must
+    /// sign it (`anastro-release-manifest/1\n<manifest>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
 }
 
 /// `SHA256SUMS.sig`: an operator key's signature over a release's

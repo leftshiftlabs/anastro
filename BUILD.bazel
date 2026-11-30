@@ -26,6 +26,14 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# The project's Secure Boot db certificate, whose key signs its release
+# manifests: anastroctl embeds it (crates/anastroctl/src/config.rs).
+filegroup(
+    name = "release_certificate",
+    srcs = ["nix/release/secureboot-public/db.crt"],
+    visibility = ["//visibility:public"],
+)
+
 # The API documents build scripts and tests read (crates/agents-client).
 filegroup(
     name = "openapi",
