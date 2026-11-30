@@ -1,0 +1,9 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Serves each architecture's upgrade files from the GitHub release's
+  // assets at releases.anastro.dev/<tag>/<arch>/<file> (src/index.ts).
+  "name": "anastro-releases",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "releases.anastro.dev", "custom_domain": true }]
+}
