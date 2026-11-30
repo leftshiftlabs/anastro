@@ -7,118 +7,214 @@ export const Route = createFileRoute("/")({
   component: Home,
 });
 
-const specs: [string, string][] = [
+const comparisons: {
+  dimension: string;
+  local: string;
+  cloud: string;
+  diy: string;
+  anastro: string;
+}[] = [
+  {
+    dimension: "Where code runs",
+    local: "Your laptop or an SSH box; stops when you close the lid",
+    cloud: "Vendor cloud servers (often single-region, CPU-only)",
+    diy: "Your infra, wired together across separate tools",
+    anastro: "Your own x86_64 or aarch64 hardware—one box or a fleet",
+  },
+  {
+    dimension: "Isolation",
+    local: "Shared host OS, local files, and git worktrees",
+    cloud: "VMs or containers on someone else's metal",
+    diy: "Whatever your Terraform backend provisions",
+    anastro: "Cloud Hypervisor microVMs isolated from host & LAN",
+  },
+  {
+    dimension: "Agent control plane",
+    local: "Rich multi-model threads, approvals, diffs, and apps",
+    cloud: "Mostly CLI, SDK, and SSH; bring your own UI",
+    diy: "Workspace manager; agent UX bolted on separately",
+    anastro: "Built-in threads, steering, shared browser, diffs, apps & MCP",
+  },
+  {
+    dimension: "Rollback & fork",
+    local: "Git commits only",
+    cloud: "Disk snapshots or VM forks decoupled from chat",
+    diy: "Manual volume snapshots",
+    anastro: "Every command snapshots; rewind thread and files together",
+  },
+  {
+    dimension: "Secrets & supply chain",
+    local: "Keys and env vars live on the same machine as the agent",
+    cloud: "Vendor proxy (often paid add-on) or keys inside the VM",
+    diy: "Roll your own secret broker and egress filtering",
+    anastro: "Control-plane model gateway, 1hr repo tokens, scrubbed 1Password secrets & OSV package firewall",
+  },
+  {
+    dimension: "OS & cluster ops",
+    local: "Per-laptop setup; no team HA or shared state",
+    cloud: "Managed, with per-VM-hour bills and vendor lock-in",
+    diy: "Maintain Linux hosts, SSH, Postgres, VPNs, and upgrades",
+    anastro: "Signed read-only Nix OS, built-in HA Postgres, git-ops apply, zero SSH",
+  },
+  {
+    dimension: "Solo → org scaling",
+    local: "Built for one developer at a time",
+    cloud: "Costs and governance gaps grow with seats and concurrency",
+    diy: "Heavy platform engineering before day one",
+    anastro: "Start solo on one box; grow into a Cedar-governed org in the same git repo",
+  },
+];
+
+const stages = [
+  {
+    step: "01",
+    accent: "bg-agent",
+    title: "Start solo on one box",
+    subtitle: "Your own private sandbox host",
+    text: "Boot one x86_64 or aarch64 server—even a mini PC under your desk—with the signed OS image. Right away you get isolated Linux microVMs that auto-sleep when idle, Nix environments, workspace snapshots, and threads you steer from web, desktop, or iPhone.",
+  },
+  {
+    step: "02",
+    accent: "bg-machine",
+    title: "Turn on the factory via git",
+    subtitle: "Flip capabilities in anastro.toml",
+    text: "Commit config changes, sign with your operator key, and run anastroctl cluster apply. Turn on S3/R2/Garage durable snapshots, local workstation mounts, continuous Postgres PITR backups, GitHub PR stacks, 1Password secrets, remote MCP connectors, and the OSV package firewall—no SSH required.",
+  },
+  {
+    step: "03",
+    accent: "bg-ink/70",
+    title: "Scale out to an org",
+    subtitle: "HA control plane, dedicated workers, strict RBAC",
+    text: "Attach dedicated worker nodes (including GPU or USB VFIO hardware) that hold zero cluster secrets, or run a 3- or 5-node HA control plane with automatic Postgres failover. Onboard teammates with enrolled device keys, Cedar policies, audit logs, and split operator/CI signing keys.",
+  },
+];
+
+const configPreview = `# anastro.toml — signed in git, applied without SSH
+[cluster]
+control_plane = ["cp1", "cp2", "cp3"]   # 1 box solo, or 3 / 5 for HA
+operator_keys = ["ed25519:…"]           # humans sign trust & machine config
+
+[postgres]
+mode = "auto"                           # single on 1 node, HA failover on 3+
+
+[backup]
+enabled = true                          # encrypted PITR to S3 or R2
+store   = "backups"
+
+[machines.package_firewall]
+enabled  = true                         # block OSV malware across 6 registries
+cooldown = "1d"                         # hold brand-new releases for 24h`;
+
+const controls = [
+  {
+    title: "Verified, immutable OS",
+    text: "Read-only Nix erofs store checked block-by-block with dm-verity, Secure Boot, and LUKS2 /var sealed to TPM 2.0 (PCR 7, PCR 11, and anti-rollback epochs). No SSH daemon, no sudo, no package manager.",
+  },
+  {
+    title: "Split git-ops signing keys",
+    text: "Every config and A/B upgrade is Ed25519-signed and pinned to a node ID. Only human operator keys can change nodes, machines, or what code runs; CI gets narrow deploy keys or read-only plan keys.",
+  },
+  {
+    title: "Network isolation & package firewall",
+    text: "Host nftables blocks microVMs from your LAN, the host, and each other. Outbound npm, PyPI, crates.io, Go, RubyGems, and Maven traffic passes through anastro-egress—blocking OSV malware and holding brand-new releases for 24h.",
+  },
+  {
+    title: "Control-plane credential boundary",
+    text: "ChatGPT, Claude, Antigravity, OpenAI, and Anthropic credentials never leave the control plane. Machines only receive hour-long, single-repo GitHub tokens (with optional branch-prefix locks) and 1Password secrets scrubbed from output.",
+  },
+  {
+    title: "Cedar policies & enrolled device keys",
+    text: "Nodes connect over key-pinned iroh QUIC with no public IP and no open TCP ports. People authenticate with approved device keys—no browser cookies to steal—while every API call enforces compiled Cedar policies and writes an audit log.",
+  },
+  {
+    title: "Human-in-the-loop approvals",
+    text: "Run threads in supervised mode to approve risky commands before they run, require acting-user review on remote MCP server prompts, and steer or interrupt agents in real time from web, desktop, or iPhone.",
+  },
+];
+
+const threadHighlights = [
   [
-    "Runs on",
-    "Your own x86_64 or aarch64 machines with UEFI and a TPM 2.0. One node, or three or five for high availability, plus any number of workers.",
+    "Steer mid-run",
+    "Redirect an agent while it works, or pause for approval in supervised mode.",
   ],
   [
-    "Agents",
-    "Project and one-off threads you can steer, approve commands in, roll back and fork. Side chats for questions, sub-agents for parallel work, and context handoffs when you switch model accounts.",
+    "Branch and delegate",
+    "Fork a thread onto machine copies, spin off sub-agents, or open a side chat.",
   ],
   [
-    "Sandboxes",
-    "Linux microVMs with Nix environments. Request worker capabilities for GPUs or USB controllers. Compatible machines can move live.",
+    "Keep moving across limits",
+    "Hand off context to another model account mid-thread, or auto-resume when quota resets.",
   ],
-  [
-    "Files",
-    "Every command checkpoints the workspace into encrypted packs on S3, R2 or local disk. Pin snapshots, mount them on your computer, and keep selected machines after their thread is archived.",
-  ],
-  [
-    "Database",
-    "Postgres is part of the OS: automatic failover on three nodes, continuous backups and point-in-time restore to any S3-compatible bucket.",
-  ],
-  [
-    "Models",
-    "Link a ChatGPT or Claude plan, or an OpenAI or Anthropic API key, once per org. Credentials stay on the control plane. Choose whether a limited thread resumes when the provider limit resets.",
-  ],
-  [
-    "GitHub",
-    "Scoped credentials for git and gh, signed API commits, pull request reviews and comments, and PR stacks with merge order and retargeting.",
-  ],
-  [
-    "MCP",
-    "Connectors bring remote tools, resources and prompts, with per-user accounts and human review for server questions. MCP clients on your computer use Anastro through anastroctl or the desktop app.",
-  ],
-  [
-    "Apps",
-    "A web UI and CLI, native desktop apps for macOS, Linux and Windows, and an iPhone app paired by QR code. Build the apps from source while there are no published releases.",
-  ],
-  [
-    "Access",
-    "Approved device keys for people, the web UI opened through them, projects with roles, and an audit log.",
-  ],
-  [
-    "Network",
-    "anastroctl and nodes connect by key over iroh. No public IP and no inbound TCP ports; anastroctl ui opens the web UI from any workstation.",
-  ],
+];
+
+const workflows = [
+  {
+    title: "Shared workspace, live previews",
+    text: "Open terminals, edit files in place, share the machine's browser with DevTools, and comment on diffs—with interactive HTML and image previews in chat.",
+    path: "/using/machines/",
+    link: "Explore the workspace",
+  },
+  {
+    title: "GitHub PRs and ordered stacks",
+    text: "Scoped git and gh tokens, signed API commits, inline pull request reviews, and PR stacks that merge in dependency order with automatic base retargeting.",
+    path: "/using/github/",
+    link: "See GitHub workflows",
+  },
+  {
+    title: "Mount workspaces locally",
+    text: "Browse encrypted snapshots read-only from your workstation, or stop a machine and take exclusive ownership of its workspace in your own editor.",
+    path: "/using/workspace-mounts/",
+    link: "Mount a workspace",
+  },
+  {
+    title: "Desktop, iPhone, and two-way MCP",
+    text: "Steer threads and approve commands from native macOS, Linux, Windows, and iPhone apps—or connect remote MCP servers and drive Anastro from local MCP clients.",
+    path: "/using/apps/",
+    link: "Set up apps and MCP",
+  },
 ];
 
 const steps: { title: string; text: string; command: string }[] = [
   {
     title: "Build the installer",
-    text: "Production images need your Secure Boot keys and an external signing step. The command below builds an unsigned installer for a local VM experiment.",
+    text: "Build an unsigned ISO for a local VM test, or sign a production image with your own Secure Boot keys.",
     command: "nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso",
   },
   {
-    title: "Describe the cluster",
-    text: "Generate your operator key, write anastro.toml and a file per node, and initialize the encrypted secrets bundle. Development nodes explicitly disable Secure Boot checks.",
-    command: "anastroctl cluster validate",
+    title: "Initialize the config repo",
+    text: "Generate anastro.toml, per-node files, your operator key, and an age-encrypted secrets bundle.",
+    command: "anastroctl cluster init ~/my-cluster --cidr 10.10.0.0/24",
   },
   {
-    title: "Hand each node its config",
-    text: "Boot the node and point anastroctl at the ticket on its screen. It installs itself, encrypts its disk to its TPM and starts what its config asks for.",
+    title: "Install from a console ticket",
+    text: "Boot the node and hand anastroctl its ticket. It installs itself, seals its disk to the TPM, and starts its roles.",
     command: "anastroctl cluster apply -n node1 --maintenance <ticket>",
   },
   {
-    title: "Bootstrap and sign in",
-    text: "Save the node endpoints printed by install, then bootstrap. On an empty cluster, your device becomes its first admin. Open anastroctl ui and link a model account.",
+    title: "Bootstrap and open the UI",
+    text: "Enroll your device as the first admin, run anastroctl ui, link a model account, and start a thread.",
     command: "anastroctl cluster bootstrap",
-  },
-];
-
-const workflows = [
-  {
-    title: "Build with the agent",
-    text: "Share terminals and a browser, edit files, and comment on diffs. Interactive HTML and workspace image galleries keep previews in the conversation.",
-    path: "/using/machines/",
-    link: "Explore the workspace",
-  },
-  {
-    title: "Review and ship on GitHub",
-    text: "Open and link pull requests, read checks and conversations, post inline reviews and merge a stack in dependency order.",
-    path: "/using/github/",
-    link: "See GitHub workflows",
-  },
-  {
-    title: "Use your own local tools",
-    text: "Read a Portable snapshot from your workstation, or stop a machine and take exclusive ownership of its workspace for local editing.",
-    path: "/using/workspace-mounts/",
-    link: "Mount a workspace",
-  },
-  {
-    title: "Keep up from your phone",
-    text: "Pair the iPhone app from a signed-in device. Read threads, steer work and answer approvals, with reconnection when you return to the app.",
-    path: "/using/apps/",
-    link: "Set up the apps",
   },
 ];
 
 function Home() {
   return (
     <>
-      <section className="mx-auto flex max-w-6xl flex-col px-5 pt-6 pb-6 sm:h-[clamp(36rem,calc(100svh-4.5rem),56rem)] sm:px-8 lg:pt-10">
+      <section className="mx-auto flex max-w-6xl flex-col px-5 pt-6 pb-8 sm:px-8 lg:pt-10 lg:pb-10">
+        <p className="m-0 font-mono text-xs tracking-wide text-agent uppercase">
+          The appliance OS for coding agents
+        </p>
         <h1
-          className="display m-0 max-w-[20ch]"
-          style={{ fontSize: "clamp(2.4rem, min(6.2vw, 9svh), 4.75rem)" }}
+          className="display m-0 mt-3 max-w-[18ch]"
+          style={{ fontSize: "clamp(2.5rem, min(6vw, 8.5svh), 4.75rem)" }}
         >
-          Agents reach the machines they need.
+          Own your agent software factory.
         </h1>
         <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
           <p className="prose-measure m-0 text-lg text-muted">
-            Anastro runs coding agents on hardware you own. Start a thread, give it the Linux
-            machines it needs, and steer the work from your browser, desktop or phone. Workspace
-            snapshots let you roll its files back with the conversation.
+            An immutable, git-driven OS combining a multi-provider thread control plane with
+            isolated Linux microVMs on hardware you own. Start solo on one box as your private
+            sandbox host, then turn on HA, secrets, GitHub workflows, and org controls via git.
           </p>
           <div className="flex flex-wrap gap-3 lg:justify-end">
             <a
@@ -135,35 +231,200 @@ function Home() {
             </a>
           </div>
         </div>
-        <div className="-mx-5 mt-6 flex h-72 min-h-0 flex-col sm:-mx-8 sm:h-auto sm:flex-1">
+        <div className="-mx-5 mt-8 flex h-44 min-h-0 flex-col sm:-mx-8 sm:h-52 lg:h-60">
           <Network />
         </div>
       </section>
 
-      <section className="border-t border-rule">
-        <div className="mx-auto grid max-w-6xl gap-12 px-5 py-20 sm:px-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
-          <div>
-            <h2 className="display m-0 text-3xl sm:text-4xl">Rewind a thread, and its machines with it</h2>
-            <p className="prose-measure mt-5 text-muted">
-              After every command that changes files, Anastro snapshots the machine's workspace and
-              records it beside the step. Roll the conversation back to any step and each machine
-              goes back to its files as they were; the steps after stay on a side branch you can
-              return to. Fork instead to try another approach on copies.
-            </p>
+      <section className="border-t border-rule bg-panel">
+        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <h2 className="display m-0 max-w-[26ch] text-3xl sm:text-4xl">
+            The agent control plane and the sandboxes, on hardware you own
+          </h2>
+          <p className="prose-measure mt-4 text-muted">
+            Today you either run agents straight on your laptop, rent cloud sandboxes from a third
+            party, or stitch together Kubernetes, Terraform, and SSH by hand. Anastro unifies the
+            multi-provider thread control plane and the isolated microVM fleet into one self-hosted
+            appliance OS.
+          </p>
+
+          <div className="mt-10 overflow-x-auto rounded-xl border border-rule bg-bg">
+            <table className="w-full min-w-[46rem] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-rule">
+                  <th className="w-[10.5rem] px-4 py-4 font-medium text-muted" scope="col">
+                    Capability
+                  </th>
+                  <th className="px-4 py-4 font-medium" scope="col">
+                    <span className="block text-ink">Local harnesses</span>
+                    <span className="mt-0.5 block text-xs font-normal text-muted">
+                      T3 Code, CLI agents
+                    </span>
+                  </th>
+                  <th className="px-4 py-4 font-medium" scope="col">
+                    <span className="block text-ink">Cloud sandboxes</span>
+                    <span className="mt-0.5 block text-xs font-normal text-muted">
+                      boat.dev, Sprites, E2B
+                    </span>
+                  </th>
+                  <th className="px-4 py-4 font-medium" scope="col">
+                    <span className="block text-ink">DIY self-hosted</span>
+                    <span className="mt-0.5 block text-xs font-normal text-muted">
+                      Coder + Terraform / K8s
+                    </span>
+                  </th>
+                  <th
+                    className="border-l border-agent/35 bg-agent/10 px-4 py-4 font-medium"
+                    scope="col"
+                  >
+                    <span className="block text-agent">Anastro</span>
+                    <span className="mt-0.5 block text-xs font-normal text-ink/80">
+                      Self-hosted appliance OS
+                    </span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {comparisons.map((row) => (
+                  <tr key={row.dimension} className="border-t border-rule align-top">
+                    <th className="px-4 py-3.5 font-medium text-ink" scope="row">
+                      {row.dimension}
+                    </th>
+                    <td className="px-4 py-3.5 text-muted">{row.local}</td>
+                    <td className="px-4 py-3.5 text-muted">{row.cloud}</td>
+                    <td className="px-4 py-3.5 text-muted">{row.diy}</td>
+                    <td className="border-l border-agent/35 bg-agent/5 px-4 py-3.5 font-medium text-ink">
+                      {row.anastro}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-          <ThreadDemo />
         </div>
       </section>
 
       <section className="border-t border-rule">
-        <div className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
-          <h2 className="display m-0 text-3xl">Work with the agent, wherever you are</h2>
-          <div className="mt-10 grid gap-8 sm:grid-cols-2">
+        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <div className="max-w-3xl">
+            <h2 className="display m-0 text-3xl sm:text-4xl">
+              Start on one box. Scale to an org in git.
+            </h2>
+            <p className="prose-measure mt-4 text-muted">
+              Begin with a single server for private microVMs and threads. As your needs grow,
+              enable storage, backups, secrets, dedicated workers, and team controls in{" "}
+              <code className="font-mono text-[0.9em] text-ink">anastro.toml</code>—signed and
+              rolled out through the node API with zero SSH.
+            </p>
+          </div>
+
+          <div className="mt-12 grid gap-10 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start">
+            <ol className="m-0 grid list-none gap-8 p-0">
+              {stages.map((stage) => (
+                <li
+                  key={stage.step}
+                  className="grid gap-3 border-t border-rule pt-6 sm:grid-cols-[3.25rem_1fr]"
+                >
+                  <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-2">
+                    <span className="font-mono text-sm text-muted">{stage.step}</span>
+                    <span
+                      className={`block h-0.5 w-6 rounded-full ${stage.accent}`}
+                      aria-hidden
+                    />
+                  </div>
+                  <div>
+                    <h3 className="display m-0 text-xl leading-snug">{stage.title}</h3>
+                    <p className="m-0 mt-1 font-mono text-xs text-agent">{stage.subtitle}</p>
+                    <p className="prose-measure m-0 mt-3 text-[0.95rem] text-muted">
+                      {stage.text}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+
+            <div className="overflow-hidden rounded-xl border border-rule bg-panel lg:sticky lg:top-6">
+              <div className="flex items-center justify-between border-b border-rule px-4 py-3 font-mono text-xs text-muted">
+                <span>prod/anastro.toml</span>
+                <span className="text-agent">signed · git-ops</span>
+              </div>
+              <pre className="m-0 overflow-x-auto px-4 py-4 font-mono text-[0.76rem] leading-relaxed text-ink/90">
+                <code>{configPreview}</code>
+              </pre>
+              <div className="border-t border-rule bg-bg/70 px-4 py-3 font-mono text-xs text-muted">
+                <span className="text-agent">$</span> anastroctl cluster apply --dry-run
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="border-t border-rule bg-panel">
+        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <div className="flex flex-wrap items-end justify-between gap-6">
+            <div>
+              <h2 className="display m-0 max-w-[24ch] text-3xl sm:text-4xl">
+                Built-in security and control mechanisms
+              </h2>
+              <p className="prose-measure mt-4 mb-0 text-muted">
+                Anastro runs code written by models next to your source and credentials. Every
+                layer enforces hard boundaries—from firmware and disk encryption to package
+                egress and per-action policies.
+              </p>
+            </div>
+            <Link
+              to="/security"
+              className="shrink-0 rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
+            >
+              Read the security architecture
+            </Link>
+          </div>
+
+          <div className="mt-10 grid gap-8 sm:grid-cols-2 lg:grid-cols-3">
+            {controls.map((control) => (
+              <article key={control.title} className="border-t border-rule pt-5">
+                <h3 className="m-0 text-lg font-semibold">{control.title}</h3>
+                <p className="mt-2.5 mb-0 text-[0.94rem] text-muted">{control.text}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="border-t border-rule">
+        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <div className="grid gap-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
+            <div>
+              <h2 className="display m-0 text-3xl sm:text-4xl">
+                Rewind a thread, and its files with it
+              </h2>
+              <p className="prose-measure mt-5 text-muted">
+                Because the thread control plane and microVM storage are one system, every command
+                that changes files snapshots the workspace beside the step. Roll back to any turn
+                and each machine rewinds with the conversation; undone steps stay on a side branch
+                you can return to.
+              </p>
+              <dl className="m-0 mt-8 grid gap-4">
+                {threadHighlights.map(([title, text]) => (
+                  <div key={title} className="border-t border-rule pt-4">
+                    <dt className="text-[0.95rem] font-semibold">{title}</dt>
+                    <dd className="m-0 mt-1 text-sm text-muted">{text}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+            <ThreadDemo />
+          </div>
+
+          <div className="mt-16 grid gap-8 border-t border-rule pt-14 sm:grid-cols-2">
             {workflows.map((workflow) => (
               <article key={workflow.title} className="flex flex-col border-t border-rule pt-5">
                 <h3 className="m-0 text-lg font-semibold">{workflow.title}</h3>
                 <p className="prose-measure mt-3 text-muted">{workflow.text}</p>
-                <a href={`${docsUrl}${workflow.path}`} className="mt-auto text-agent underline underline-offset-4">
+                <a
+                  href={`${docsUrl}${workflow.path}`}
+                  className="mt-auto text-agent underline underline-offset-4"
+                >
                   {workflow.link}
                 </a>
               </article>
@@ -172,78 +433,49 @@ function Home() {
         </div>
       </section>
 
-      <section className="border-t border-rule bg-panel">
-        <div className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
-          <h2 className="display m-0 text-3xl">What you get</h2>
-          <dl className="m-0 mt-10 grid gap-x-12 md:grid-cols-2">
-            {specs.map(([label, text]) => (
-              <div
-                key={label}
-                className="grid grid-cols-[7rem_1fr] gap-4 border-t border-rule py-5 sm:grid-cols-[8.5rem_1fr]"
-              >
-                <dt className="font-medium">{label}</dt>
-                <dd className="m-0 text-muted">{text}</dd>
-              </div>
-            ))}
-          </dl>
-          <p className="prose-measure mt-8 text-sm text-muted">
-            Physical device assignments and live storage still have hardware or service checks to
-            complete. Device-backed machines cannot live-move. Read the{" "}
-            <a href={`${docsUrl}/reference/limitations/`} className="text-agent underline underline-offset-4">
-              current limitations
-            </a>{" "}
-            before planning a deployment.
+      <section className="border-t border-rule bg-panel text-ink">
+        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <h2 className="display m-0 text-3xl sm:text-4xl">Boot your first node</h2>
+          <p className="prose-measure mt-4 text-muted">
+            Every node runs the same signed, read-only Nix image with Postgres, the scheduler, and
+            the agent runtime built in—plus A/B upgrades that roll back if a node fails health
+            checks.
           </p>
-        </div>
-      </section>
 
-      <section className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
-        <h2 className="display m-0 text-3xl">An appliance OS for your cluster</h2>
-        <p className="prose-measure mt-4 text-muted">
-          Cluster nodes boot a verified, read-only OS. Change the config in git, sign it and apply
-          it through the node API.
-        </p>
-        <ol className="m-0 mt-12 grid list-none grid-cols-1 gap-10 p-0 md:grid-cols-2 md:gap-8">
-          {steps.map((step, i) => (
-            <li key={step.title} className="flex min-w-0 flex-col">
-              <span className="display text-4xl text-muted/60" aria-hidden>
-                {i + 1}
-              </span>
-              <h3 className="mt-3 mb-0 text-lg font-semibold">{step.title}</h3>
-              <p className="mt-2 mb-4 text-muted">{step.text}</p>
-              <code className="mt-auto block overflow-x-auto rounded-md border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
-                {step.command}
-              </code>
-            </li>
-          ))}
-        </ol>
-        <p className="mt-12">
-          <a
-            href={`${docsUrl}/start/quickstart/`}
-            className="text-agent underline underline-offset-4"
-          >
-            Follow the full quickstart
-          </a>
-        </p>
-      </section>
+          <ol className="m-0 mt-10 grid list-none grid-cols-1 gap-8 p-0 md:grid-cols-2">
+            {steps.map((step, i) => (
+              <li key={step.title} className="flex min-w-0 flex-col">
+                <span className="display text-3xl text-muted/60" aria-hidden>
+                  {i + 1}
+                </span>
+                <h3 className="mt-2 mb-0 text-lg font-semibold">{step.title}</h3>
+                <p className="mt-1.5 mb-3 text-[0.95rem] text-muted">{step.text}</p>
+                <code className="mt-auto block overflow-x-auto rounded-md border border-rule bg-bg px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
+                  {step.command}
+                </code>
+              </li>
+            ))}
+          </ol>
 
-      <section className="bg-panel text-ink">
-        <div className="mx-auto grid max-w-6xl gap-8 px-5 py-20 sm:px-8 md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-          <h2 className="display m-0 text-3xl">Made to run code you didn't write</h2>
-          <div>
-            <p className="prose-measure m-0 text-muted">
-              Each node boots a signed, verified, read-only image and opens its disk only with the
-              key its TPM holds. Configs and releases are signed by your operator key. Machines
-              can't reach your network or each other, and get git tokens that expire within the
-              hour. Model provider keys stay on the control plane. Project secrets reach approved machines,
-              and command output is scrubbed before the agent reads it.
+          <div className="mt-12 flex flex-wrap items-center justify-between gap-6 border-t border-rule pt-8">
+            <p className="prose-measure m-0 text-sm text-muted">
+              Requires x86_64 or aarch64 with UEFI and TPM 2.0. Supports S3, R2, Garage, or local
+              disk storage, plus optional VFIO GPU and USB passthrough on dedicated workers.
             </p>
-            <Link
-              to="/security"
-              className="mt-6 inline-block rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
-            >
-              How Anastro is secured
-            </Link>
+            <div className="flex flex-wrap gap-3">
+              <a
+                href={`${docsUrl}/start/quickstart/`}
+                className="rounded-lg bg-ink px-5 py-2.5 font-medium text-bg hover:opacity-90"
+              >
+                Read the quickstart
+              </a>
+              <Link
+                to="/security"
+                className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
+              >
+                Security model
+              </Link>
+            </div>
           </div>
         </div>
       </section>

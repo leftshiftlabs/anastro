@@ -58,13 +58,13 @@ export function Network() {
           </g>
         ))}
       </svg>
-      <figcaption className="mt-3 flex flex-wrap gap-x-6 gap-y-2 px-5 text-sm text-muted sm:px-8">
-        <Key color="var(--an-agent)">Agents</Key>
-        <Key color="var(--an-machine)">Machines</Key>
+      <figcaption className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 px-5 text-sm text-muted sm:px-8">
+        <Key color="var(--an-agent)">Threads</Key>
+        <Key color="var(--an-machine)">MicroVMs</Key>
         <Key color="var(--an-ink)" thick>
-          Joined for the work
+          Attached for the run
         </Key>
-        <span className="sm:ml-auto">Early software: no releases yet; you build the image from source.</span>
+        <span className="sm:ml-auto">Open source (AGPL-3.0) · x86_64 &amp; aarch64</span>
       </figcaption>
     </figure>
   );

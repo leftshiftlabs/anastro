@@ -4,7 +4,7 @@ import { docsUrl, githubUrl } from "../links";
 
 export const Route = createRootRoute({
   component: Root,
-  head: () => ({ meta: [{ title: "Anastro: agents reach the machines they need" }] }),
+  head: () => ({ meta: [{ title: "Anastro — Own your agent software factory" }] }),
   notFoundComponent: NotFound,
 });
 

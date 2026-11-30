@@ -100,7 +100,8 @@ export function ThreadDemo() {
         </ol>
       </div>
       <figcaption className="mt-3 text-sm text-muted">
-        Roll back to any step, and the machine's files go back with the conversation.
+        Try it: select “Roll back here” on any step to rewind the machine's workspace with the
+        thread.
       </figcaption>
     </figure>
   );
@@ -116,14 +117,14 @@ function Row({
   onRollBack: () => void;
 }) {
   return (
-    <li className="group grid grid-cols-[5.25rem_1fr] gap-3 py-2">
+    <li className="group grid grid-cols-[5.5rem_1fr] gap-3 py-2">
       <div className="flex flex-col items-start gap-1 pt-0.5">
         <span className="text-xs text-muted">{entry.kind === "you" ? "you" : "agent"}</span>
         {canRollBack && (
           <button
             type="button"
             onClick={onRollBack}
-            className="-ml-1 rounded px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+            className="-ml-1 cursor-pointer rounded px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-55 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
           >
             Roll back here
           </button>
