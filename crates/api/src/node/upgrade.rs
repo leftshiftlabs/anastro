@@ -1,5 +1,6 @@
 //! A/B upgrades (§9.3): machined downloads a release that one of the
-//! cluster's operator keys signed (`SHA256SUMS.sig` over `SHA256SUMS`) and
+//! cluster's operator keys signed (`SHA256SUMS.sig` over `SHA256SUMS`, or the
+//! same signature sent with the request) and
 //! checks every file against the sums; systemd-sysupdate then writes the
 //! checked copy's store and hash partitions into the inactive slot and its
 //! UKI onto the ESP with three boot tries, and the node reboots into it. The new version is kept once
@@ -234,7 +235,14 @@ async fn upgrade(
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
     let verified = match fetch(
-        &req.url, &version, &release, &limits, &trust, &admission, deadline,
+        &req.url,
+        &version,
+        req.signature.as_ref(),
+        &release,
+        &limits,
+        &trust,
+        &admission,
+        deadline,
     )
     .await
     {
@@ -1995,9 +2003,11 @@ struct ReleaseChecks<'a> {
     admission: &'a AdmissionFloor,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch(
     url: &str,
     version: &ReleaseVersion,
+    signature: Option<&ReleaseSignature>,
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     trust: &ReleaseTrust<'_>,
@@ -2009,16 +2019,20 @@ async fn fetch(
     let http = release_client(limits)?;
     let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
     let checks = ReleaseChecks { trust, admission };
-    let operation = fetch_bounded(&http, &base, version, release, limits, context, &checks);
+    let operation = fetch_bounded(
+        &http, &base, version, signature, release, limits, context, &checks,
+    );
     tokio::time::timeout_at(deadline.0, operation)
         .await
         .map_err(|_| bad_gateway("upgrade exceeded its total time limit while downloading"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_bounded(
     http: &reqwest::Client,
     base: &reqwest::Url,
     version: &ReleaseVersion,
+    signature: Option<&ReleaseSignature>,
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
@@ -2036,28 +2050,34 @@ async fn fetch_bounded(
     )
     .await?;
     let sums = sums_file.read().map_err(internal)?;
-    let sig_file = download(
-        http,
-        base,
-        "SHA256SUMS.sig",
-        release,
-        limits.max_manifest_bytes,
-        limits,
-        Arc::clone(&context),
-    )
-    .await
-    .map_err(|error| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            format!(
-                "the release isn't signed ({error}); sign it with `anastroctl cluster release sign`"
-            ),
-        )
-    })?;
-    let sig: ReleaseSignature = serde_json::from_slice(&sig_file.read().map_err(internal)?)
-        .map_err(|error| {
-            ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
-        })?;
+    let (sig, sig_file) = match signature {
+        Some(sig) => (sig.clone(), None),
+        None => {
+            let sig_file = download(
+                http,
+                base,
+                "SHA256SUMS.sig",
+                release,
+                limits.max_manifest_bytes,
+                limits,
+                Arc::clone(&context),
+            )
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the release isn't signed ({error}); sign it with `anastroctl cluster release sign`"
+                    ),
+                )
+            })?;
+            let sig: ReleaseSignature = serde_json::from_slice(&sig_file.read().map_err(internal)?)
+                .map_err(|error| {
+                    ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
+                })?;
+            (sig, Some(sig_file))
+        }
+    };
     verify_signature(
         trust.operator_keys,
         &sig.signer,
@@ -2165,7 +2185,9 @@ async fn fetch_bounded(
     })?;
 
     sums_file.publish(release, "SHA256SUMS")?;
-    sig_file.publish(release, "SHA256SUMS.sig")?;
+    if let Some(sig_file) = sig_file {
+        sig_file.publish(release, "SHA256SUMS.sig")?;
+    }
     for (name, staged) in artifacts {
         staged.publish(release, &name)?;
     }
@@ -4786,6 +4808,7 @@ mod download_tests {
         let error = fetch(
             base.as_str(),
             &ReleaseVersion::parse("7").unwrap(),
+            None,
             &release,
             &limits,
             &trust,
@@ -5010,7 +5033,7 @@ mod download_tests {
         ReleaseDirectory,
         JoinHandle<()>,
     ) {
-        fetch_test_release_at_floor(root, files, signer, limits, order(1, 1), None).await
+        fetch_test_release_at_floor(root, files, signer, limits, order(1, 1), None, None).await
     }
 
     async fn fetch_test_release_at_floor(
@@ -5020,6 +5043,7 @@ mod download_tests {
         limits: &DownloadLimits,
         current: ReleaseOrder,
         blessed: Option<ReleaseOrder>,
+        signature: Option<&ReleaseSignature>,
     ) -> (
         Result<VerifiedRelease, ApiError>,
         ReleaseDirectory,
@@ -5051,6 +5075,7 @@ mod download_tests {
             &client,
             &base,
             &ReleaseVersion::parse("7").unwrap(),
+            signature,
             &release,
             limits,
             context,
@@ -5104,15 +5129,117 @@ mod download_tests {
         server.abort();
     }
 
+    async fn fetch_with_inline_signature(
+        files: HashMap<String, Vec<u8>>,
+        signer: String,
+        signature: &ReleaseSignature,
+    ) -> (
+        Result<VerifiedRelease, ApiError>,
+        ReleaseDirectory,
+        JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (result, release, server) = fetch_test_release_at_floor(
+            &root,
+            files,
+            signer,
+            &release_limits(),
+            order(1, 1),
+            None,
+            Some(signature),
+        )
+        .await;
+        (result, release, server, temp)
+    }
+
+    #[tokio::test]
+    async fn inline_signature_is_accepted_without_a_signature_file() {
+        let (mut files, signer) = signed_release(true, false, 0);
+        let signature: ReleaseSignature =
+            serde_json::from_slice(&files.remove("SHA256SUMS.sig").unwrap()).unwrap();
+        let (result, release, server, _temp) =
+            fetch_with_inline_signature(files, signer, &signature).await;
+        result.unwrap();
+        assert!(release.path().join("SHA256SUMS").is_file());
+        assert!(release.path().join("anastro_7.efi").is_file());
+        assert!(!release.path().join("SHA256SUMS.sig").exists());
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bad_inline_signature_is_refused_even_with_a_good_signature_file() {
+        let (files, signer) = signed_release(true, false, 0);
+        let mut signature: ReleaseSignature =
+            serde_json::from_slice(&files["SHA256SUMS.sig"]).unwrap();
+        let key = SecretKey::generate();
+        signature.signature = data_encoding::HEXLOWER
+            .encode(&key.sign(&release_message(b"something else")).to_bytes());
+        let (result, release, server, _temp) =
+            fetch_with_inline_signature(files, signer, &signature).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("signature doesn't match"),
+            "{:?}",
+            error.detail
+        );
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_signature_by_a_non_operator_key_is_refused() {
+        let (mut files, signer) = signed_release(true, false, 0);
+        files.remove("SHA256SUMS.sig");
+        let stranger = SecretKey::generate();
+        let signature = ReleaseSignature {
+            signer: stranger.public().to_string(),
+            signature: data_encoding::HEXLOWER.encode(
+                &stranger
+                    .sign(&release_message(&files["SHA256SUMS"]))
+                    .to_bytes(),
+            ),
+        };
+        let (result, release, server, _temp) =
+            fetch_with_inline_signature(files, signer, &signature).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("isn't one of this node's operator keys"),
+            "{:?}",
+            error.detail
+        );
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn freshness_rejection_precedes_release_publication() {
         for (floor, expected) in [(order(1, 3), "below"), (order(1, 2), "replay")] {
             let (files, signer) = signed_release(true, false, 0);
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let (result, release, server) =
-                fetch_test_release_at_floor(&root, files, signer, &release_limits(), floor, None)
-                    .await;
+            let (result, release, server) = fetch_test_release_at_floor(
+                &root,
+                files,
+                signer,
+                &release_limits(),
+                floor,
+                None,
+                None,
+            )
+            .await;
             let error = result.unwrap_err();
             assert_eq!(error.status, StatusCode::CONFLICT);
             assert!(

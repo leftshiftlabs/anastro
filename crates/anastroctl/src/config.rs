@@ -1772,6 +1772,7 @@ pub async fn upgrade(
     let body = serde_json::to_value(UpgradeRequest {
         url: url.into(),
         version: version.into(),
+        signature: None,
     })?;
     let mut rollout = drain::Rollout::new(session, allow_stop);
     for node in &nodes {
@@ -2049,6 +2050,7 @@ mod tests {
             image_version: Some("2".into()),
             boot_complete: complete,
             boot_blessed: blessed,
+            arch: None,
         };
         assert!(!kept(&v(true, Some(false))));
         assert!(kept(&v(true, Some(true))));

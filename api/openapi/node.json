@@ -2765,6 +2765,13 @@
           "version"
         ],
         "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's CPU architecture, `x86_64` or `aarch64`: which build of a\nrelease it runs. Absent from releases before it."
+          },
           "boot_blessed": {
             "type": [
               "boolean",
@@ -3127,6 +3134,24 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "ReleaseSignature": {
+        "type": "object",
+        "description": "`SHA256SUMS.sig`: an operator key's signature over a release's\n`SHA256SUMS` (§9.3). Nodes take releases signed by one of their\n`cluster.operator_keys`.",
+        "required": [
+          "signer",
+          "signature"
+        ],
+        "properties": {
+          "signature": {
+            "type": "string",
+            "description": "Ed25519 over `anastro-release/1\\n<SHA256SUMS>`, hex."
+          },
+          "signer": {
+            "type": "string",
+            "description": "The operator key's public half, hex."
           }
         }
       },
@@ -3607,9 +3632,20 @@
           "version"
         ],
         "properties": {
+          "signature": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseSignature",
+                "description": "The operator key's signature over the release's `SHA256SUMS`, sent\ninline instead of fetched as `SHA256SUMS.sig`, for a release\ndirectory the operator doesn't publish (a project release)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "url": {
             "type": "string",
-            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`\n(`anastroctl cluster release sign`)."
+            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and, unless `signature`\nis given, `SHA256SUMS.sig` (`anastroctl cluster release sign`)."
           },
           "version": {
             "type": "string"

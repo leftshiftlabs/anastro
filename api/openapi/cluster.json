@@ -27426,6 +27426,13 @@
           "version"
         ],
         "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's CPU architecture, `x86_64` or `aarch64`: which build of a\nrelease it runs. Absent from releases before it."
+          },
           "boot_blessed": {
             "type": [
               "boolean",

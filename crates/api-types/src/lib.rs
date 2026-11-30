@@ -293,16 +293,25 @@ pub struct NodeVersion {
     /// release floor records it (§9.3). Absent from releases before it.
     #[serde(default)]
     pub boot_blessed: Option<bool>,
+    /// The node's CPU architecture, `x86_64` or `aarch64`: which build of a
+    /// release it runs. Absent from releases before it.
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 /// Move a node to another OS image version (§9.3).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UpgradeRequest {
     /// Where the release is: a directory holding `anastro_<version>.efi`,
-    /// `anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`
-    /// (`anastroctl cluster release sign`).
+    /// `anastro_<version>.store.raw`, `SHA256SUMS` and, unless `signature`
+    /// is given, `SHA256SUMS.sig` (`anastroctl cluster release sign`).
     pub url: String,
     pub version: String,
+    /// The operator key's signature over the release's `SHA256SUMS`, sent
+    /// inline instead of fetched as `SHA256SUMS.sig`, for a release
+    /// directory the operator doesn't publish (a project release).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ReleaseSignature>,
 }
 
 /// `SHA256SUMS.sig`: an operator key's signature over a release's

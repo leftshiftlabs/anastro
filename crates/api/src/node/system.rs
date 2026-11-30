@@ -61,6 +61,9 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
         image_version: image_version(),
         boot_complete: boot_complete().await,
         boot_blessed: Some(boot_blessed().await),
+        arch: anastro_config::release::expected_architecture()
+            .ok()
+            .map(Into::into),
     })
 }
 

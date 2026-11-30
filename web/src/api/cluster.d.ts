@@ -7864,6 +7864,11 @@ export interface components {
         };
         NodeVersion: {
             /**
+             * @description The node's CPU architecture, `x86_64` or `aarch64`: which build of a
+             *     release it runs. Absent from releases before it.
+             */
+            arch?: string | null;
+            /**
              * @description The boot can no longer fall back to the previous slot on its own:
              *     `systemd-bless-boot` blessed it and, on a production image, the
              *     release floor records it (§9.3). Absent from releases before it.
