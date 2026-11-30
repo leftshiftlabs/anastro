@@ -22,7 +22,7 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
 1. Clone the latest release's tag and enter the dev shell:
 
    ```sh
-   git clone --branch v0.1.0 https://github.com/leftshiftlabs/anastro
+   git clone --branch v0.0.1 https://github.com/leftshiftlabs/anastro
    cd anastro
    nix develop
    ```
@@ -38,11 +38,11 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    built by the release workflow:
 
    ```sh
-   gh release download v0.1.0 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
-   gh attestation verify anastro-0.1.0-x86_64.iso --repo leftshiftlabs/anastro
+   gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
+   gh attestation verify anastro-0.0.1-x86_64.iso --repo leftshiftlabs/anastro
    ```
 
-   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.1.0-x86_64.iso
+   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.0.1-x86_64.iso
    of=/dev/sdX bs=4M conv=fsync`). It's signed with the Anastro project's Secure Boot keys: put the
    node's firmware in Secure Boot setup mode and pick the enroll entry in the boot menu the first
    time (VMs in setup mode enroll on their own). To use your own keys instead, follow
