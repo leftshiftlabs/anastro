@@ -1046,7 +1046,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       "filter" => "blob:none",
       "sparse-checkout" => "actions",
       "sparse-checkout-cone-mode" => "false",
-      "fetch-depth" => "0",
       "fetch-tags" => "true",
       "lfs" => "true",
       "submodules" => "recursive",
