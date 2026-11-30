@@ -62,9 +62,12 @@ Nodes only accept configs and OS releases signed by an Ed25519 **operator key** 
 - Project releases are built from a `v*` tag by `.github/workflows/release.yml` and signed with the
   project's db and PCR keys, which only that workflow's `release` environment holds and which run
   only once a maintainer approves. Each asset carries a build provenance attestation
-  (`gh attestation verify <file> --repo leftshiftlabs/anastro`). The project can't push a release
-  onto a cluster: `anastroctl cluster upgrade --release` signs the release's `SHA256SUMS` with your
-  operator key, and nodes take nothing else.
+  (`gh attestation verify <file> --repo leftshiftlabs/anastro`). Each architecture's release manifest
+  lists every file's GitHub URL and SHA-256 and is signed with the project's db key.
+  `anastroctl cluster upgrade --release` checks that signature, then signs the manifest with your
+  operator key; nodes take only a manifest your operator key signed, and only files matching it.
+  So the project can't push a release onto a cluster, and `releases.anastro.dev`, which serves the
+  manifests, can't change one.
 
 :::caution[Maintenance mode]
 An unconfigured node in maintenance mode trusts the first validly self-signed config it receives.
