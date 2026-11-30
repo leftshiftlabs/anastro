@@ -6,6 +6,7 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
+use anastro_api_types::machines::Host;
 use anastro_api_types::{
     ActiveConfig, ChangeMode, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied,
     MaintenanceInfo, NodeHealth, NodeVersion, PostgresMode, PostgresStatus, ReleaseSignature,
@@ -428,10 +429,7 @@ where
     secure_boot_certificate.ensure_current()?;
     pcr_public_key.ensure_current()?;
 
-    let sig = ReleaseSignature {
-        signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
-    };
+    let sig = release_signature(key, &sums);
     let out = dir.join("SHA256SUMS.sig");
     release_dir.ensure_snapshot_current(&sums_input, artifacts.values())?;
     release_dir
@@ -444,6 +442,14 @@ where
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
+}
+
+/// The operator key's signature over a release's `SHA256SUMS`.
+fn release_signature(key: &SecretKey, sums: &[u8]) -> ReleaseSignature {
+    ReleaseSignature {
+        signer: key.public().to_string(),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(sums)).to_bytes()),
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1758,22 +1764,189 @@ pub async fn apply(
     Ok(true)
 }
 
-/// Upgrade each node to `version` from `url`, one at a time, the Postgres
+/// Where the project publishes its releases: `<tag>/<arch>/` under it is a
+/// release directory without `SHA256SUMS.sig` (§9.3).
+pub const RELEASES_URL: &str = "https://releases.anastro.dev";
+
+/// Where `cluster upgrade` takes a release from.
+pub enum UpgradeSource {
+    /// A release directory with its `SHA256SUMS.sig`.
+    Url(String),
+    /// A published project release: each node fetches its architecture's
+    /// build under `releases_url`, whose `SHA256SUMS` `key` signs here.
+    Release {
+        tag: String,
+        releases_url: String,
+        key: Box<SecretKey>,
+    },
+}
+
+/// The version a project release tag names: `v0.2.0` is `0.2.0`.
+pub fn release_tag_version(tag: &str) -> anyhow::Result<&str> {
+    tag.strip_prefix('v')
+        .filter(|version| {
+            let parts: Vec<_> = version.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .with_context(|| format!("{tag:?} isn't a release tag: vMAJOR.MINOR.PATCH, e.g. v0.2.0"))
+}
+
+/// The release directory of `tag`'s build for `arch` under `releases_url`.
+pub fn published_release_url(releases_url: &str, tag: &str, arch: &str) -> String {
+    format!("{}/{tag}/{arch}/", releases_url.trim_end_matches('/'))
+}
+
+fn release_http() -> anyhow::Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Ok(reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?)
+}
+
+/// The upgrade request for the published release at `url`: its
+/// `SHA256SUMS`, once it's checked to be `version`'s, signed with `key`. The
+/// node checks the rest against the keys its own image trusts.
+async fn published_release_request(
+    http: &reqwest::Client,
+    url: String,
+    version: &str,
+    key: &SecretKey,
+) -> anyhow::Result<UpgradeRequest> {
+    let sums_url = format!("{url}SHA256SUMS");
+    let mut response = http
+        .get(&sums_url)
+        .send()
+        .await
+        .with_context(|| format!("fetching {sums_url}"))?;
+    if !response.status().is_success() {
+        bail!("{sums_url}: {}", response.status());
+    }
+    let mut sums = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("fetching {sums_url}"))?
+    {
+        sums.extend_from_slice(&chunk);
+        if sums.len() > MAX_RELEASE_MANIFEST_BYTES {
+            bail!("{sums_url} is over {MAX_RELEASE_MANIFEST_BYTES} bytes");
+        }
+    }
+    check_published_sums(&sums, version).with_context(|| sums_url.clone())?;
+    Ok(UpgradeRequest {
+        url,
+        version: version.into(),
+        signature: Some(release_signature(key, &sums)),
+    })
+}
+
+/// Whether `SHA256SUMS` is a release's, and `version`'s.
+fn check_published_sums(sums: &[u8], version: &str) -> anyhow::Result<()> {
+    let manifest = parse_release_manifest(sums).map_err(anyhow::Error::msg)?;
+    let artifacts = release_artifacts(&manifest)?;
+    let uki = artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ReleaseArtifactKind::Uki)
+        .expect("a release has one UKI")
+        .name;
+    let wanted = format!("anastro_{version}.efi");
+    if uki != wanted {
+        bail!("it lists {uki}, not {wanted}");
+    }
+    Ok(())
+}
+
+/// A node's architecture: what it reports, else its host's inventory.
+async fn node_arch(session: &Session, node: &str, running: &NodeVersion) -> anyhow::Result<String> {
+    let arch = match &running.arch {
+        Some(arch) => arch.clone(),
+        None => session
+            .call::<Host>(None, Method::GET, &format!("/v1/hosts/{node}"), None)
+            .await
+            .ok()
+            .and_then(|host| host.inventory)
+            .map(|inventory| inventory.arch)
+            .with_context(|| {
+                format!(
+                    "{node} doesn't report its architecture; upgrade it with --url and --version"
+                )
+            })?,
+    };
+    match arch.as_str() {
+        "x86_64" | "aarch64" => Ok(arch),
+        _ => bail!("{node}: there are no releases for its architecture, {arch}"),
+    }
+}
+
+/// Each node's upgrade request, but for nodes already on `version`. A
+/// published release is fetched and signed once per architecture, before
+/// any node is touched.
+async fn upgrade_requests(
+    session: &Session,
+    nodes: &[NodeRef],
+    source: &UpgradeSource,
+    version: &str,
+) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
+    let mut bodies = BTreeMap::new();
+    match source {
+        UpgradeSource::Url(url) => {
+            let body = serde_json::to_value(UpgradeRequest {
+                url: url.clone(),
+                version: version.into(),
+                signature: None,
+            })?;
+            for node in nodes {
+                bodies.insert(node.name.clone(), body.clone());
+            }
+        }
+        UpgradeSource::Release {
+            tag,
+            releases_url,
+            key,
+        } => {
+            let http = release_http()?;
+            let mut by_arch = BTreeMap::new();
+            for node in nodes {
+                let running = session
+                    .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
+                    .await?;
+                if running.image_version.as_deref() == Some(version) {
+                    continue;
+                }
+                let arch = node_arch(session, &node.name, &running).await?;
+                if !by_arch.contains_key(&arch) {
+                    let url = published_release_url(releases_url, tag, &arch);
+                    let request = published_release_request(&http, url, version, key).await?;
+                    println!(
+                        "{tag} for {arch}: signed {}SHA256SUMS with {}",
+                        request.url,
+                        key.public()
+                    );
+                    by_arch.insert(arch.clone(), serde_json::to_value(request)?);
+                }
+                bodies.insert(node.name.clone(), by_arch[&arch].clone());
+            }
+        }
+    }
+    Ok(bodies)
+}
+
+/// Upgrade each node to `version` from `source`, one at a time, the Postgres
 /// leader last; each is drained first (§9.6) and must come back healthy on
 /// the new version before the next.
 pub async fn upgrade(
     session: &Session,
     names: &[String],
-    url: &str,
+    source: &UpgradeSource,
     version: &str,
     allow_stop: bool,
 ) -> anyhow::Result<()> {
     let nodes = leader_last(session, session.nodes(names)?).await;
-    let body = serde_json::to_value(UpgradeRequest {
-        url: url.into(),
-        version: version.into(),
-        signature: None,
-    })?;
+    let bodies = upgrade_requests(session, &nodes, source, version).await?;
     let mut rollout = drain::Rollout::new(session, allow_stop);
     for node in &nodes {
         let name = Some(node.name.as_str());
@@ -1784,11 +1957,17 @@ pub async fn upgrade(
             println!("{}: already runs version {version}", node.name);
             continue;
         }
+        let body = bodies.get(&node.name).with_context(|| {
+            format!(
+                "{}: it left version {version} after the upgrade began; run it again",
+                node.name
+            )
+        })?;
         let boot = running.boot_id;
         let settings = drain::Settings::of_node(session, &node.name).await?;
         let request = async || {
             let result: UpgradeResult = session
-                .call_node(name, Method::POST, "/v1/upgrade", Some(&body))
+                .call_node(name, Method::POST, "/v1/upgrade", Some(body))
                 .await?;
             println!(
                 "{}: {} -> {}",
@@ -3781,5 +3960,144 @@ mod tests {
         assert_eq!(names("w1"), ["cp1", "cp2", "cp3", "w1"]);
         assert_eq!(names("cp2"), ["cp1", "cp2", "cp3", "w1", "w2"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn release_tags_name_their_version() {
+        assert_eq!(release_tag_version("v0.2.0").unwrap(), "0.2.0");
+        assert_eq!(release_tag_version("v10.20.300").unwrap(), "10.20.300");
+        for bad in [
+            "",
+            "v",
+            "0.2.0",
+            "V0.2.0",
+            "v0.2",
+            "v0.2.0.1",
+            "v0..2",
+            "v0.2.x",
+            "v0.2.0-rc1",
+            "v+1.2.3",
+            "v1.2. 3",
+            "v0.2.0/",
+            "v0.2.0/../x",
+        ] {
+            assert!(release_tag_version(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn published_releases_are_per_architecture() {
+        assert_eq!(
+            published_release_url(RELEASES_URL, "v0.2.0", "x86_64"),
+            "https://releases.anastro.dev/v0.2.0/x86_64/"
+        );
+        assert_eq!(
+            published_release_url("http://mirror.test/anastro/", "v0.2.0", "aarch64"),
+            "http://mirror.test/anastro/v0.2.0/aarch64/"
+        );
+    }
+
+    fn published_sums(version: &str) -> String {
+        let hash = "0".repeat(64);
+        [
+            format!("anastro_{version}.efi"),
+            format!("anastro_{version}_00000000-0000-0000-0000-000000000001.store.raw"),
+            format!("anastro_{version}_00000000-0000-0000-0000-000000000002.verity.raw"),
+            RELEASE_SECURITY_FILE.to_owned(),
+        ]
+        .iter()
+        .map(|name| format!("{hash}  {name}\n"))
+        .collect()
+    }
+
+    #[test]
+    fn only_the_tagged_versions_sums_are_signed() {
+        check_published_sums(published_sums("0.2.0").as_bytes(), "0.2.0").unwrap();
+        let error = check_published_sums(published_sums("0.3.0").as_bytes(), "0.2.0").unwrap_err();
+        assert!(error.to_string().contains("anastro_0.2.0.efi"), "{error:#}");
+        let missing_store: String = published_sums("0.2.0")
+            .lines()
+            .filter(|line| !line.ends_with(".store.raw"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(check_published_sums(missing_store.as_bytes(), "0.2.0").is_err());
+        assert!(check_published_sums(b"<html>not found</html>", "0.2.0").is_err());
+    }
+
+    async fn releases_server(
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let files = std::sync::Arc::new(files);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let files = std::sync::Arc::clone(&files);
+            async move {
+                match files.get(uri.path()) {
+                    Some(bytes) => (axum::http::StatusCode::OK, bytes.clone()),
+                    None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                }
+            }
+        });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/"), task)
+    }
+
+    #[tokio::test]
+    async fn a_published_release_is_signed_as_release_sign_signs() {
+        let sums = published_sums("0.2.0");
+        let (base, server) = releases_server(BTreeMap::from([
+            (
+                "/v0.2.0/x86_64/SHA256SUMS".to_owned(),
+                sums.clone().into_bytes(),
+            ),
+            (
+                "/v0.3.0/x86_64/SHA256SUMS".to_owned(),
+                published_sums("0.2.0").into_bytes(),
+            ),
+            (
+                "/v0.4.0/x86_64/SHA256SUMS".to_owned(),
+                vec![b'0'; MAX_RELEASE_MANIFEST_BYTES + 1],
+            ),
+        ]))
+        .await;
+        let http = release_http().unwrap();
+        let key = SecretKey::generate();
+
+        let url = published_release_url(&base, "v0.2.0", "x86_64");
+        let request = published_release_request(&http, url.clone(), "0.2.0", &key)
+            .await
+            .unwrap();
+        assert_eq!(request.url, url);
+        assert_eq!(request.version, "0.2.0");
+        let signature = request.signature.unwrap();
+        assert_eq!(signature.signer, key.public().to_string());
+        let bytes: [u8; 64] = data_encoding::HEXLOWER
+            .decode(signature.signature.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        key.public()
+            .verify(
+                &release_message(sums.as_bytes()),
+                &anastro_iroh_transport::Signature::from_bytes(&bytes),
+            )
+            .unwrap();
+
+        for (tag, version, expected) in [
+            ("v0.2.0", "0.2.0", "404"),
+            ("v0.3.0", "0.3.0", "anastro_0.3.0.efi"),
+            ("v0.4.0", "0.4.0", "bytes"),
+        ] {
+            let arch = if tag == "v0.2.0" { "aarch64" } else { "x86_64" };
+            let url = published_release_url(&base, tag, arch);
+            let error = published_release_request(&http, url, version, &key)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        server.abort();
     }
 }

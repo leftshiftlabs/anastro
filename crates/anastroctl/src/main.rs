@@ -432,13 +432,32 @@ enum ClusterCmd {
     /// first and uncordoned once it's back (§9.6). A node that doesn't get
     /// healthy on it falls back to the version before, and the rollout stops.
     Upgrade {
+        /// A published release, e.g. v0.2.0: each node fetches its
+        /// architecture's build from the releases site, whose SHA256SUMS this
+        /// signs with the operator key.
+        #[arg(
+            long,
+            value_name = "TAG",
+            value_parser = release_tag,
+            conflicts_with_all = ["url", "version"]
+        )]
+        release: Option<String>,
+        /// Where --release finds releases [default: https://releases.anastro.dev].
+        #[arg(
+            long,
+            value_name = "URL",
+            requires = "release",
+            conflicts_with_all = ["url", "version"]
+        )]
+        releases_url: Option<String>,
         /// Where the release is: a directory with anastro_<version>.efi,
         /// anastro_<version>.store.raw, SHA256SUMS and SHA256SUMS.sig
         /// (`anastroctl cluster release sign`).
-        #[arg(long)]
-        url: String,
-        #[arg(long)]
-        version: String,
+        #[arg(long, required_unless_present = "release", requires = "version")]
+        url: Option<String>,
+        /// The release's version, with --url.
+        #[arg(long, required_unless_present = "release", requires = "url")]
+        version: Option<String>,
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
@@ -678,6 +697,12 @@ enum BackupCmd {
         #[arg(long, value_parser = rfc3339)]
         target_time: Option<time::OffsetDateTime>,
     },
+}
+
+fn release_tag(s: &str) -> Result<String, String> {
+    config::release_tag_version(s)
+        .map(|_| s.to_owned())
+        .map_err(|e| e.to_string())
 }
 
 fn rfc3339(s: &str) -> Result<time::OffsetDateTime, String> {
@@ -1578,12 +1603,30 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             result.map(|()| ExitCode::SUCCESS)
         }
         ClusterCmd::Upgrade {
+            release,
+            releases_url,
             url,
             version,
             nodes,
             allow_stop,
             deploy_key,
         } => {
+            let (source, version) = match (release, url, version) {
+                (Some(tag), _, _) => {
+                    let version = config::release_tag_version(&tag)?.to_owned();
+                    // Nodes take only releases one of their operator keys
+                    // signed, which a published release can't come with.
+                    let source = config::UpgradeSource::Release {
+                        tag,
+                        releases_url: releases_url
+                            .unwrap_or_else(|| config::RELEASES_URL.to_owned()),
+                        key: Box::new(config::operator_key(&ctx.operator_key)?),
+                    };
+                    (source, version)
+                }
+                (None, Some(url), Some(version)) => (config::UpgradeSource::Url(url), version),
+                _ => unreachable!("clap requires --release or --url and --version"),
+            };
             // Upgrading takes an admin, which the operator key is on every
             // node, or a deploy key, which may roll out signed releases.
             let session = match config::ci_key(deploy_key.as_deref(), "ANASTRO_DEPLOY_KEY")? {
@@ -1593,7 +1636,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                 }
                 None => ctx.open(true).await?,
             };
-            let result = config::upgrade(&session, &nodes, &url, &version, allow_stop).await;
+            let result = config::upgrade(&session, &nodes, &source, &version, allow_stop).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
@@ -1921,6 +1964,38 @@ mod tests {
                 "validate",
             ]);
             assert_eq!(run(cli).await.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn upgrade_takes_a_release_or_a_url_and_version() {
+        let upgrade = |args: &[&str]| {
+            let mut all = vec!["anastroctl", "cluster", "upgrade"];
+            all.extend(args);
+            command().try_get_matches_from(all).map(|_| ())
+        };
+        upgrade(&["--release", "v0.2.0"]).unwrap();
+        upgrade(&["--release", "v0.2.0", "--releases-url", "http://mirror"]).unwrap();
+        upgrade(&["--url", "https://r/", "--version", "0.2.0"]).unwrap();
+        for bad in [
+            &[][..],
+            &["--release", "0.2.0"],
+            &["--release", "v0.2"],
+            &["--release", "v0.2.0", "--url", "https://r/"],
+            &["--release", "v0.2.0", "--version", "0.2.0"],
+            &["--url", "https://r/"],
+            &["--version", "0.2.0"],
+            &["--releases-url", "http://mirror"],
+            &[
+                "--releases-url",
+                "http://mirror",
+                "--url",
+                "https://r/",
+                "--version",
+                "1",
+            ],
+        ] {
+            assert!(upgrade(bad).is_err(), "{bad:?}");
         }
     }
 

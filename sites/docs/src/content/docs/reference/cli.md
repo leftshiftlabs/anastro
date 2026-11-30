@@ -3983,11 +3983,13 @@ Move nodes to another OS image version, one at a time.
 The Postgres leader goes last. Each node is drained of its machines first and uncordoned once it's back. A node that doesn't get healthy on it falls back to the version before, and the rollout stops.
 
 ```sh
-anastroctl cluster upgrade [OPTIONS] --url <URL> --version <VERSION>
+anastroctl cluster upgrade [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
+| `--release <TAG>` | A published release, e.g. v0.2.0: each node fetches its architecture's build from the releases site, whose SHA256SUMS this signs with the operator key. |
+| `--releases-url <URL>` | Where --release finds releases. Default: `https://releases.anastro.dev`. |
 | `--url <URL>` | Where the release is: a directory with anastro\_&lt;version&gt;.efi, anastro\_&lt;version&gt;.store.raw, SHA256SUMS and SHA256SUMS.sig (`anastroctl cluster release sign`). |
 | `-n, --node <NODES>` | Only these nodes (default: all in the context). |
 | `--allow-stop` | A machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |

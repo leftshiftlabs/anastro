@@ -10,6 +10,27 @@ into it. If a node fails to come back healthy, it automatically falls back to th
 
 ## Upgrade the node OS
 
+### From a project release
+
+Nodes installed from a project image upgrade straight from a published release. Name its tag:
+
+```sh
+anastroctl cluster upgrade --release v0.2.0
+anastroctl cluster upgrade --release v0.2.0 -n cp3   # or test on one replica first
+```
+
+`anastroctl` asks each node for its architecture and downloads that build's `SHA256SUMS` from
+`https://releases.anastro.dev/v0.2.0/<arch>/`. It checks that the file lists `anastro_0.2.0.efi`,
+then signs it with your operator key, the same way `cluster release sign` does. The project can't
+publish that signature, because nodes only take releases signed by one of your
+`cluster.operator_keys`. Each node then downloads the release itself, so nodes need outbound HTTPS
+to `releases.anastro.dev`. A node still checks every hash, the Secure Boot signature, and the PCR
+policy against the keys baked into its own image.
+
+`--releases-url` points `--release` at a mirror with the same `<tag>/<arch>/` layout.
+
+### From a release you built
+
 1. [Build and sign a release](/operate/build-images/#releases) with a higher `generation` (signed
    with the same Secure Boot keys as your installer). `version` is just a display label.
 
@@ -26,15 +47,18 @@ into it. If a node fails to come back healthy, it automatically falls back to th
    anastroctl cluster upgrade --url http://10.10.0.5:8000 --version 2 -n cp3
    ```
 
+### What a rollout does
+
 `cluster upgrade` updates one node at a time—skipping nodes already on that version and upgrading
 the Postgres primary last. For each node:
 
 1. **Drain:** worker nodes live-move their machines elsewhere ([Hosts](/operate/hosts/)). Single
    nodes save running machines to disk across the reboot. Pass `--allow-stop` to stop machines that
    can't live-move instead of stalling the rollout.
-2. **Verify and write:** the node fetches `SHA256SUMS`, `SHA256SUMS.sig`, and the release artifacts,
-   verifies the operator signature, Secure Boot certificate, PCR policy, and hashes, writes the
-   inactive OS slot, hands off the Postgres primary if needed, and reboots.
+2. **Verify and write:** the node fetches `SHA256SUMS`, its operator signature (`SHA256SUMS.sig`,
+   or the one `--release` sends), and the release artifacts, verifies the operator signature,
+   Secure Boot certificate, PCR policy, and hashes, writes the inactive OS slot, hands off the
+   Postgres primary if needed, and reboots.
 3. **Verify health and uncordon:** waits for the new boot to be blessed healthy, uncordons the
    node, and continues. If a node falls back to its old version, the rollout halts immediately.
 
