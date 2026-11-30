@@ -3,6 +3,8 @@
 This is the quick reference. For the full setup guide, see
 [Development setup](https://docs.anastro.dev/contributing/development/).
 
+Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## Set up
 
 ```sh
