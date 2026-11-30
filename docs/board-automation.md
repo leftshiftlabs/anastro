@@ -106,7 +106,7 @@ event's name is the hint's kind and its data `{project, ids}`.
 
 | Event | IDs | The client refetches |
 |---|---|---|
-| `ready` | | everything it shows: sent when the stream opens |
+| `ready` | | everything it shows: sent when the stream opens, once its apid is listening |
 | `lagged` | | everything: this apid dropped hints for a slow stream |
 | `board` | the board | that project's boards and open board |
 | `threads` | the threads | thread lists, those threads, and the project's boards |
