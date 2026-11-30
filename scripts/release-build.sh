@@ -18,7 +18,7 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
-src="git+file://$PWD?rev=$(git rev-parse HEAD)"
+src="git+file://$PWD?rev=$(git rev-parse HEAD)&shallow=1"
 out=out/$arch
 mkdir -p "$out"
 for output in release iso secureBootSign; do
