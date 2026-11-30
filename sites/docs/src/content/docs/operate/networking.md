@@ -86,9 +86,6 @@ Web traffic (TCP 80 and 443) passes through `anastro-egress` on the host, which 
 registries and logs SNI/hostnames. QUIC (UDP 443) is inspected for hostname and dropped for package
 registries so clients fall back to TCP. See [Package firewall](/operate/package-firewall/).
 
-Dedicated Mac workers use Tart's isolated Softnet network instead
-([Apple Silicon macOS workers](/operate/hosts/#apple-silicon-macos-workers)).
-
 ## `etcd` peer certificates
 
 HA clusters secure `etcd` peer traffic with mutual TLS using per-member certificates stored in

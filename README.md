@@ -20,9 +20,9 @@ signs and applies it. There is no SSH and nothing to install by hand.
   mode, roll back or fork with full file history, open side chats, or delegate to sub-agents.
   Switch model accounts mid-thread with a context handoff, or schedule a rate-limited thread to
   resume when its quota resets.
-- **Isolated machines.** Linux microVMs under Cloud Hypervisor, plus macOS VMs on dedicated Apple
-  Silicon Tart workers. Projects can set default environments and required worker capabilities, and
-  dedicated Linux workers can pass through exclusive GPUs or USB controllers over VFIO.
+- **Isolated machines.** Linux microVMs under Cloud Hypervisor. Projects can set default
+  environments and required worker capabilities, and dedicated workers can pass through exclusive
+  GPUs or USB controllers over VFIO.
 - **A shared workspace.** Built-in terminals, in-place file editing, diffs, a shared machine browser
   with DevTools, interactive HTML previews in chat, and native apps for macOS, Linux, Windows, and
   iPhone.
@@ -43,9 +43,8 @@ signs and applies it. There is no SSH and nothing to install by hand.
   partition, signed configs and releases, and key-authenticated [iroh](https://iroh.computer)
   connections with no public IP or inbound TCP port.
 
-Idle machines stop automatically to free compute, and compatible Linux machines can live-migrate
-between hosts. Mac workers, GPU/USB passthrough, and some live storage paths still have hardware
-tests left to run—see [known limitations](https://docs.anastro.dev/reference/limitations/).
+Idle machines stop automatically to free compute, and compatible machines can live-migrate between
+hosts. GPU/USB passthrough and some live storage paths still have hardware tests left to run—see [known limitations](https://docs.anastro.dev/reference/limitations/).
 
 ## Get started
 

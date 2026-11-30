@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { api, call } from "@/api/client";
-import { machineQuery, threadsQuery } from "@/api/queries";
+import { machineQuery, macWorkersQuery, threadsQuery } from "@/api/queries";
 import type { CreateMachine, Machine, Project } from "@/api/types";
 import { explainPlacement } from "@/lib/placement";
 import { useUi } from "@/lib/store";
@@ -70,6 +70,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
     enabled: !!project,
     queryFn: () => call(api.GET("/v1/projects/{project}/machine-defaults", { params: { path: { project } } })),
   });
+  const macWorkers = useQuery(macWorkersQuery).data;
   const macos = env === "macos" || (env === "project" && projectDefaults.data?.environment?.kind === "macos");
   const preset = macos ? { cpus: 4, memoryGib: 8, diskGib: 64 } : defaults;
   const cpus = customCpus ?? String(preset.cpus);
@@ -165,7 +166,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
             className="w-fit"
           >
             <ToggleGroupItem value="project">Project default</ToggleGroupItem>
-            <ToggleGroupItem value="macos">macOS</ToggleGroupItem>
+            {macWorkers && <ToggleGroupItem value="macos">macOS</ToggleGroupItem>}
             <ToggleGroupItem value="base">Base image</ToggleGroupItem>
             <ToggleGroupItem value="nix">Nix flake</ToggleGroupItem>
           </ToggleGroup>

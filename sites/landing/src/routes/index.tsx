@@ -18,7 +18,7 @@ const specs: [string, string][] = [
   ],
   [
     "Sandboxes",
-    "Linux microVMs with Nix environments, plus macOS VMs on dedicated Apple Silicon Tart workers. Request worker capabilities for Xcode, GPUs or USB controllers. Compatible Linux machines can move live.",
+    "Linux microVMs with Nix environments. Request worker capabilities for GPUs or USB controllers. Compatible machines can move live.",
   ],
   [
     "Files",
@@ -116,7 +116,7 @@ function Home() {
         </h1>
         <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
           <p className="prose-measure m-0 text-lg text-muted">
-            Anastro runs coding agents on hardware you own. Start a thread, give it the Linux or Mac
+            Anastro runs coding agents on hardware you own. Start a thread, give it the Linux
             machines it needs, and steer the work from your browser, desktop or phone. Workspace
             snapshots let you roll its files back with the conversation.
           </p>
@@ -187,8 +187,8 @@ function Home() {
             ))}
           </dl>
           <p className="prose-measure mt-8 text-sm text-muted">
-            Mac workers, physical device assignments and live storage still have hardware or service
-            checks to complete. Mac and device-backed machines cannot live-move. Read the{" "}
+            Physical device assignments and live storage still have hardware or service checks to
+            complete. Device-backed machines cannot live-move. Read the{" "}
             <a href={`${docsUrl}/reference/limitations/`} className="text-agent underline underline-offset-4">
               current limitations
             </a>{" "}
@@ -200,8 +200,8 @@ function Home() {
       <section className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
         <h2 className="display m-0 text-3xl">An appliance OS for your cluster</h2>
         <p className="prose-measure mt-4 text-muted">
-          Linux cluster nodes boot a verified, read-only OS. Change the config in git, sign it and
-          apply it through the node API. Dedicated Mac workers use a separate provisioning path.
+          Cluster nodes boot a verified, read-only OS. Change the config in git, sign it and apply
+          it through the node API.
         </p>
         <ol className="m-0 mt-12 grid list-none grid-cols-1 gap-10 p-0 md:grid-cols-2 md:gap-8">
           {steps.map((step, i) => (

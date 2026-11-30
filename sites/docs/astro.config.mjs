@@ -8,7 +8,7 @@ export default defineConfig({
     starlight({
       title: "Anastro",
       description:
-        "Coding agents on hardware you own: durable threads, Linux and Mac machines, snapshotted workspaces, GitHub workflows and MCP.",
+        "Coding agents on hardware you own: durable threads, Linux machines, snapshotted workspaces, GitHub workflows and MCP.",
       logo: { light: "./src/assets/mark-ink.svg", dark: "./src/assets/mark.svg" },
       favicon: "/favicon.svg",
       social: [

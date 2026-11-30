@@ -14,8 +14,7 @@ It's enabled by default, requires zero proxy configuration inside machines, and 
 off at the cluster config level.
 
 :::note[Not yet]
-macOS workers aren't covered yet (their machines reach registries directly), and package allowlists
-aren't built yet. The firewall hasn't been exercised on real worker hardware yet.
+Package allowlists aren't built yet. The firewall hasn't been exercised on real worker hardware yet.
 :::
 
 ## What it checks

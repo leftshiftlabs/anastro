@@ -26,17 +26,16 @@ in the spec.
 - **Live moves reset outbound TCP connections.** The old host's NAT table doesn't migrate, so
   long-lived outbound sockets reset while commands and terminals keep running (clients like `git`
   and package managers retry automatically).
-- **Hardware checks still pending on specialized paths.** Apple Silicon Tart workers, Linux VFIO
-  GPU/USB passthrough, macOS kernel NFS/FSEvents mounts, and live S3-fleet runs are built and
-  unit/contract tested, but still have physical hardware verification left—see
-  [Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities).
-- **Mac and device-backed machines can't live-move or save VM memory.** GPU machines require a Nix
+- **Hardware checks still pending on specialized paths.** Linux VFIO GPU/USB passthrough and live
+  S3-fleet runs are built and unit/contract tested, but still have physical hardware verification
+  left—see [Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities).
+- **Device-backed machines can't live-move or save VM memory.** GPU machines require a Nix
   guest image with drivers; USB passthrough assigns whole PCI controllers rather than single USB
   devices.
-- **Package firewall scope.** Covers npm, PyPI, crates.io, Go, RubyGems, and Maven Central on Linux
-  workers only (macOS workers and other registries like NuGet, Packagist, or Google Maven pass
-  through unchecked). Docker builds inside a machine need `/etc/ssl/certs/ca-certificates.crt`
-  mounted to trust the machine's registry CA ([What can break](/operate/package-firewall/#what-can-break)).
+- **Package firewall scope.** Covers npm, PyPI, crates.io, Go, RubyGems, and Maven Central only
+  (other registries like NuGet, Packagist, or Google Maven pass through unchecked). Docker builds
+  inside a machine need `/etc/ssl/certs/ca-certificates.crt` mounted to trust the machine's
+  registry CA ([What can break](/operate/package-firewall/#what-can-break)).
 - **Graceful moves only carry `/workspace`.** Tools installed on a machine's private disk stay on
   the old host.
 - **Workstation mounts require S3 or R2** (not a node-local store). Writable takeover stops the

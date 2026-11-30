@@ -104,4 +104,4 @@ aren't wired up yet.
 
 ## Next
 
-[Hosts](/operate/hosts/): configure workers, GPU/USB/Mac capabilities, drains, and live moves.
+[Hosts](/operate/hosts/): configure workers, GPU/USB capabilities, drains, and live moves.

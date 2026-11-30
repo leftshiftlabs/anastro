@@ -10,9 +10,6 @@ more, you can install packages ad hoc with Nix inside the machine, or build a re
 environment** so every machine boots ready to go. A `.dwfs.toml` file in your repo controls
 snapshot exclusions, rebuild hooks, background services, and declared secrets.
 
-macOS machines boot a separately provisioned Tart image—see [Machines](/using/machines/) for their
-user and workspace path differences.
-
 ## The base image
 
 The Linux base image includes:
@@ -115,7 +112,7 @@ page or from the CLI:
 
 ```sh
 anastroctl project machine-defaults --project api --nix github:acme/envs#python
-anastroctl project machine-defaults --project ios --macos --capability xcode
+anastroctl project machine-defaults --project training --capability gpu:cuda
 anastroctl project machine-defaults --project api                  # inspect current defaults
 anastroctl machine create --project api --base --no-capabilities   # override defaults
 ```
@@ -155,7 +152,7 @@ env  = "STRIPE_KEY"
 |---|---|
 | `[exclude]` | Keeps regenerable files on disk but out of snapshots. Excluded by default: `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/`, and `DerivedData/`. |
 | `[[rebuild]]` | Runs after any boot (create, resume, restore, rollback) whenever a `when` file changed since the hook last succeeded. Commands wait for hooks to finish; terminals don't. |
-| `[[service]]` | Starts in the background after boot, waits up to 2 minutes for its `ready` check (`tcp` or `http`), and restarts with backoff if it exits. Logs go to `/var/log/anastro/<name>.log` on Linux and `/Users/anastro/Library/Logs/anastro/<name>.log` on macOS. |
+| `[[service]]` | Starts in the background after boot, waits up to 2 minutes for its `ready` check (`tcp` or `http`), and restarts with backoff if it exits. Logs go to `/var/log/anastro/<name>.log`. |
 | `[[secret]]` | Declares a secret your project expects from 1Password ([Secrets](/using/secrets/)). |
 
 Because excluded paths aren't stored in snapshots, restored or forked machines won't have them until

@@ -1,13 +1,13 @@
 ---
 title: Machines
-description: Create sandboxed Linux and macOS machines, run commands and terminals, use the shared browser, and manage workspace snapshots.
+description: Create sandboxed Linux machines, run commands and terminals, use the shared browser, and manage workspace snapshots.
 sidebar:
   order: 3
 ---
 
-A **machine** is an isolated sandbox where code runs: a Linux microVM under Cloud Hypervisor, or a
-macOS VM on a dedicated Apple Silicon Tart worker. Threads create machines automatically as needed,
-and you can also create and drive machines yourself—with or without a thread.
+A **machine** is an isolated sandbox where code runs: a Linux microVM under Cloud Hypervisor.
+Threads create machines automatically as needed, and you can also create and drive machines
+yourself—with or without a thread.
 
 Every machine belongs to a project, has an owner (whoever created it or owns the thread that did),
 and attaches to at most one thread at a time so there is never more than one writer.
@@ -16,13 +16,12 @@ and attaches to at most one thread at a time so there is never more than one wri
 
 | Location | Survives moving hosts? | Included in snapshots? |
 |---|---|---|
-| Workspace (`/workspace` on Linux, `/Users/anastro/workspace` on macOS) | Yes, across compatible hosts | Yes—rollback, fork, and restore bring it back |
+| Workspace (`/workspace`) | Yes, across compatible hosts | Yes—rollback, fork, and restore bring it back |
 | Everywhere else (e.g. tools installed on the VM disk) | No—stays on the host's local disk across local restarts and spin-downs | No |
 
-Linux commands run as `root` in `/workspace`; macOS commands run as the non-admin `anastro` user in
-`/Users/anastro/workspace`. Put anything you want rollback to cover inside the workspace. Certain
-regenerable directories like `node_modules/` and `target/` are excluded from snapshots by default
-([Workspace settings](/using/environments/#workspace-settings)).
+Commands run as `root` in `/workspace`. Put anything you want rollback to cover inside the
+workspace. Certain regenerable directories like `node_modules/` and `target/` are excluded from
+snapshots by default ([Workspace settings](/using/environments/#workspace-settings)).
 
 ## Lifecycle
 
@@ -53,9 +52,8 @@ anastroctl machine create --project <project> --name scratch \
 | Option | Effect |
 |---|---|
 | `--nix <flake>` | Boot a Nix guest environment instead of the base image ([Environments](/using/environments/)) |
-| `--macos` | Boot a macOS VM on a dedicated Apple Silicon Tart worker |
 | `--base` | Force the base Linux image, ignoring the project's default environment |
-| `--capability <name>` | Require a worker capability (`xcode`, `gpu:cuda`, `usb:lab`); repeatable |
+| `--capability <name>` | Require a worker capability (`gpu:cuda`, `usb:lab`); repeatable |
 | `--no-capabilities` | Clear the project's default required capabilities |
 | `--from <fs_id>` | Clone the workspace from an existing snapshot instead of starting empty |
 | `--thread <thread>` | Attach the new machine to a thread |
@@ -67,19 +65,17 @@ new machine `--from` its latest snapshot.
 If you omit the environment or capabilities, the machine inherits the project's defaults
 ([Project defaults](/using/environments/#project-defaults)).
 
-### Specialized workers (macOS, GPU, USB)
+### Specialized workers (GPU, USB)
 
 ```sh
-anastroctl machine create --project ios --macos --capability xcode
 anastroctl machine create --project training --nix github:acme/envs#cuda --capability gpu:cuda
 ```
 
-- **macOS** requires a provisioned Tart image on an Apple Silicon worker.
 - **GPU machines** need a Nix guest image containing the matching drivers.
 - **USB passthrough** assigns an entire PCI USB controller exclusively, not individual host USB
   device paths.
 
-Mac and device-backed machines cannot live-move or save VM memory across host restarts. See
+Device-backed machines cannot live-move or save VM memory across host restarts. See
 [Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities) for setup details.
 
 ## Find machines

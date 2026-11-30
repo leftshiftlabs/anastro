@@ -91,7 +91,7 @@ write token can push to any branch, including `main`. Protect default branches w
 restricting the app to your branch prefix.
 :::
 
-Provisioned Linux and macOS machines also include a brokered `gh` CLI. Run `gh` inside a cloned
+Provisioned machines also include a brokered `gh` CLI. Run `gh` inside a cloned
 repo, set `GH_REPO`, or pass `--repo owner/name`—it receives a short-lived installation token in its
 environment and never saves credentials into the workspace.
 

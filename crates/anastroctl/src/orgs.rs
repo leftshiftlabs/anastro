@@ -120,7 +120,7 @@ pub enum ProjectCmd {
         project: ProjectScope,
         #[arg(long, conflicts_with_all = ["macos", "base"])]
         nix: Option<String>,
-        #[arg(long, conflicts_with = "base")]
+        #[arg(long, conflicts_with = "base", hide = true)]
         macos: bool,
         #[arg(long)]
         base: bool,

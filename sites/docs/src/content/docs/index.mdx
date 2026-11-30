@@ -7,8 +7,8 @@ import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
 
 Anastro is a self-hosted platform for coding agents. Install it on one, three, or five servers, and
 your team gets a web UI, native apps, and a CLI where agents work in **threads**—conversations that
-spin up and drive **machines** (isolated Linux microVMs or macOS VMs). Every command that changes
-files snapshots the machine's workspace, so rewinding a thread rewinds its files too.
+spin up and drive **machines** (isolated Linux microVMs). Every command that changes files snapshots
+the machine's workspace, so rewinding a thread rewinds its files too.
 
 The cluster manages itself. Every node boots the same signed, read-only OS image with Postgres, the
 scheduler, and the agent runtime built in. You describe the cluster in a git repo of TOML files,
@@ -22,9 +22,8 @@ sign it, and apply it. There is no SSH and nothing to install on the box.
     conversation and its files back to any turn, or fork to try another path.
   </Card>
   <Card title="Machines that keep their state" icon="laptop">
-    Linux microVMs run under Cloud Hypervisor; dedicated Apple Silicon workers run macOS VMs with
-    Tart. Projects set default environments and worker capabilities, and idle machines stop
-    automatically to free compute.
+    Linux microVMs run under Cloud Hypervisor. Projects set default environments and worker
+    capabilities, and idle machines stop automatically to free compute.
   </Card>
   <Card title="A cluster that runs itself" icon="setting">
     Built-in Postgres with automatic failover on three nodes, encrypted backups to S3 or R2, signed
@@ -50,8 +49,8 @@ rate-limited thread to resume once its quota resets.
 - [Desktop and iPhone apps](/using/apps/): native apps signed in with enrolled device keys and pairing links.
 - [Workspace mounts](/using/workspace-mounts/): browse snapshots locally or take over a stopped machine's files in your own editor.
 
-Mac workers, GPU/USB passthrough, and a few live storage paths still have hardware checks left to
-run—check [known limitations](/reference/limitations/) before depending on them.
+GPU/USB passthrough and a few live storage paths still have hardware checks left to run—check
+[known limitations](/reference/limitations/) before depending on them.
 
 ## Who it's for
 

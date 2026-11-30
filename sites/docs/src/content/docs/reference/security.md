@@ -120,10 +120,8 @@ npm, PyPI, crates.io, Go, RubyGems, and Maven Central using a per-machine regist
 ([Package firewall](/operate/package-firewall/)). A machine's only paths to the control plane are
 two host-served `vsock` ports for git credentials and (when opted in) the inference gateway.
 
-Dedicated Apple Silicon workers isolate macOS VMs via Tart Softnet, running commands as a non-admin
-user while keeping sockets and workspace daemons root-owned. Linux GPU/USB passthrough requires
-dedicated workers with whole IOMMU groups bound to VFIO. Neither Mac nor device-backed machines can
-live-move or save VM memory.
+GPU/USB passthrough requires dedicated workers with whole IOMMU groups bound to VFIO. Device-backed
+machines can't live-move or save VM memory.
 
 Workstation mounts enforce the user's live project roles and grants; writable takeover stops the
 machine, waits for a Portable checkpoint, and guarantees single-writer ownership. Snapshot pins and

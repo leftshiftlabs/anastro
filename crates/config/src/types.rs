@@ -1231,7 +1231,7 @@ mod node_boot_tests {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeWorker {
-    /// Worker capabilities, e.g. xcode or ios-simulator.
+    /// Worker capabilities, e.g. nested-virt or big-disk.
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Exclusive VFIO devices: gpu:<name> or usb:<name> to a PCI sysfs path.

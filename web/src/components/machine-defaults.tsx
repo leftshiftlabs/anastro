@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Server } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
+import { macWorkersQuery } from "@/api/queries";
 import type { components } from "@/api/cluster";
 import { Choice } from "./page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsSection } from "./settings-layout";
@@ -39,6 +40,7 @@ function DefaultsForm({ project, initial, disabled }: { project: string; initial
   const [env, setEnv] = useState<string>(initial.environment?.kind ?? "inherit");
   const [flake, setFlake] = useState(initial.environment?.kind === "nix" ? initial.environment.flake : "");
   const [caps, setCaps] = useState((initial.capabilities ?? []).join(", "));
+  const macWorkers = useQuery(macWorkersQuery).data;
   const save = useMutation({
     mutationFn: () => call(api.PUT("/v1/projects/{project}/machine-defaults", {
       params: { path: { project } },
@@ -53,7 +55,8 @@ function DefaultsForm({ project, initial, disabled }: { project: string; initial
     <form className="space-y-4 px-4 py-3" onSubmit={e => { e.preventDefault(); save.mutate(); }}>
       <Field label="Default environment">
         <Choice label="Default environment" value={env} onChange={setEnv} disabled={disabled} options={[
-          ["inherit", "Cluster default"], ["base", "Linux base image"], ["nix", "Nix guest image"], ["macos", "macOS (Tart)"],
+          ["inherit", "Cluster default"], ["base", "Linux base image"], ["nix", "Nix guest image"],
+          ...(macWorkers || env === "macos" ? [["macos", "macOS (Tart)"] as [string, string]] : []),
         ]} />
       </Field>
       {env === "nix" && <Field label="Flake"><Input aria-label="Default flake" value={flake} disabled={disabled} onChange={e => setFlake(e.target.value)} required /></Field>}

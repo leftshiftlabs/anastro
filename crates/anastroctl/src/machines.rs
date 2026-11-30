@@ -27,7 +27,7 @@ pub enum MachineCmd {
         #[arg(long)]
         nix: Option<String>,
         /// Use the macOS image on a dedicated Tart worker.
-        #[arg(long, conflicts_with = "nix")]
+        #[arg(long, conflicts_with = "nix", hide = true)]
         macos: bool,
         /// Use the base Linux image instead of the project's default environment.
         #[arg(long, conflicts_with_all = ["nix", "macos"])]

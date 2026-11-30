@@ -124,6 +124,13 @@ export const hostsQuery = queryOptions({
   retry: false,
 });
 
+// macOS machines are offered only on a cluster with a Mac worker registered.
+export const macWorkersQuery = queryOptions({
+  ...hostsQuery,
+  refetchInterval: false,
+  select: (hosts) => hosts.some((h) => h.inventory?.capabilities?.includes("macos")),
+});
+
 export const apiKeysQuery = queryOptions({
   queryKey: ["api-keys"],
   queryFn: () => call(api.GET("/v1/auth/keys")),

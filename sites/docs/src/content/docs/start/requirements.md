@@ -24,12 +24,9 @@ A VM is a great way to try Anastro first. In Proxmox, for instance, use OVMF (UE
 state disk, and set the CPU type to `host` so `/dev/kvm` is exposed.
 
 Clusters need **1, 3, or 5** control-plane nodes; even counts are rejected. You can attach
-worker-only nodes to any cluster size:
-
-- **macOS workers** run on dedicated Apple Silicon machines using a separate `nix-darwin` module and
-  Tart VMs instead of the Linux node image.
-- **GPU and USB passthrough** requires dedicated Linux workers with IOMMU enabled and devices bound
-  to VFIO. See [Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities).
+worker-only nodes to any cluster size. GPU and USB passthrough requires dedicated workers with IOMMU
+enabled and devices bound to VFIO. See
+[Dedicated worker capabilities](/operate/hosts/#dedicated-worker-capabilities).
 
 ## Your workstation
 

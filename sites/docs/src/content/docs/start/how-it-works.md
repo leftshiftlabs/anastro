@@ -23,15 +23,14 @@ down, another control-plane node picks it up.
 
 ## Machines
 
-A **machine** is an isolated sandbox—a Linux microVM under Cloud Hypervisor, or a macOS VM on a
-dedicated Apple Silicon Tart worker—with its own disk and **workspace** (the project files you and
-the agent edit). Machines belong to a project and attach to at most one thread at a time, so two
-agents never fight over the same files.
+A **machine** is an isolated sandbox—a Linux microVM under Cloud Hypervisor—with its own disk and
+**workspace** (the project files you and the agent edit). Machines belong to a project and attach
+to at most one thread at a time, so two agents never fight over the same files.
 
 Machines only burn CPU and memory while in use. After 15 minutes of inactivity, a machine
 snapshots itself and stops, then wakes back up on the next command or terminal—possibly on another
-compatible host. Linux machines can boot from a Nix flake environment; macOS machines boot from a
-provisioned Tart image. Projects can set defaults for both environments and worker capabilities.
+compatible host. Machines can boot from a Nix flake environment, and projects can set defaults for
+both environments and worker capabilities.
 
 ## Snapshots, rollback, and fork
 

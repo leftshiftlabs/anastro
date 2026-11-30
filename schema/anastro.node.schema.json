@@ -1823,7 +1823,7 @@
       "type": "object",
       "properties": {
         "capabilities": {
-          "description": "Worker capabilities, e.g. xcode or ios-simulator.",
+          "description": "Worker capabilities, e.g. nested-virt or big-disk.",
           "type": "array",
           "items": {
             "type": "string"

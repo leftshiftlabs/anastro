@@ -41,8 +41,8 @@ const layers: { title: string; points: string[] }[] = [
   {
     title: "Machines",
     points: [
-      "Linux machines run in Cloud Hypervisor microVMs under sandboxed host users. Dedicated Apple Silicon workers run Tart macOS VMs, with commands under a non-admin guest user and isolated Softnet networking.",
-      "Linux host firewall rules block machine traffic to the host, other machines and private networks. Mac workers require Tart with Softnet enabled. Physical Tart/Softnet and device isolation still need hardware verification.",
+      "Machines run in Cloud Hypervisor microVMs under sandboxed host users.",
+      "Host firewall rules block machine traffic to the host, other machines and private networks. Physical device isolation still needs hardware verification.",
       "Git and gh use short-lived tokens scoped to one repository. Optional branch-prefix enforcement keeps write tokens in the host broker. Model provider keys stay on the control plane; approved project secrets reach machines and are scrubbed from command output.",
     ],
   },

@@ -1526,7 +1526,6 @@ anastroctl machine create [OPTIONS]
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
 | `--nix <NIX>` | Boot this Nix flake output instead of the project's default environment. |
-| `--macos` | Use the macOS image on a dedicated Tart worker. |
 | `--base` | Use the base Linux image instead of the project's default environment. |
 | `--capability <CAPABILITIES>` | Require a worker capability, e.g. xcode, gpu:cuda or usb:lab. |
 | `--no-capabilities` | Override project capabilities with an empty list. |
@@ -1892,7 +1891,6 @@ anastroctl project machine-defaults [OPTIONS]
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
 | `--nix <NIX>` |  |
-| `--macos` |  |
 | `--base` |  |
 | `--capability <CAPABILITIES>` |  |
 | `--no-capabilities` |  |

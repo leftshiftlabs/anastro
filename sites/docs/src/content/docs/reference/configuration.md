@@ -459,7 +459,7 @@ Each node's own file, under `[node]`. A node with the `controlplane` role must b
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `capabilities` | array of string | `[]` | Worker capabilities, e.g. xcode or ios-simulator. |
+| `capabilities` | array of string | `[]` | Worker capabilities, e.g. nested-virt or big-disk. |
 | `devices` | table of string | `{}` | Exclusive VFIO devices: gpu:&lt;name&gt; or usb:&lt;name&gt; to a PCI sysfs path. USB assigns an entire controller, never a host USB device node. |
 | `max_cpu` | string |  |  |
 | `max_memory` | string |  |  |

@@ -1,12 +1,12 @@
 ---
 title: Hosts
-description: Configure Linux and Apple Silicon workers, assign GPU and USB capabilities, drain or rebalance hosts, and remove workers safely.
+description: Configure workers, assign GPU and USB capabilities, drain or rebalance hosts, and remove workers safely.
 sidebar:
   order: 9
 ---
 
-A **host** runs agent machines. Linux hosts are cluster nodes with the `worker` role (either
-worker-only or converged with `controlplane`). Dedicated Apple Silicon Macs run macOS VMs via Tart.
+A **host** runs agent machines. Hosts are cluster nodes with the `worker` role (either worker-only
+or converged with `controlplane`).
 
 ## Configure a Linux worker
 
@@ -54,7 +54,7 @@ Worker-only nodes don't run Postgres or `apid` and accept only operator keys on 
 
 ## Dedicated worker capabilities
 
-Machines can request named worker capabilities (`--capability xcode`, `gpu:cuda`, `usb:lab`), and
+Machines can request named worker capabilities (`--capability gpu:cuda`, `usb:lab`), and
 the scheduler only places them on hosts advertising every requested capability. Projects can set
 [machine defaults](/using/environments/#project-defaults) that individual machines can override.
 
@@ -78,28 +78,6 @@ Use your actual host PCI addresses. Notes:
 - Assigned devices stay reserved exclusively, even while a failed machine waits to retry.
 - GPU machines need a Nix guest image containing matching drivers.
 - Device-backed machines cannot live-move or save VM memory across host restarts.
-
-### Apple Silicon macOS workers
-
-The Anastro flake exports `darwinModules.worker` (`nix/macos/worker.nix`). On a dedicated Apple
-Silicon Mac, configure `services.anastro-tart-worker` with:
-
-- The native `anastrod` package, a provisioned local Tart guest image, and a node name.
-- A node key pinned in the cluster's signed config, plus a `controlPlaneFile` JSON array of
-  `ControlPlaneNode` entries.
-- An SSH identity and pinned guest host key under alias `anastro-tart-guest`.
-- Capabilities matching the guest image (such as `xcode` or `ios-simulator`).
-
-Provision the base macOS guest image with `nix/macos/guest.nix` (which sets up the root-owned
-workspace daemon, non-admin command agent, and git helpers). The worker module supplies a Tart build
-with Softnet enabled for isolated networking. Unlike the Linux appliance, Mac workers require host
-and guest setup, including guest SSH for VM control.
-
-Workspaces mount inside macOS guests via loopback NFS; shutdown checkpoints and hands over the
-workspace before stopping the VM (preserving the clone on failure for recovery). Mac VMs do not
-support device passthrough, live migration, or saved VM memory. Some physical Tart/Softnet, kernel
-NFS, and FSEvents hardware checks are still pending—see the
-[lifecycle validation notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/machine-lifecycle-validation.md).
 
 ## Scheduling and placement
 
@@ -186,8 +164,8 @@ features) and never move to a host running an older Cloud Hypervisor.
 
 :::note[Not yet]
 Restoring saved VM memory across an upgrade that changes the guest image or Cloud Hypervisor—those
-machines cold-boot from their disk and last checkpoint instead. Mac and device-backed machines
-cannot live-move or save VM memory.
+machines cold-boot from their disk and last checkpoint instead. Device-backed machines cannot
+live-move or save VM memory.
 :::
 
 ## Next

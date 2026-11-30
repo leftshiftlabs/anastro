@@ -59,9 +59,7 @@ Common layouts:
 
 ## What runs on a node
 
-Every Linux node boots the same immutable OS image; its config determines which services start.
-(Dedicated Apple Silicon workers run macOS VMs via the
-[nix-darwin Tart module](/operate/hosts/#apple-silicon-macos-workers) instead.)
+Every node boots the same immutable OS image; its config determines which services start.
 
 | Service | Runs on | Role |
 |---|---|---|

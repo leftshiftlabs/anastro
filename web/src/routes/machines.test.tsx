@@ -222,12 +222,21 @@ test("a failed action says why", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("spin-down auth-repro: a bash call is running");
 });
 
-test("macOS creates inherit project capabilities unless explicitly cleared", async () => {
-  const api = setup();
+test("macOS is offered only with a Mac worker", async () => {
+  setup({ "GET /v1/hosts": [] });
   renderApp("/machines?project=p1");
   await openNew();
   const dialog = await screen.findByRole("dialog");
-  fireEvent.click(within(dialog).getByRole("button", { name: "macOS" }));
+  expect(within(dialog).getByRole("button", { name: "Base image" })).toBeInTheDocument();
+  expect(within(dialog).queryByRole("button", { name: "macOS" })).toBeNull();
+});
+
+test("macOS creates inherit project capabilities unless explicitly cleared", async () => {
+  const api = setup({ "GET /v1/hosts": [{ inventory: { capabilities: ["macos"] } }] });
+  renderApp("/machines?project=p1");
+  await openNew();
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(await within(dialog).findByRole("button", { name: "macOS" }));
   fireEvent.click(within(dialog).getByRole("switch", { name: "Use project capabilities" }));
   fireEvent.click(within(dialog).getByRole("button", { name: /Create machine/ }));
   await waitFor(() => expect(api.find("POST", "/v1/machines")).toHaveLength(1));

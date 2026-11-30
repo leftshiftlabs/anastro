@@ -300,11 +300,11 @@ export function machineTools(deps: ToolDeps): Extension {
           str({
             description:
               "Only a prebuilt guest image (a flake output made with anastro.lib.guestEnvironment, e.g. github:acme/envs#node), " +
-              "never a package such as nixpkgs#bash. Use macos for a Tart VM or base for Linux. Omit to inherit project defaults. Install packages inside Linux machines with Nix.",
+              "never a package such as nixpkgs#bash. Use base for the base image. Omit to inherit project defaults. Install packages inside machines with Nix.",
           }),
         ),
         capabilities: opt(arr(str({ description: "Required worker capability; [] overrides project defaults" }))),
-        cpus: opt(int({ description: "default 2 on Linux, 4 on macOS" })),
+        cpus: opt(int({ description: "default 2" })),
         memory_mib: opt(int({ description: "default 4096; at least 1024 for a machine that installs packages with Nix" })),
         disk_gib: opt(int({ description: "default 20" })),
       }),
@@ -422,10 +422,10 @@ export function machineTools(deps: ToolDeps): Extension {
     }),
     defineTool({
       name: "machine_move",
-      description: "Move an attached machine to another host, or to a Mac with a capability.",
+      description: "Move an attached machine to another host, or to one with a capability.",
       parameters: obj({
         machine: str({ description: "machine ID or name" }),
-        selector: str({ description: "host name or capability, e.g. macos" }),
+        selector: str({ description: "host name or capability, e.g. gpu:cuda" }),
       }),
       execute: run(async (a, info, cluster, api, context) => {
         const id = await resolve(cluster, info, a.machine, context);
