@@ -14,9 +14,9 @@ in the spec.
 
 | Limitation | Workaround today |
 |---|---|
-| **No prebuilt releases** (no OCI registry or cosign signatures) | Build images and releases from the Nix flake, sign releases with `anastroctl cluster release sign <dir>`, and roll out via `anastroctl cluster upgrade --url … --version …`. |
+| **No prebuilt `anastroctl` binaries** | Install it with `cargo install --path crates/anastroctl` from a checkout of the release's tag. |
 | **No public HTTPS UI or API** (iroh only by design) | Open the UI with `anastroctl ui` or the desktop/iPhone app. The optional [Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel) only serves webhooks, redirects, and relays. |
-| **Production images require your own Secure Boot keys** | Follow [Build images](/operate/build-images/) with the local signer; use `dev-node-*` targets only for local VM tests. |
+| **A cluster's Secure Boot keys are fixed at install, and a db key can't be revoked on installed nodes** | Nodes installed from the project's ISO take the project's releases. To use your own keys, build and sign your own installer and releases ([Build images](/operate/build-images/)) and reinstall. |
 | **TPM 2.0 required, with no `/var` recovery key** | If a TPM replacement or firmware/dbx update breaks unsealing, reinstall the node and let it rejoin from peers or backups. |
 | **Some config keys are accepted but unused** (`[network.wireguard]`, automatic-upgrade settings, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools`) | Each one is marked "Not used yet" in [Configuration](/reference/configuration/). |
 | **Control planes must be 1, 3, or 5 full nodes** | No witness (`etcd`-only) role; even counts are rejected. |

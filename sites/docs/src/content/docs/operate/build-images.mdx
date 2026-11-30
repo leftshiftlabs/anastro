@@ -7,9 +7,15 @@ sidebar:
 
 import { Steps } from '@astrojs/starlight/components';
 
-Anastro doesn't publish prebuilt images yet—you build installers and upgrade releases from the repo
-with Nix, then sign them locally with your Secure Boot and operator keys. Every node in every
-cluster runs the exact same image; cluster configuration is applied after boot.
+Each Anastro version's installer ISO and upgrade release are on
+[GitHub Releases](https://github.com/leftshiftlabs/anastro/releases), signed with the project's
+Secure Boot keys; most clusters need nothing from this page. Build your own when you want images
+signed with your own keys, or a changed image. Every node in every cluster runs the exact same
+image; cluster configuration is applied after boot.
+
+A cluster's Secure Boot and PCR keys are fixed when its nodes are installed: nodes installed from
+the project's ISO take the project's releases, and nodes installed from your own installer take
+only releases you sign with the same keys. Moving between them means reinstalling.
 
 You need Nix with flakes and a Linux builder matching your target architecture
 ([Requirements](/start/requirements/)).
@@ -26,9 +32,11 @@ All outputs live under `nixosConfigurations.node-<arch>.config.system.build.<out
 | `release` | Directory with UKI, store/hash images, and `SHA256SUMS` | [Upgrade](/operate/upgrades/) running nodes |
 | `image` | Installed disk image | VMs and tests |
 
-Production builds require your public Secure Boot keys (using the wrapper and local signing step
-below) and enforce `[node.boot] secure_boot = true`. For an unsigned local VM experiment only, use
-the explicit development target and set `secure_boot = false` on that node:
+Production builds use the project's public Secure Boot keys unless you set your own (with the
+wrapper and local signing step below); without the project's private keys you can only sign
+images built for your own keys. Production images enforce `[node.boot] secure_boot = true`. For an
+unsigned local VM experiment only, use the explicit development target and set
+`secure_boot = false` on that node:
 
 ```sh
 nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentInstaller
@@ -47,7 +55,7 @@ release numbers cleanly:
 
 ```nix
 # node-image.nix
-{ arch ? "x86_64", version, generation, epoch ? 1, publicKeys ? null }:
+{ arch ? "x86_64", version, generation, epoch ? 1, publicKeys }:
 let
   anastro = builtins.getFlake "git+file:///path/to/anastro";
   node = anastro.nixosConfigurations."node-${arch}".extendModules {
@@ -67,7 +75,7 @@ node.config.system.build
 | `epoch` | `1` | Security boundary (`1..=256`). Raise only when older releases must never unseal `/var` again |
 | `generation` | required | Monotonic release counter within an epoch (`>= 1`). Increment for every release; never reuse |
 | `development` | `false` | Explicit unsigned dev mode (`development*` outputs); rejected by release signing and node admission |
-| `secureBoot.publicKeys` | required | Path to your public Secure Boot + PCR keys directory (must contain no private keys) |
+| `secureBoot.publicKeys` | the project's | Path to your public Secure Boot + PCR keys directory (must contain no private keys) |
 | `secureBoot.enroll` | `"if-safe"` | When `systemd-boot` enrolls keys (`off`, `manual`, `if-safe`, `force`) |
 | `slotSize` | `"3G"` | Size of each A/B OS slot |
 
@@ -169,8 +177,11 @@ the trust material baked into its running image before writing the inactive slot
   older pre-generation nodes, reinstall one replica at a time from a format 3 installer while
   keeping quorum.
 
+Project releases number their generations from the version: `vMAJOR.MINOR.PATCH` is generation
+`MAJOR * 1000000 + MINOR * 1000 + PATCH` in epoch 1. Your own releases keep their own ledger.
+
 :::note[Not yet]
-OCI release registries and CI release signing. You build and sign releases yourself for now.
+Rotating or revoking a db key on installed nodes (a KEK-signed `db`/`dbx` update).
 :::
 
 ## Next

@@ -13,7 +13,7 @@ disk is wiped during installation.
 | | Requirement |
 |---|---|
 | Architecture | `x86_64` or `aarch64` |
-| Firmware | UEFI. Production requires Secure Boot with your own keys; unsigned dev images can run without it |
+| Firmware | UEFI. Production requires Secure Boot: release images enroll the Anastro project's keys, or [build your own](/operate/build-images/) with yours. Unsigned dev images can run without it |
 | TPM | TPM 2.0. The node seals its `/var` disk encryption key to the TPM—install fails without one |
 | Virtualization | `/dev/kvm` on any node with the `worker` role (enable nested virtualization in VMs) |
 | Memory | Enough for Postgres, the control plane, and your machines, leaving at least 2 GiB for the OS |

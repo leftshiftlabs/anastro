@@ -11,8 +11,8 @@ The cluster runs itself. Every node boots the same signed, read-only OS image wi
 scheduler, and the agent runtime built in. You keep the cluster config in git, and `anastroctl`
 signs and applies it. There is no SSH and nothing to install by hand.
 
-> **Status:** Early and under active development. There are no prebuilt releases yet—you build the
-> node image from source with Nix.
+> **Status:** Early and under active development. Signed installer ISOs and upgrades for each
+> version are on [GitHub Releases](https://github.com/leftshiftlabs/anastro/releases).
 
 ## What you get
 
@@ -76,9 +76,9 @@ anastroctl ui
 Bootstrap enrolls your device as the first admin when the cluster has no users. Link a model account
 in **Settings → Inference**, then start a thread.
 
-Production installs need your own Secure Boot keys and a local signing step—see
-[Build images](https://docs.anastro.dev/operate/build-images/). Development images cannot be signed
-or promoted to production upgrades.
+Release images are signed with the Anastro project's Secure Boot keys. To run images signed with
+your own keys instead, see [Build images](https://docs.anastro.dev/operate/build-images/).
+Development images cannot be signed or promoted to production upgrades.
 
 ## Who changes the cluster
 

@@ -59,6 +59,12 @@ Nodes only accept configs and OS releases signed by an Ed25519 **operator key** 
   supported on Linux and macOS only (other platforms fail closed).
 - Operator keys are admins of the node API (`--as-operator`) without needing Postgres, and are
   limited to listing and draining hosts on the cluster API.
+- Project releases are built from a `v*` tag by `.github/workflows/release.yml` and signed with the
+  project's db and PCR keys, which only that workflow's `release` environment holds and which run
+  only once a maintainer approves. Each asset carries a build provenance attestation
+  (`gh attestation verify <file> --repo leftshiftlabs/anastro`). The project can't push a release
+  onto a cluster: `anastroctl cluster upgrade --release` signs the release's `SHA256SUMS` with your
+  operator key, and nodes take nothing else.
 
 :::caution[Maintenance mode]
 An unconfigured node in maintenance mode trusts the first validly self-signed config it receives.
@@ -66,7 +72,8 @@ Keep fresh machines on a trusted network until installed.
 :::
 
 :::note[Not yet]
-OCI registries and cosign signatures for OS releases.
+Rotating or revoking a Secure Boot db key on installed nodes: a leaked project db key would need
+every node's Secure Boot keys reset by hand.
 :::
 
 ## Network boundaries

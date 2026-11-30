@@ -7,8 +7,7 @@ sidebar:
 
 import { Steps } from "@astrojs/starlight/components";
 
-This guide installs a single converged node—control plane, Postgres, and microVMs on one box. Plan
-on about an hour, most of it spent building the Nix image. Check
+This guide installs a single converged node—control plane, Postgres, and microVMs on one box. Check
 [Requirements](/start/requirements/) before starting.
 
 :::tip[Just kicking the tires?]
@@ -16,14 +15,14 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
 [Local clusters](/contributing/local-clusters/).
 :::
 
-## 1. Build the tools and installer
+## 1. Get the tools and installer
 
 <Steps>
 
-1. Clone the repo and enter the dev shell:
+1. Clone the latest release's tag and enter the dev shell:
 
    ```sh
-   git clone https://github.com/leftshiftlabs/anastro
+   git clone --branch v0.1.0 https://github.com/leftshiftlabs/anastro
    cd anastro
    nix develop
    ```
@@ -34,12 +33,22 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    cargo install --path crates/anastroctl
    ```
 
-3. Build the installer image.
+3. Download the installer ISO for your node's architecture from the
+   [latest release](https://github.com/leftshiftlabs/anastro/releases/latest), and check it was
+   built by the release workflow:
 
-   For production, follow [Build images](/operate/build-images/) to build and sign an installer
-   with your own Secure Boot keys.
+   ```sh
+   gh release download v0.1.0 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
+   gh attestation verify anastro-0.1.0-x86_64.iso --repo leftshiftlabs/anastro
+   ```
 
-   For a quick unsigned local VM test only, build the development ISO:
+   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.1.0-x86_64.iso
+   of=/dev/sdX bs=4M conv=fsync`). It's signed with the Anastro project's Secure Boot keys: put the
+   node's firmware in Secure Boot setup mode and pick the enroll entry in the boot menu the first
+   time (VMs in setup mode enroll on their own). To use your own keys instead, follow
+   [Build images](/operate/build-images/).
+
+   For a quick unsigned local VM test only, build the development ISO instead:
 
    ```sh
    nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso
