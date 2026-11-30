@@ -1749,6 +1749,8 @@ class WorkflowSecurityChecker
       check_common(parsed, workflow: file.workflow)
       if file.workflow
         check_workflow(parsed)
+      elsif file.label == FUNDING_FILE
+        check_funding(parsed)
       else
         local_action_path = file.is_a?(SourceFile) ? file.local_action_path : nil
         check_action_metadata(parsed, local_action_path)
@@ -2820,6 +2822,33 @@ class WorkflowSecurityChecker
     add_node_error(parsed, directory, "#{location} working-directory #{value.inspect} is not a repository directory") unless safe
   rescue SystemCallError
     add_node_error(parsed, directory, "#{location} working-directory #{value.inspect} is not a repository directory")
+  end
+
+  # FUNDING.yml only configures the Sponsor button and nothing runs it. Hold it
+  # to GitHub's documented shape so it can't carry anything else.
+  FUNDING_FILE = ".github/FUNDING.yml"
+  FUNDING_PLATFORMS = %w[
+    buy_me_a_coffee community_bridge custom github issuehunt ko_fi liberapay
+    open_collective otechie patreon polar thanks_dev tidelift
+  ].freeze
+
+  def check_funding(parsed)
+    unless parsed.root.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, parsed.root, "FUNDING.yml must be a mapping of funding platforms")
+      return
+    end
+
+    mapping_pairs(parsed.root).each do |key, value|
+      unless key.is_a?(Psych::Nodes::Scalar) && FUNDING_PLATFORMS.include?(key.value)
+        add_node_error(parsed, key, "FUNDING.yml has an unsupported key")
+        next
+      end
+
+      values = value.is_a?(Psych::Nodes::Sequence) ? value.children : [value]
+      next if values.all? { |entry| entry.is_a?(Psych::Nodes::Scalar) }
+
+      add_node_error(parsed, value, "FUNDING.yml #{key.value} must be a string or a list of strings")
+    end
   end
 
   def check_action_metadata(parsed, local_action_path = nil)

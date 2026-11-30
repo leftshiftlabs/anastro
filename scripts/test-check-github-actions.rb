@@ -4704,6 +4704,27 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_funding_file_allows_only_funding_platforms
+    allowed = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/FUNDING.yml", "github: [someone]\ncustom: https://example.com/donate\n")
+    end
+    assert_empty allowed
+
+    rejected = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/FUNDING.yml", "github:\n  nested: value\nruns:\n  using: node24\n")
+    end
+    assert_error rejected, "FUNDING.yml has an unsupported key"
+    assert_error rejected, "FUNDING.yml github must be a string or a list of strings"
+
+    elsewhere = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/other/FUNDING.yml", "github: [someone]\n")
+    end
+    assert_error elsewhere, "action runs metadata must be exactly one lowercase mapping"
+  end
+
   def test_repository_check_rejects_generated_local_action_metadata
     with_git_repository(workflow: workflow_with_local_action) do |root|
       write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
