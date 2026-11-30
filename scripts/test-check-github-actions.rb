@@ -2089,8 +2089,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{sudo apt-get update},
       %q{sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config},
       %q{cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml},
-      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories},
-      %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories},
+      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories licenses},
+      %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories licenses},
       %q{cargo xtask codegen --check},
       %q{cargo test --workspace},
       %q{pnpm install --frozen-lockfile --filter @anastro/web},
@@ -2116,11 +2116,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo install --locked cargo-deny},
       %q{cargo install cargo-deny@0.20.2},
       %q{cargo install --locked cargo-deny@0.20.1},
-      %q{cargo deny --all-features --manifest-path Cargo.toml check -D warnings advisories},
-      %q{cargo deny --locked --manifest-path Cargo.toml check -D warnings advisories},
-      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check advisories},
+      %q{cargo deny --all-features --manifest-path Cargo.toml check -D warnings advisories licenses},
+      %q{cargo deny --locked --manifest-path Cargo.toml check -D warnings advisories licenses},
+      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check advisories licenses},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings},
-      %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories},
+      %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories licenses},
       %q{./scripts/check-rustsec-2024-0429.sh},
       %q{./scripts/check-rustsec.sh --skip-hash},
       %q{cargo check --workspace --all-targets --manifest-path desktop/Cargo.toml},
@@ -4891,10 +4891,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal 1, ci.scan("python3 -I scripts/test-check-rustsec-2024-0429.py").length
     assert_equal 1, ci.scan("./scripts/run-rustsec-2024-0429-regression.sh").length
     assert_equal 1, ci.scan(
-      "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories"
+      "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories licenses"
     ).length
     assert_equal 1, ci.scan(
-      "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories"
+      "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories licenses"
     ).length
     assert_equal 1, ci.scan('RUSTUP_TOOLCHAIN: "1.100.0"').length
   end
@@ -5095,6 +5095,26 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       ignore = []
       unmaintained = "all"
       unsound = "all"
+
+      [licenses]
+      allow = [
+          "0BSD",
+          "AGPL-3.0-only",
+          "AGPL-3.0-or-later",
+          "Apache-2.0",
+          "Apache-2.0 WITH LLVM-exception",
+          "BSD-2-Clause",
+          "BSD-3-Clause",
+          "BSL-1.0",
+          "CC0-1.0",
+          "CDLA-Permissive-2.0",
+          "ISC",
+          "MIT",
+          "MPL-2.0",
+          "Unicode-3.0",
+          "Unlicense",
+          "Zlib",
+      ]
     TOML
 
     assert_equal expected, File.binread(File.join(__dir__, "..", "deny.toml"))
