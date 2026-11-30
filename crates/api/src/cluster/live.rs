@@ -19,7 +19,7 @@ use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -48,46 +48,52 @@ pub struct Hint {
 /// This apid's listener and its streams' channel.
 pub struct LiveHub {
     tx: broadcast::Sender<Arc<Hint>>,
-    listening: AtomicBool,
+    started: AtomicBool,
+    /// Whether the listener is subscribed to `anastro_live`: a stream says
+    /// `ready` only then, so nothing committed after it goes unheard.
+    listening: watch::Sender<bool>,
 }
 
 impl Default for LiveHub {
     fn default() -> Self {
         Self {
             tx: broadcast::channel(1024).0,
-            listening: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            listening: watch::Sender::new(false),
         }
     }
 }
 
 impl LiveHub {
-    fn subscribe(&self, app: &AppState) -> broadcast::Receiver<Arc<Hint>> {
+    fn subscribe(&self, app: &AppState) -> (broadcast::Receiver<Arc<Hint>>, watch::Receiver<bool>) {
         let rx = self.tx.subscribe();
-        if !self.listening.swap(true, Ordering::SeqCst) {
-            let (tx, app) = (self.tx.clone(), app.clone());
+        if !self.started.swap(true, Ordering::SeqCst) {
+            let app = app.clone();
             tokio::spawn(async move {
                 loop {
-                    if let Err(e) = relay(&app, &tx).await {
+                    if let Err(e) = relay(&app).await {
                         tracing::warn!(error = %e, "listening for live hints; again in a second");
                     }
+                    app.live.listening.send_replace(false);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             });
         }
-        rx
+        (rx, self.listening.subscribe())
     }
 }
 
-async fn relay(app: &AppState, tx: &broadcast::Sender<Arc<Hint>>) -> Result<(), sqlx::Error> {
+async fn relay(app: &AppState) -> Result<(), sqlx::Error> {
     let Some(db) = app.db.as_ref() else {
         return Ok(());
     };
     let mut listener = sqlx::postgres::PgListener::connect_with(db.pool()).await?;
     listener.listen(CHANNEL).await?;
+    app.live.listening.send_replace(true);
     loop {
         let n = listener.recv().await?;
         if let Ok(h) = serde_json::from_str::<Hint>(n.payload()) {
-            let _ = tx.send(Arc::new(h));
+            let _ = app.live.tx.send(Arc::new(h));
         }
     }
 }
@@ -121,7 +127,7 @@ async fn org_events(
     Path(_org): Path<Uuid>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let db = super::db(&state)?.clone();
-    let rx = state.live.subscribe(&state);
+    let (rx, mut listening) = state.live.subscribe(&state);
     let authorization = LiveAuthorization::new(&state, &principal, org);
     let me = match &principal {
         Principal::User { id, .. } => Some(*id),
@@ -133,7 +139,10 @@ async fn org_events(
         org: org.id,
         roles: HashMap::new(),
     };
-    let ready = futures::stream::once(async { Ok(Event::default().event("ready").data("{}")) });
+    let ready = futures::stream::once(async move {
+        let _ = listening.wait_for(|l| *l).await;
+        Ok(Event::default().event("ready").data("{}"))
+    });
     let hints = futures::stream::unfold((rx, viewer), move |(mut rx, mut viewer)| async move {
         loop {
             match rx.recv().await {
