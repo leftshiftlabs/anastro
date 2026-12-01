@@ -1670,7 +1670,7 @@ class WorkflowSecurityChecker
     "ports" => ["127.0.0.1:5432:5432"].freeze,
     "options" => '--health-cmd "pg_isready --username anastro_admin --dbname postgres" --health-interval 5s --health-timeout 5s --health-retries 12 --health-start-period 5s'
   }.freeze
-  POSTGRES_BOOTSTRAP_COMMAND = "psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres --set=ON_ERROR_STOP=1 --command=\"CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD '#{POSTGRES_TEST_PASSWORD}'; GRANT CREATE ON DATABASE postgres TO anastro_ci\""
+  POSTGRES_BOOTSTRAP_COMMAND = "psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres --set=ON_ERROR_STOP=1 --command=\"CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD '#{POSTGRES_TEST_PASSWORD}'; GRANT CREATE ON DATABASE postgres TO anastro_ci; GRANT SET ON PARAMETER anastro.migrations TO anastro_ci\""
   POSTGRES_BOOTSTRAP_STEP_POLICY = {
     "name" => "Create SQLx test role",
     "run" => POSTGRES_BOOTSTRAP_COMMAND,

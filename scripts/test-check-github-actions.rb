@@ -5519,7 +5519,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
                 psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres
                 --set=ON_ERROR_STOP=1
                 --command="CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD 'anastro-ci-test-only';
-                GRANT CREATE ON DATABASE postgres TO anastro_ci"
+                GRANT CREATE ON DATABASE postgres TO anastro_ci;
+                GRANT SET ON PARAMETER anastro.migrations TO anastro_ci"
               env:
                 PGPASSWORD: anastro-ci-admin-only
             - run: cargo test --workspace
