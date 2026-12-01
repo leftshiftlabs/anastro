@@ -47,9 +47,9 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    cargo install --path crates/anastroctl
    ```
 
-2. Download the installer ISO for your node's architecture from the
-   [latest release](https://github.com/leftshiftlabs/anastro/releases/latest), and check it was
-   built by the release workflow:
+2. Download the installer ISO for your node's architecture—[x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-aarch64.iso)—or get it from the
+   [latest release](https://github.com/leftshiftlabs/anastro/releases/latest) with the GitHub CLI,
+   and check it was built by the release workflow:
 
    ```sh
    gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
