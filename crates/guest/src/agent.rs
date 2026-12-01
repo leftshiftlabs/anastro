@@ -652,6 +652,11 @@ struct HandlerState {
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let test_fixture = matches!(&listen, Listen::TestUnix { .. });
+    if let Listen::TestUnix { workspace, .. } = &listen
+        && let Some(home) = workspace.parent().and_then(Path::to_str)
+    {
+        let _ = TEST_HOME.set(home.to_owned());
+    }
     #[cfg(target_os = "macos")]
     let workspace_owner = match &listen {
         Listen::Unix {
@@ -1301,9 +1306,21 @@ impl Control for Group {
     }
 }
 
+/// A `--test-workspace` agent's HOME: it runs as the test's user, who can't
+/// read the machine's.
+static TEST_HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// What every process the agent starts gets, under the request's own.
-#[cfg(target_os = "linux")]
 fn base_env() -> BTreeMap<&'static str, &'static str> {
+    let mut env = machine_env();
+    if let Some(home) = TEST_HOME.get() {
+        env.insert("HOME", home);
+    }
+    env
+}
+
+#[cfg(target_os = "linux")]
+fn machine_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
             "PATH",
@@ -1329,7 +1346,7 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
 }
 
 #[cfg(target_os = "macos")]
-fn base_env() -> BTreeMap<&'static str, &'static str> {
+fn machine_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
             "PATH",
