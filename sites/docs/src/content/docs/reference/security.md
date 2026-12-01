@@ -29,8 +29,8 @@ passphrase and no recovery key, so every node requires a TPM 2.0.
 
 | Binding | What it enforces |
 |---|---|
-| PCR 7 | Secure Boot is active with your enrolled PK, KEK, db, and dbx |
-| PCR 11 (signed policy) | The booted UKI was signed by your image's PCR key |
+| PCR 7 | Secure Boot is active with the enrolled PK, KEK, db, and dbx (the project's release keys or your own) |
+| PCR 11 (signed policy) | The booted UKI was signed by the image's PCR key |
 | `epoch` | Raising `anastro.image.epoch` reseals `/var` on boot so older-epoch images can never unlock it again |
 | `generation` | Every public release increments `anastro.image.generation`; nodes reject anything not strictly newer than both the running image and the highest blessed release on disk |
 
@@ -189,3 +189,11 @@ Exporting audit events over OTLP.
 Running `controlplane` and `worker` on the same box means a VM escape reaches Postgres and cluster
 secrets in memory. Keep untrusted workloads on dedicated worker-only nodes; once dedicated workers
 exist, converged nodes automatically carry the `controlplane:trusted-only` taint.
+
+## Reporting a vulnerability
+
+Report security problems privately through
+[GitHub private vulnerability reporting](https://github.com/leftshiftlabs/anastro/security/advisories/new)
+rather than opening a public issue. See
+[`SECURITY.md`](https://github.com/leftshiftlabs/anastro/blob/main/SECURITY.md) for scope and what
+to include.

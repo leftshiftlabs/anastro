@@ -1,6 +1,6 @@
 ---
 title: Install nodes
-description: Boot nodes in maintenance mode, push their initial config, and bootstrap a 3-node cluster.
+description: Download the signed installer ISO, enroll Secure Boot keys, push initial configs, and bootstrap a 3-node cluster.
 sidebar:
   order: 4
 ---
@@ -8,8 +8,43 @@ sidebar:
 import { Steps } from '@astrojs/starlight/components';
 
 Fresh nodes boot the installer into **maintenance mode** and wait for their first signed config.
-For a single-node walkthrough, see the [quickstart](/start/quickstart/); below covers maintenance
-mode, offline installs, and bootstrapping a 3-node HA cluster.
+For a single-node walkthrough, see the [quickstart](/start/quickstart/); below covers the release
+ISO and Secure Boot key choice, maintenance mode, offline installs, and bootstrapping a 3-node HA
+cluster.
+
+## Get the installer ISO
+
+Each release publishes signed installer ISOs for `x86_64` and `aarch64` on
+[GitHub Releases](https://github.com/leftshiftlabs/anastro/releases) (`anastro-<version>-<arch>.iso`).
+Download the ISO for your node's architecture and verify its build provenance attestation:
+
+```sh
+gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
+gh attestation verify anastro-0.0.1-x86_64.iso --repo leftshiftlabs/anastro
+```
+
+Attach the ISO over BMC virtual media (iDRAC, iLO), or write it to a USB stick (replace `/dev/sdX`
+carefully—this erases the drive):
+
+```sh
+sudo dd if=anastro-0.0.1-x86_64.iso of=/dev/sdX bs=4M conv=fsync
+```
+
+On first boot, put the node's firmware into **Secure Boot setup mode** and select the enroll entry
+in `systemd-boot`'s menu (hold a key during boot to open the menu). VMs in setup mode enroll the
+keys automatically and reboot.
+
+### Project keys vs. your own keys
+
+Decide which Secure Boot and PCR keys your cluster will trust **before** installing—a cluster's
+keys are fixed at install time, and switching later requires reinstalling every node.
+
+| | Project release ISO (default) | Self-built installer ([Build images](/operate/build-images/)) |
+|---|---|---|
+| Setup | Download from GitHub Releases; no Nix build needed | Generate your own Secure Boot/PCR keys and build + sign with Nix |
+| Upgrades | `anastroctl cluster upgrade --release <tag>` | Build, sign, host, and run `anastroctl cluster upgrade --url … --version …` |
+| Who authorizes upgrades | Your operator key (the project cannot push a release to your cluster) | Your operator key |
+| Custom OS image | No—stock Anastro release image | Yes |
 
 ## Maintenance mode
 
@@ -96,9 +131,10 @@ backups. On a single node, [restore from backups](/operate/backups/).
    anastroctl cluster validate
    ```
 
-3. **Boot all three nodes** from the [installer](/operate/build-images/). For each node, inspect
-   its hardware, fill in `install_disk` and interface MAC, install it, and paste the printed node
-   entry into your client file:
+3. **Boot all three nodes** from the [release ISO](#get-the-installer-iso) (or
+   [your own installer](/operate/build-images/)), enrolling Secure Boot keys in setup mode on first
+   boot. For each node, inspect its hardware, fill in `install_disk` and interface MAC, install it,
+   and paste the printed node entry into your client file:
 
    ```sh
    anastroctl node inspect <ticket>

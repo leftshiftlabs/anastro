@@ -119,7 +119,8 @@ In `vm-repl`, drive VMs with `start_all()`, `cp1.shell_interact()`, `cp1.crash()
 | `web` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
 | `agents` | `pnpm codegen` clean, `pnpm typecheck`, `pnpm test`, `pnpm build` |
 | `op-sdk` | `pnpm typecheck`, `pnpm test`, `pnpm build` |
-| `sites` | `pnpm check`, `pnpm build` for each site |
+| `sites` | `pnpm check`, `pnpm build` for each site (`docs`, `landing`, `releases`) |
+| `dco` | `scripts/check-dco.sh` (pull requests only—verifies every commit has a matching `Signed-off-by` line) |
 
 CI does not run `s3-test`, `kvm-*`, `vm-test`, or `web-e2e`. Run whichever match your changes
 locally. Pull requests from first-time contributors wait for a maintainer to approve the CI run.
@@ -135,5 +136,9 @@ before cutting a release:
 2. `just kvm-e2e --dev --smoke --garage-store` — boots real node services with `/dev/kvm`, starts a
    machine, checkpoints to Garage, and restores.
 
-Even after both pass, always upgrade one replica first (`anastroctl cluster upgrade -n <node>`) and
-verify it before rolling out to the rest of the cluster.
+Pushing a `vMAJOR.MINOR.PATCH` tag matching the workspace version in `Cargo.toml` triggers
+`.github/workflows/release.yml`, which builds `x86_64` and `aarch64` images, signs them with the
+project's Secure Boot keys after maintainer approval in the `release` environment, attests build
+provenance, and publishes the GitHub release. Even after both gates pass, always upgrade one
+replica first (`anastroctl cluster upgrade --release <tag> -n <node>`) and verify it before rolling
+out to the rest of the cluster.

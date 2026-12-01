@@ -35,6 +35,11 @@ Two keys sign along the way:
    manifest must agree with the release's `SHA256SUMS`. As with any release, the node then checks
    the Secure Boot signature and PCR policy against the keys baked into its own image.
 
+Because nodes only accept a manifest signed by your operator key and verify every hash against
+keys baked into their image, the Anastro project can't push a release onto your cluster, and
+`releases.anastro.dev` can't alter one. Clusters installed with your own Secure Boot keys won't
+accept project releases—use [the self-built flow below](#from-a-release-you-built) instead.
+
 Your machine needs HTTPS access to `releases.anastro.dev`. Nodes need outbound HTTPS to `github.com`
 and GitHub's release asset host.
 

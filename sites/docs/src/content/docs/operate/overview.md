@@ -106,6 +106,7 @@ even when the database is down.
 
 ## Next
 
-- [Build images](/operate/build-images/): create Secure Boot keys, installers, and upgrade releases.
 - [The config repo](/operate/config-repo/): structure `anastro.toml` and node files.
-- [Install nodes](/operate/install-nodes/): go from maintenance mode to a running cluster.
+- [Install nodes](/operate/install-nodes/): boot from a release ISO, push initial configs, and bootstrap a 3-node cluster.
+- [Upgrades](/operate/upgrades/): roll out signed A/B OS upgrades with automatic rollback.
+- [Build images](/operate/build-images/): optional—build and sign installers and releases with your own Secure Boot keys.

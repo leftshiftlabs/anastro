@@ -38,7 +38,8 @@ machines keep running.
 
 1. Write `nodes/w1.toml` as above, setting `[node.iroh] relay_url` to one of your control-plane
    nodes' relays so the worker can always reach the control plane even without a direct UDP path.
-2. Boot it from the installer and install it:
+2. Boot it from the [installer ISO](/operate/install-nodes/#get-the-installer-iso) (using the same
+   Secure Boot keys as the rest of your cluster) and install it:
    ```sh
    anastroctl cluster apply -n w1 --maintenance <ticket>
    ```

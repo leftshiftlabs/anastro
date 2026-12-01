@@ -9,6 +9,9 @@ Get from a fresh clone to a running local stack. For multi-node clusters on your
 [Local clusters](/contributing/local-clusters/); for test suites, see
 [Testing](/contributing/testing/).
 
+Everyone taking part in Anastro is expected to follow the
+[Code of Conduct](https://github.com/leftshiftlabs/anastro/blob/main/CODE_OF_CONDUCT.md).
+
 ## Dev shell and dependencies
 
 Enter the Nix dev shell (or run `direnv allow`—`.envrc` runs `use flake`):
@@ -141,12 +144,31 @@ Runs the full CI gate locally: RustSec/cargo-deny, desktop workspace compile, `c
 typechecks and tests. Format Rust with `just fmt`. Check the sites with `pnpm check` at the repo
 root.
 
+## Commits, sign-off, and license
+
+- **Commit messages:** write one short imperative sentence describing what the change does, with no
+  prefix or tag. Keep each commit focused on one change, including its tests, generated files, and
+  spec notes.
+- **DCO sign-off required:** Anastro uses the
+  [Developer Certificate of Origin](https://developercertificate.org/) (DCO). Sign off every commit
+  with `git commit -s` (or sign off existing commits with `git rebase --signoff main`). The
+  `Signed-off-by` email must match the commit's author email—CI checks every commit in a pull
+  request.
+- **License:** contributions are licensed under the
+  [GNU Affero General Public License v3.0 or later](https://github.com/leftshiftlabs/anastro/blob/main/LICENSE),
+  with the additional permission for the Claude Agent SDK in
+  [`LICENSE-EXCEPTION.md`](https://github.com/leftshiftlabs/anastro/blob/main/LICENSE-EXCEPTION.md).
+
+See [`CONTRIBUTING.md`](https://github.com/leftshiftlabs/anastro/blob/main/CONTRIBUTING.md) for the
+quick reference.
+
 ## The sites
 
 | Directory | Site | Dev command |
 |---|---|---|
 | `sites/docs` | Documentation (`docs.anastro.dev`, Astro + Starlight) | `pnpm dev:docs` |
 | `sites/landing` | Landing page (Vite) | `pnpm dev:landing` |
+| `sites/releases` | Release manifests worker (`releases.anastro.dev`, Cloudflare Workers) | `pnpm --filter @anastro/releases dev` |
 | `sites/brand` | Shared `tokens.css` and SVG marks | — |
 
 Run `pnpm build` at the repo root to build everything, or `pnpm --filter './sites/*' build` for
@@ -164,12 +186,13 @@ api/policies/      Generated Cedar schemas and policies (from OpenAPI x-roles)
 schema/            Generated JSON Schemas for anastro.toml and node files
 examples/          Sample config repos (single-node and 3-node prod)
 docs/spec.md       Full design spec
-sites/             Docs site, landing page, and shared brand assets
+sites/             Docs site, landing page, releases worker, and shared brand assets
 nix/
   package.nix      anastrod and anastroctl (`ctl` output)
   web.nix          Embedded web UI Nix build
   agents.nix       Agents sidecar Nix build
   secureboot-*.nix Key generation and local out-of-store signing tools
+  release/         Release build entrypoint and project public Secure Boot keys
   modules/         Node OS image (anastro.nix, image.nix, slim.nix)
   cluster.nix      Multi-node QEMU VM cluster launcher
   clusters/        Config repos for local VM clusters (single, ha)
