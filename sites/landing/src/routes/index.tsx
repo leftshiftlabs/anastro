@@ -1,7 +1,7 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Network } from "../components/network";
 import { ThreadDemo } from "../components/thread-demo";
-import { docsUrl, githubUrl } from "../links";
+import { docsUrl, releasesUrl } from "../links";
 
 export const Route = createFileRoute("/")({
   component: Home,
@@ -54,7 +54,7 @@ const comparisons: {
     local: "Per-laptop setup; no team HA or shared state",
     cloud: "Managed, with per-VM-hour bills and vendor lock-in",
     diy: "Maintain Linux hosts, SSH, Postgres, VPNs, and upgrades",
-    anastro: "Signed read-only Nix OS, built-in HA Postgres, git-ops apply, zero SSH",
+    anastro: "Signed OS releases, one-command A/B upgrades, built-in HA Postgres, zero SSH",
   },
   {
     dimension: "Solo → org scaling",
@@ -71,7 +71,7 @@ const stages = [
     accent: "bg-agent",
     title: "Start solo on one box",
     subtitle: "Your own private sandbox host",
-    text: "Boot one x86_64 or aarch64 server—even a mini PC under your desk—with the signed OS image. Right away you get isolated Linux microVMs that auto-sleep when idle, Nix environments, workspace snapshots, and threads you steer from web, desktop, or iPhone.",
+    text: "Download the signed installer ISO and boot one x86_64 or aarch64 server—even a mini PC under your desk. Right away you get isolated Linux microVMs that auto-sleep when idle, Nix environments, workspace snapshots, and threads you steer from web, desktop, or iPhone.",
   },
   {
     step: "02",
@@ -112,7 +112,7 @@ const controls = [
   },
   {
     title: "Split git-ops signing keys",
-    text: "Every config and A/B upgrade is Ed25519-signed and pinned to a node ID. Only human operator keys can change nodes, machines, or what code runs; CI gets narrow deploy keys or read-only plan keys.",
+    text: "Every config is Ed25519-signed and pinned to a node ID, and every A/B upgrade requires your operator key's signature. Only human operator keys can change nodes, machines, or what code runs; CI gets narrow deploy keys or read-only plan keys.",
   },
   {
     title: "Network isolation & package firewall",
@@ -176,9 +176,9 @@ const workflows = [
 
 const steps: { title: string; text: string; command: string }[] = [
   {
-    title: "Build the installer",
-    text: "Build an unsigned ISO for a local VM test, or sign a production image with your own Secure Boot keys.",
-    command: "nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso",
+    title: "Download the signed ISO",
+    text: "Grab the signed x86_64 or aarch64 installer ISO from GitHub Releases, verify its build provenance, and boot via BMC or USB with Secure Boot in setup mode.",
+    command: "gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'",
   },
   {
     title: "Initialize the config repo",
@@ -202,7 +202,7 @@ function Home() {
     <>
       <section className="mx-auto flex max-w-6xl flex-col px-5 pt-6 pb-8 sm:px-8 lg:pt-10 lg:pb-10">
         <p className="m-0 font-mono text-xs tracking-wide text-agent uppercase">
-          The appliance OS for coding agents
+          Open-source appliance OS for coding agents
         </p>
         <h1
           className="display m-0 mt-3 max-w-[18ch]"
@@ -213,8 +213,8 @@ function Home() {
         <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
           <p className="prose-measure m-0 text-lg text-muted">
             An immutable, git-driven OS combining a multi-provider thread control plane with
-            isolated Linux microVMs on hardware you own. Start solo on one box as your private
-            sandbox host, then turn on HA, secrets, GitHub workflows, and org controls via git.
+            isolated Linux microVMs on hardware you own. Start solo on one box from a signed
+            installer ISO, then turn on HA, secrets, GitHub workflows, and org controls via git.
           </p>
           <div className="flex flex-wrap gap-3 lg:justify-end">
             <a
@@ -224,10 +224,10 @@ function Home() {
               Read the quickstart
             </a>
             <a
-              href={githubUrl}
+              href={releasesUrl}
               className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
             >
-              View on GitHub
+              GitHub Releases
             </a>
           </div>
         </div>
@@ -437,9 +437,9 @@ function Home() {
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
           <h2 className="display m-0 text-3xl sm:text-4xl">Boot your first node</h2>
           <p className="prose-measure mt-4 text-muted">
-            Every node runs the same signed, read-only Nix image with Postgres, the scheduler, and
-            the agent runtime built in—plus A/B upgrades that roll back if a node fails health
-            checks.
+            Download a signed installer ISO for x86_64 or aarch64—or build and sign images with
+            your own Secure Boot keys. Every node boots the same read-only OS image with Postgres,
+            the scheduler, and the agent runtime built in.
           </p>
 
           <ol className="m-0 mt-10 grid list-none grid-cols-1 gap-8 p-0 md:grid-cols-2">
@@ -457,24 +457,39 @@ function Home() {
             ))}
           </ol>
 
-          <div className="mt-12 flex flex-wrap items-center justify-between gap-6 border-t border-rule pt-8">
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-rule bg-bg px-4 py-4">
+            <div className="min-w-0">
+              <p className="m-0 text-sm font-semibold text-ink">
+                One-command upgrades from signed releases
+              </p>
+              <p className="m-0 mt-0.5 text-sm text-muted">
+                Verifies the project signature, signs the manifest with your operator key, and
+                rolls back automatically if a node fails health checks.
+              </p>
+            </div>
+            <code className="block max-w-full overflow-x-auto rounded-md border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
+              anastroctl cluster upgrade --release v0.0.1
+            </code>
+          </div>
+
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-6 border-t border-rule pt-8">
             <p className="prose-measure m-0 text-sm text-muted">
               Requires x86_64 or aarch64 with UEFI and TPM 2.0. Supports S3, R2, Garage, or local
               disk storage, plus optional VFIO GPU and USB passthrough on dedicated workers.
             </p>
             <div className="flex flex-wrap gap-3">
               <a
-                href={`${docsUrl}/start/quickstart/`}
+                href={releasesUrl}
                 className="rounded-lg bg-ink px-5 py-2.5 font-medium text-bg hover:opacity-90"
+              >
+                Download the ISO
+              </a>
+              <a
+                href={`${docsUrl}/start/quickstart/`}
+                className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
               >
                 Read the quickstart
               </a>
-              <Link
-                to="/security"
-                className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
-              >
-                Security model
-              </Link>
             </div>
           </div>
         </div>

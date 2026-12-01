@@ -1,6 +1,6 @@
 import { HeadContent, Link, Outlet, createRootRoute } from "@tanstack/react-router";
 import mark from "@anastro/brand/mark.svg";
-import { docsUrl, githubUrl } from "../links";
+import { docsUrl, githubUrl, releasesUrl } from "../links";
 
 export const Route = createRootRoute({
   component: Root,
@@ -42,9 +42,12 @@ function Root() {
             <img src={mark} alt="" width={20} height={20} />
             Anastro is open source under the AGPL-3.0 license.
           </span>
-          <span className="flex gap-5">
+          <span className="flex flex-wrap gap-5">
             <a className="hover:text-ink" href={`${docsUrl}/start/quickstart/`}>
               Quickstart
+            </a>
+            <a className="hover:text-ink" href={releasesUrl}>
+              Releases
             </a>
             <a className="hover:text-ink" href={docsUrl}>
               Docs
