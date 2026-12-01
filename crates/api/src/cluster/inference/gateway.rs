@@ -1289,8 +1289,8 @@ async fn models(
                 continue;
             }
         };
-        let badges = if kind_of(&account) == AccountKind::ClaudeCode {
-            claude_badges(inf, db, &account).await
+        let catalog = if kind_of(&account) == AccountKind::ClaudeCode {
+            claude_catalog(inf, db, &account).await
         } else {
             Arc::default()
         };
@@ -1300,7 +1300,7 @@ async fn models(
                 .filter(|(m, _)| caller.models.is_empty() || caller.models.contains(m))
                 .map(|(id, c)| Model {
                     capabilities: capabilities(c),
-                    badge: badges.get(catalog_id(&id)).cloned(),
+                    badge: catalog.badges.get(catalog_id(&id)).cloned(),
                     id,
                     object: "model".into(),
                     owned_by: account.label.clone(),
@@ -1352,7 +1352,13 @@ async fn models_of(
         return antigravity_models(inf, db, account).await;
     }
     if kind == AccountKind::ClaudeCode {
-        return Ok(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+        let catalog = claude_catalog(inf, db, account).await;
+        let ids: Vec<&str> = if catalog.models.is_empty() {
+            CLAUDE_PINNED.to_vec()
+        } else {
+            catalog.models.iter().map(String::as_str).collect()
+        };
+        return Ok(ids
             .into_iter()
             .map(|id| (id.to_owned(), models::capabilities(kind, id)))
             .collect());
@@ -1486,49 +1492,57 @@ async fn fetch_codex_models(
     Ok(listed)
 }
 
-/// How long a Claude account's model badges are kept, including the empty
-/// set kept when the catalog refuses.
-const CLAUDE_BADGES_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// A Claude subscription account's models when its catalog can't be read.
+const CLAUDE_PINNED: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
 
-/// A Claude subscription account's model badges, by model, from the catalog
-/// Anthropic serves Claude Code for the account (`/api/model_selector/cc`).
-/// That is where Claude Code's own picker learns of programs such as Defense
-/// Access in the Cyber Verification Program. None when it can't be read.
-async fn claude_badges(
-    inf: &Inference,
-    db: &Db,
-    account: &Account,
-) -> Arc<HashMap<String, ModelBadge>> {
+/// How long a Claude account's model catalog is kept, including the empty
+/// one kept when the catalog refuses.
+const CLAUDE_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What a Claude subscription account's catalog says: its models, in the
+/// catalog's order, and their badges, both by [`catalog_id`].
+#[derive(Debug, Default)]
+pub(super) struct ClaudeCatalog {
+    models: Vec<String>,
+    badges: HashMap<String, ModelBadge>,
+}
+
+/// A Claude subscription account's catalog, the one Anthropic serves Claude
+/// Code for the account (`/api/model_selector/cc`). That is where Claude
+/// Code's own picker learns which models the account has and of programs
+/// such as Defense Access in the Cyber Verification Program. Empty when it
+/// can't be read.
+async fn claude_catalog(inf: &Inference, db: &Db, account: &Account) -> Arc<ClaudeCatalog> {
     let cached = inf
-        .claude_badges
+        .claude_catalog
         .lock()
-        .expect("badges lock")
+        .expect("catalog lock")
         .get(&account.id)
-        .filter(|(at, _)| at.elapsed() < CLAUDE_BADGES_TTL)
-        .map(|(_, b)| b.clone());
-    if let Some(b) = cached {
-        return b;
+        .filter(|(at, _)| at.elapsed() < CLAUDE_CATALOG_TTL)
+        .map(|(_, c)| c.clone());
+    if let Some(c) = cached {
+        return c;
     }
-    let badges = Arc::new(
-        fetch_claude_badges(inf, db, account)
+    let catalog = Arc::new(
+        fetch_claude_catalog(inf, db, account)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(account = %account.id, error = %e, "reading the Claude model catalog");
-                HashMap::new()
+                ClaudeCatalog::default()
             }),
     );
-    inf.claude_badges
+    inf.claude_catalog
         .lock()
-        .expect("badges lock")
-        .insert(account.id, (std::time::Instant::now(), badges.clone()));
-    badges
+        .expect("catalog lock")
+        .insert(account.id, (std::time::Instant::now(), catalog.clone()));
+    catalog
 }
 
-async fn fetch_claude_badges(
+async fn fetch_claude_catalog(
     inf: &Inference,
     db: &Db,
     account: &Account,
-) -> Result<HashMap<String, ModelBadge>, String> {
+) -> Result<ClaudeCatalog, String> {
     let (_, cred) = inf
         .credential(db, account)
         .await
@@ -1554,13 +1568,13 @@ async fn fetch_claude_badges(
         return Err(format!("the catalog answered {}", resp.status()));
     }
     let v: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
-    Ok(catalog_badges(&v))
+    Ok(parse_catalog(&v))
 }
 
-/// The badges in a `model_selector` answer's `cc` catalog, by
-/// [`catalog_id`]: each model's `badge` (its row in the picker) with its
+/// A `model_selector` answer's `cc` catalog: its models by [`catalog_id`],
+/// once each, and each model's `badge` (its row in the picker) with its
 /// `selector_badge` (the picker's button) as the short form.
-fn catalog_badges(v: &Value) -> HashMap<String, ModelBadge> {
+fn parse_catalog(v: &Value) -> ClaudeCatalog {
     let message = |b: &Value| {
         b["message"]
             .as_str()
@@ -1568,19 +1582,28 @@ fn catalog_badges(v: &Value) -> HashMap<String, ModelBadge> {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
     };
-    v["model_selector_config"]
+    let mut catalog = ClaudeCatalog::default();
+    let listed = v["model_selector_config"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| c["id"] == "cc")
-        .flat_map(|c| c["models"].as_array().into_iter().flatten())
-        .filter_map(|m| {
-            let id = m["id"].as_str()?;
-            let short = message(&m["selector_badge"]);
-            let label = message(&m["badge"]).or_else(|| short.clone())?;
-            Some((catalog_id(id).to_owned(), ModelBadge { label, short }))
-        })
-        .collect()
+        .flat_map(|c| c["models"].as_array().into_iter().flatten());
+    for m in listed {
+        let Some(id) = m["id"].as_str().map(catalog_id).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !catalog.models.iter().any(|known| known == id) {
+            catalog.models.push(id.to_owned());
+        }
+        let short = message(&m["selector_badge"]);
+        if let Some(label) = message(&m["badge"]).or_else(|| short.clone()) {
+            catalog
+                .badges
+                .insert(id.to_owned(), ModelBadge { label, short });
+        }
+    }
+    catalog
 }
 
 /// A model ID without the catalog's dated or bracketed suffix, so

@@ -378,6 +378,7 @@ async fn claude_catalog(State(fake): State<Shared>, headers: HeaderMap) -> Json<
         "model_selector_config": [
             { "id": "cc", "models": [
                 cvp(json!({ "id": "claude-opus-5-5", "name": "Opus 5.5" })),
+                { "id": "claude-fable-5-2", "name": "Fable 5.2" },
                 { "id": "claude-haiku-4-5-20251001", "name": "Haiku 4.5" },
             ] },
             { "id": "chat", "models": [
@@ -1188,6 +1189,18 @@ async fn claude_subscriptions_use_the_native_sidecar_and_keep_tokens_sealed(pool
         json!({ "label": "CVP: Defense Access", "short": "CVP" })
     );
     assert!(listed(&models, "claude-haiku-4-5").get("badge").is_none());
+    // The models are the catalog's, in its order, not a pinned list.
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["account_kind"] == "claude-code")
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-4-5"]
+    );
     let (status, again) = c
         .call(
             Method::GET,
