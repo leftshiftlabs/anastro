@@ -19,21 +19,35 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
 
 <Steps>
 
-1. Clone the latest release's tag and enter the dev shell:
+1. Download `anastroctl` for your workstation from the
+   [latest release](https://github.com/leftshiftlabs/anastro/releases/latest), check it was built by
+   the release workflow, and put it on your `PATH`. The archives are
+   `anastroctl-<version>-<target>.tar.gz`, with `<target>` one of `aarch64-apple-darwin` (Apple
+   silicon), `x86_64-apple-darwin` (Intel Mac), `x86_64-unknown-linux-musl` or
+   `aarch64-unknown-linux-musl` (Linux, statically linked):
 
    ```sh
-   git clone --branch v0.0.1 https://github.com/leftshiftlabs/anastro
-   cd anastro
-   nix develop
+   gh release download v0.0.2 --repo leftshiftlabs/anastro --pattern 'anastroctl-*-aarch64-apple-darwin.tar.gz'
+   gh attestation verify anastroctl-0.0.2-aarch64-apple-darwin.tar.gz --repo leftshiftlabs/anastro
+   tar -xzf anastroctl-0.0.2-aarch64-apple-darwin.tar.gz anastroctl
+   sudo mv anastroctl /usr/local/bin/
+   anastroctl --version
    ```
 
-2. Install `anastroctl` onto your `PATH`:
+   The macOS binaries aren't notarized. `gh` and `curl` downloads run as they are, but macOS
+   quarantines a file downloaded in a browser and refuses to run it; clear that with
+   `xattr -d com.apple.quarantine anastroctl`.
+
+   To build it from source instead, clone the release's tag and install it from the dev shell:
 
    ```sh
+   git clone --branch v0.0.2 https://github.com/leftshiftlabs/anastro
+   cd anastro
+   nix develop
    cargo install --path crates/anastroctl
    ```
 
-3. Download the installer ISO for your node's architecture from the
+2. Download the installer ISO for your node's architecture from the
    [latest release](https://github.com/leftshiftlabs/anastro/releases/latest), and check it was
    built by the release workflow:
 
@@ -48,7 +62,8 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    time (VMs in setup mode enroll on their own). To use your own keys instead, follow
    [Build images](/operate/build-images/).
 
-   For a quick unsigned local VM test only, build the development ISO instead:
+   For a quick unsigned local VM test only, build the development ISO instead, in the dev shell of a
+   checkout like the one above:
 
    ```sh
    nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso

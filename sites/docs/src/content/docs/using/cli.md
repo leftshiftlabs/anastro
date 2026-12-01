@@ -11,7 +11,9 @@ see the [CLI reference](/reference/cli/).
 
 ## Install
 
-Build from source with a stable Rust toolchain:
+Each [release](https://github.com/leftshiftlabs/anastro/releases/latest) has `anastroctl` for macOS
+and Linux: see [Quickstart](/start/quickstart/) to download and verify it. Or build from source with
+a stable Rust toolchain:
 
 ```sh
 git clone https://github.com/leftshiftlabs/anastro
