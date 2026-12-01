@@ -844,11 +844,15 @@ fn create_write_temporary(
 
 fn set_owner(fd: &impl std::os::fd::AsFd, owner: Option<WorkspaceOwner>) -> anyhow::Result<()> {
     if let Some(owner) = owner {
-        rustix::fs::fchown(
-            fd,
+        let (uid, gid) = (
             Some(rustix::fs::Uid::from_raw(owner.uid)),
             Some(rustix::fs::Gid::from_raw(owner.gid)),
-        )?;
+        );
+        // Directories are O_PATH descriptors on Linux, which fchown refuses.
+        #[cfg(target_os = "linux")]
+        rustix::fs::chownat(fd, "", uid, gid, AtFlags::EMPTY_PATH)?;
+        #[cfg(not(target_os = "linux"))]
+        rustix::fs::fchown(fd, uid, gid)?;
     }
     Ok(())
 }
