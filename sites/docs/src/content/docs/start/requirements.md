@@ -30,12 +30,16 @@ enabled and devices bound to VFIO. See
 
 ## Your workstation
 
-- **Nix** with flakes enabled, to build the node image. You need a Linux builder matching your
-  nodes' architecture: on macOS, `nix-darwin`'s `nix.linux-builder` builds `aarch64` images; build
-  `x86_64` images on an `x86_64` Linux machine.
 - **`anastroctl`**, built from this repository (see the [quickstart](/start/quickstart/)). Runs on
   macOS and Linux.
 - **`git`**, for your cluster's config repo.
+- **Nix** with flakes enabled, if you want to [build your own node images](/operate/build-images/)
+  (for your own Secure Boot keys or a customized image) or enter the repo's dev shell. Building node
+  images also requires a Linux builder matching your nodes' architecture: on macOS,
+  `nix-darwin`'s `nix.linux-builder` builds `aarch64` images; build `x86_64` images on an `x86_64`
+  Linux machine. Clusters installed from published
+  [GitHub Releases](https://github.com/leftshiftlabs/anastro/releases) don't need Nix to build
+  images.
 
 ## Optional services
 

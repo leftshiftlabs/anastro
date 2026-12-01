@@ -16,7 +16,9 @@ In a 3- or 5-node cluster, replacement hardware (or a fresh disk) rejoins under 
    ```sh
    anastroctl cluster etcd remove-member cp2 --as-operator
    ```
-2. Boot the replacement from the installer and read its maintenance ticket from the console.
+2. Boot the replacement from the [installer ISO](/operate/install-nodes/#get-the-installer-iso)
+   (using the same Secure Boot keys as the rest of the cluster) and read its maintenance ticket
+   from the console.
 3. Inspect its hardware and update `nodes/cp2.toml` with the new disk IDs and MAC address:
    ```sh
    anastroctl node inspect <ticket>
