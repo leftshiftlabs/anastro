@@ -16,7 +16,11 @@ cluster.
 
 Each release publishes signed installer ISOs for `x86_64` and `aarch64` on
 [GitHub Releases](https://github.com/leftshiftlabs/anastro/releases) (`anastro-<version>-<arch>.iso`).
-Download the ISO for your node's architecture and verify its build provenance attestation:
+Download the ISO for your node's architecture:
+
+**v0.0.1:** [x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-aarch64.iso)
+
+Or download it with the GitHub CLI, then verify its build provenance attestation either way:
 
 ```sh
 gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
