@@ -19,7 +19,13 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
 
 <Steps>
 
-1. Download `anastroctl` for your workstation from the
+1. Install `anastroctl` on your workstation. With [Homebrew](https://brew.sh) on macOS or Linux:
+
+   ```sh
+   brew install leftshiftlabs/leftshiftlabs/anastro
+   ```
+
+   Or download it from the
    [latest release](https://github.com/leftshiftlabs/anastro/releases/latest), check it was built by
    the release workflow, and put it on your `PATH`. The archives are
    `anastroctl-<version>-<target>.tar.gz`, with `<target>` one of `aarch64-apple-darwin` (Apple
@@ -34,9 +40,7 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    anastroctl --version
    ```
 
-   The macOS binaries aren't notarized. `gh` and `curl` downloads run as they are, but macOS
-   quarantines a file downloaded in a browser and refuses to run it; clear that with
-   `xattr -d com.apple.quarantine anastroctl`.
+   The macOS binaries are signed with Left Shift Logical's Developer ID and notarized by Apple.
 
    To build it from source instead, clone the release's tag and install it from the dev shell:
 

@@ -14,7 +14,6 @@ in the spec.
 
 | Limitation | Workaround today |
 |---|---|
-| **macOS `anastroctl` isn't notarized** | Download it with `gh` or `curl`, or clear the quarantine on a browser download with `xattr -d com.apple.quarantine anastroctl` ([Quickstart](/start/quickstart/)). |
 | **No public HTTPS UI or API** (iroh only by design) | Open the UI with `anastroctl ui` or the desktop/iPhone app. The optional [Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel) only serves webhooks, redirects, and relays. |
 | **A cluster's Secure Boot keys are fixed at install, and a db key can't be revoked on installed nodes** | Nodes installed from the project's ISO take the project's releases. To use your own keys, build and sign your own installer and releases ([Build images](/operate/build-images/)) and reinstall. |
 | **TPM 2.0 required, with no `/var` recovery key** | If a TPM replacement or firmware/dbx update breaks unsealing, reinstall the node and let it rejoin from peers or backups. |

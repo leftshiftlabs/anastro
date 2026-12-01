@@ -4970,7 +4970,14 @@ class WorkflowSecurityCheckerTest < Minitest::Test
                         "          SECUREBOOT_PCR_KEY: ${{ secrets.SECUREBOOT_PCR_KEY }}\n"
   RELEASE_PUBLISH_NEEDS = "    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux, ctl-macos]\n"
   RELEASE_CTL_LINUX_JOB = "  ctl-x86_64-linux:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n"
-  RELEASE_CTL_MACOS_JOB = "  ctl-macos:\n    runs-on: macos-15\n    timeout-minutes: 60\n"
+  RELEASE_CTL_MACOS_JOB = "  ctl-macos:\n    runs-on: macos-15\n    environment: release\n    timeout-minutes: 60\n"
+  RELEASE_CTL_SIGN = "      - run: ./scripts/release-ctl-sign.sh\n"
+  RELEASE_CTL_SIGNING_ENV = "        env:\n" \
+                            "          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}\n" \
+                            "          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}\n" \
+                            "          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}\n" \
+                            "          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}\n" \
+                            "          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}\n"
   RELEASE_CTL_LINUX_BUILD = "      - run: ./scripts/release-ctl.sh x86_64-unknown-linux-musl\n"
   RELEASE_CTL_MACOS_BUILDS = "      - run: ./scripts/release-ctl.sh aarch64-apple-darwin\n" \
                              "      - run: ./scripts/release-ctl.sh x86_64-apple-darwin\n"
@@ -5078,7 +5085,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_release_ctl_jobs_cannot_use_environments_secrets_or_write_permissions
     environment = mutate_release(RELEASE_CTL_LINUX_JOB, RELEASE_CTL_LINUX_JOB + "    environment: release\n")
     assert_error check_release(environment),
-                 'job "ctl-x86_64-linux" environment is allowed only as environment: release on the image-x86_64 and image-aarch64 jobs'
+                 'job "ctl-x86_64-linux" environment is allowed only as environment: release on the image-x86_64, image-aarch64 and ctl-macos jobs'
 
     [
       [RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + RELEASE_SIGNING_ENV],
@@ -5094,6 +5101,44 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error check_release(permissions), 'job "ctl-macos" permission contents: write exceeds top-level contents: read'
   end
 
+  def test_release_ctl_macos_signing_is_limited_to_its_sign_step
+    cases = {
+      "missing environment" => [RELEASE_CTL_MACOS_JOB, RELEASE_CTL_MACOS_JOB.sub("    environment: release\n", "")],
+      "missing sign step" => [RELEASE_CTL_SIGN + RELEASE_CTL_SIGNING_ENV, ""],
+      "sign before build" => [
+        RELEASE_CTL_MACOS_BUILDS + RELEASE_CTL_SIGN + RELEASE_CTL_SIGNING_ENV,
+        RELEASE_CTL_SIGN + RELEASE_CTL_SIGNING_ENV + RELEASE_CTL_MACOS_BUILDS
+      ],
+      "missing secret" => [
+        "          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}\n", ""
+      ],
+      "extra secret" => [
+        RELEASE_CTL_SIGNING_ENV,
+        RELEASE_CTL_SIGNING_ENV + "          SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n"
+      ],
+      "sign on linux" => [RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + RELEASE_CTL_SIGN]
+    }
+    cases.each do |label, (original, replacement)|
+      errors = check_release(mutate_release(original, replacement))
+      assert errors.any? { |error| error.include?("release.yml must match the reviewed release workflow exactly") },
+             "#{label}:\n#{errors.join("\n")}"
+    end
+
+    moved = mutate_release(
+      RELEASE_CTL_MACOS_BUILDS + RELEASE_CTL_SIGN + RELEASE_CTL_SIGNING_ENV,
+      RELEASE_CTL_MACOS_BUILDS.sub("x86_64-apple-darwin\n", "x86_64-apple-darwin\n#{RELEASE_CTL_SIGNING_ENV}") + RELEASE_CTL_SIGN
+    )
+    assert_error check_release(moved),
+                 "expression references secrets or a token outside the approved release signing and publish steps"
+
+    linux = mutate_release(RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + RELEASE_CTL_SIGN + RELEASE_CTL_SIGNING_ENV)
+    assert_error check_release(linux),
+                 "expression references secrets or a token outside the approved release signing and publish steps"
+
+    assert_error check(workflow_with_run(run: "./scripts/release-ctl-sign.sh")),
+                 "release-ctl-sign.sh invocation is outside the approved workflow command policy"
+  end
+
   def test_release_environment_is_limited_to_release_image_jobs
     elsewhere = workflow_with_run(job_lines: ["environment: release"])
     assert_error check(elsewhere), 'job "test" environment is allowed only as environment: release'
@@ -5103,11 +5148,12 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       ["    environment: release\n", "    environment: production\n"],
       ["    environment: release\n", "    environment: { name: release }\n"],
       ["    environment: release\n", "    environment: ${{ github.ref_name }}\n"],
-      ["  publish:\n", "  publish:\n    environment: release\n"]
+      ["  publish:\n", "  publish:\n    environment: release\n"],
+      [RELEASE_CTL_MACOS_JOB, RELEASE_CTL_MACOS_JOB.sub("environment: release", "environment: production")]
     ]
     cases.each do |original, replacement|
       errors = check_release(mutate_release(original, replacement))
-      assert_error errors, "environment is allowed only as environment: release on the image-x86_64 and image-aarch64 jobs"
+      assert_error errors, "environment is allowed only as environment: release on the image-x86_64, image-aarch64 and ctl-macos jobs"
     end
   end
 
