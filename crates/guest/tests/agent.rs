@@ -52,7 +52,8 @@ impl Agent {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        while !socket.exists() {
+        // The socket file appears at bind, before the agent listens.
+        while UnixStream::connect(&socket).await.is_err() {
             sleep(Duration::from_millis(10)).await;
         }
         Self {
@@ -941,13 +942,20 @@ async fn blocked_terminal_writer_has_bounded_repeated_close_work() {
         .expect("input task does not panic");
     assert!(flood_result.is_err(), "the closed terminal rejects input");
     let mut rest = Vec::new();
-    timeout(
+    let ended = timeout(
         Duration::from_secs(3),
         terminal_output.read_to_end(&mut rest),
     )
     .await
-    .expect("terminal output closes")
-    .expect("terminal output ends cleanly");
+    .expect("terminal output closes");
+    // Linux resets a TCP connection closed with the flood still unread.
+    if let Err(error) = ended {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "terminal output ends: {error}"
+        );
+    }
 
     let rss_after = rss_kib(pid).expect("read final agent RSS");
     assert!(
