@@ -3,7 +3,7 @@
 There are two workflows. `.github/workflows/ci.yml` runs on pushes to `main` and
 on pull requests targeting `main`, including pull requests from forks.
 `.github/workflows/release.yml` runs only when a `v*` tag is pushed, and builds,
-signs, and publishes the release images.
+signs, and publishes the release images and the `anastroctl` binaries.
 
 ## Why pull requests can run CI
 
@@ -23,12 +23,17 @@ and lockfiles. `.github/CODEOWNERS` requests maintainer review for those paths.
 ## The release workflow
 
 `release.yml` is the only workflow that touches secrets or write permissions.
-It has three jobs:
+It has six jobs:
 
 - `image-x86_64` and `image-aarch64` build and sign one image each, on
   `ubuntu-24.04` and `ubuntu-24.04-arm`. They bind to the `release`
   environment, which holds the Secure Boot signing keys.
-- `publish` waits for both image jobs, downloads their artifacts, attests build
+- `ctl-x86_64-linux`, `ctl-aarch64-linux`, and `ctl-macos` build `anastroctl`
+  with `./scripts/release-ctl.sh`: statically linked against musl on
+  `ubuntu-24.04` and `ubuntu-24.04-arm`, and for both macOS targets on
+  `macos-15`. They have no environment, no secrets, and no write permissions.
+  The macOS binaries are not notarized.
+- `publish` waits for all five jobs, downloads their artifacts, attests build
   provenance for them, and publishes the GitHub release.
 
 Several controls stack up:
@@ -51,18 +56,21 @@ Several controls stack up:
   `GH_TOKEN: ${{ github.token }}` goes only to `./scripts/release-publish.sh`.
 - Artifact attestations. `actions/attest-build-provenance` signs a SLSA
   provenance statement for every file in `dist/` through Sigstore, so users
-  can check with `gh attestation verify` that an image came from this
-  workflow at the tagged commit.
+  can check with `gh attestation verify` that an image or an `anastroctl`
+  archive came from this workflow at the tagged commit.
 
 The checker accepts exactly this file, compared against
 `RELEASE_WORKFLOW_POLICY`: every job, step, key, input, and value has to match,
 and anything extra fails. The relaxations it needs apply only to
 `.github/workflows/release.yml`, and some only to specific jobs or steps. The
-tag trigger, the `release` environment, the `ubuntu-24.04-arm` runner, the
-`publish` permissions, the two secret expressions, `${{ github.token }}`, the
-four release actions (`cachix/install-nix-action`, `actions/upload-artifact`,
-`actions/download-artifact`, `actions/attest-build-provenance`), and the four
-release scripts are all rejected in any other workflow. Outside those two
+tag trigger, the `release` environment, the `ubuntu-24.04-arm` and `macos-15`
+runners, the `publish` permissions, the two secret expressions,
+`${{ github.token }}`, the four release actions (`cachix/install-nix-action`,
+`actions/upload-artifact`, `actions/download-artifact`,
+`actions/attest-build-provenance`), and the five release scripts are all
+rejected in any other workflow. Within `release.yml`, `macos-15` is accepted
+only on `ctl-macos`, and `ubuntu-24.04-arm` only on `image-aarch64` and
+`ctl-aarch64-linux`. Outside those two
 approved `env` entries, the checker rejects any expression or `if:` condition
 that mentions `secrets` or `token`, in every workflow.
 

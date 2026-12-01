@@ -51,8 +51,51 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  ctl-x86_64-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ./scripts/release-ctl.sh x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctl-x86_64-linux
+          path: dist/
+          if-no-files-found: error
+
+  ctl-aarch64-linux:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ./scripts/release-ctl.sh aarch64-unknown-linux-musl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctl-aarch64-linux
+          path: dist/
+          if-no-files-found: error
+
+  ctl-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ./scripts/release-ctl.sh aarch64-apple-darwin
+      - run: ./scripts/release-ctl.sh x86_64-apple-darwin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctl-macos
+          path: dist/
+          if-no-files-found: error
+
   publish:
-    needs: [image-x86_64, image-aarch64]
+    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux, ctl-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -4968,6 +4968,12 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   RELEASE_PUBLISH_RUN = "      - run: ./scripts/release-publish.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
   RELEASE_SIGNING_ENV = "        env:\n          SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n" \
                         "          SECUREBOOT_PCR_KEY: ${{ secrets.SECUREBOOT_PCR_KEY }}\n"
+  RELEASE_PUBLISH_NEEDS = "    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux, ctl-macos]\n"
+  RELEASE_CTL_LINUX_JOB = "  ctl-x86_64-linux:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n"
+  RELEASE_CTL_MACOS_JOB = "  ctl-macos:\n    runs-on: macos-15\n    timeout-minutes: 60\n"
+  RELEASE_CTL_LINUX_BUILD = "      - run: ./scripts/release-ctl.sh x86_64-unknown-linux-musl\n"
+  RELEASE_CTL_MACOS_BUILDS = "      - run: ./scripts/release-ctl.sh aarch64-apple-darwin\n" \
+                             "      - run: ./scripts/release-ctl.sh x86_64-apple-darwin\n"
 
   def test_committed_release_workflow_passes
     assert_empty check_release(release_workflow)
@@ -5031,7 +5037,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       "extra job key" => ["  publish:\n", "  publish:\n    continue-on-error: true\n"],
       "extra step key" => [RELEASE_X86_BUILD, RELEASE_X86_BUILD + "        working-directory: .\n"],
       "swapped artifact" => ["          name: image-x86_64\n", "          name: image-aarch64\n"],
-      "missing needs" => ["    needs: [image-x86_64, image-aarch64]\n", ""],
+      "missing needs" => [RELEASE_PUBLISH_NEEDS, ""],
+      "publish skips a ctl job" => [RELEASE_PUBLISH_NEEDS, "    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux]\n"],
       "renamed workflow" => ["name: release\n", "name: release images\n"]
     }
     cases.each do |label, (original, replacement)|
@@ -5042,6 +5049,49 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     extra_job = release_workflow + "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: ./scripts/release-runner-setup.sh\n"
     assert_error check_release(extra_job), "release.yml must match the reviewed release workflow exactly"
+  end
+
+  def test_release_ctl_jobs_must_match_the_reviewed_shape_exactly
+    cases = {
+      "missing mac target" => [RELEASE_CTL_MACOS_BUILDS, "      - run: ./scripts/release-ctl.sh aarch64-apple-darwin\n"],
+      "reordered mac targets" => [RELEASE_CTL_MACOS_BUILDS, RELEASE_CTL_MACOS_BUILDS.lines.reverse.join],
+      "mac target on linux job" => [RELEASE_CTL_LINUX_BUILD, "      - run: ./scripts/release-ctl.sh x86_64-apple-darwin\n"],
+      "extra ctl step" => [RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + "      - run: ./scripts/release-runner-setup.sh\n"],
+      "extra ctl step key" => [RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + "        working-directory: .\n"],
+      "ctl needs" => [RELEASE_CTL_LINUX_JOB, RELEASE_CTL_LINUX_JOB + "    needs: [image-x86_64]\n"],
+      "ctl timeout" => [RELEASE_CTL_MACOS_JOB, RELEASE_CTL_MACOS_JOB.sub("60", "360")],
+      "swapped ctl artifact" => ["          name: ctl-x86_64-linux\n", "          name: ctl-macos\n"],
+      "image artifact on ctl job" => ["          name: ctl-macos\n", "          name: image-aarch64\n"],
+      "ctl checkout credentials" => [
+        RELEASE_CTL_LINUX_JOB + "    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n        with:\n          persist-credentials: false\n",
+        RELEASE_CTL_LINUX_JOB + "    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
+      ],
+      "renamed ctl job" => ["  ctl-macos:\n", "  ctl-darwin:\n"]
+    }
+    cases.each do |label, (original, replacement)|
+      errors = check_release(mutate_release(original, replacement))
+      assert errors.any? { |error| error.include?("release.yml must match the reviewed release workflow exactly") },
+             "#{label}:\n#{errors.join("\n")}"
+    end
+  end
+
+  def test_release_ctl_jobs_cannot_use_environments_secrets_or_write_permissions
+    environment = mutate_release(RELEASE_CTL_LINUX_JOB, RELEASE_CTL_LINUX_JOB + "    environment: release\n")
+    assert_error check_release(environment),
+                 'job "ctl-x86_64-linux" environment is allowed only as environment: release on the image-x86_64 and image-aarch64 jobs'
+
+    [
+      [RELEASE_CTL_LINUX_BUILD, RELEASE_CTL_LINUX_BUILD + RELEASE_SIGNING_ENV],
+      [RELEASE_CTL_LINUX_BUILD, "#{RELEASE_CTL_LINUX_BUILD}        env:\n          GH_TOKEN: ${{ github.token }}\n"],
+      [RELEASE_CTL_MACOS_JOB, "#{RELEASE_CTL_MACOS_JOB}    env:\n      SECUREBOOT_DB_KEY: ${{ secrets.SECUREBOOT_DB_KEY }}\n"]
+    ].each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert errors.any? { |error| error.include?("must not use expressions") }, "#{replacement}:\n#{errors.join("\n")}"
+      assert_error errors, "expression references secrets or a token outside the approved release signing and publish steps"
+    end
+
+    permissions = mutate_release(RELEASE_CTL_MACOS_JOB, RELEASE_CTL_MACOS_JOB + RELEASE_PUBLISH_PERMISSIONS)
+    assert_error check_release(permissions), 'job "ctl-macos" permission contents: write exceeds top-level contents: read'
   end
 
   def test_release_environment_is_limited_to_release_image_jobs
@@ -5183,6 +5233,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_release_action_inputs_are_exact
     cases = [
       ["          name: image-x86_64\n", "          name: image-other\n", "actions/upload-artifact must set exactly"],
+      ["          name: ctl-macos\n", "          name: ctl-windows\n", "actions/upload-artifact must set exactly"],
       ["          path: dist/\n          if", "          path: .\n          if", "actions/upload-artifact must set exactly"],
       ["if-no-files-found: error\n", "if-no-files-found: warn\n", "actions/upload-artifact must set exactly"],
       ["if-no-files-found: error\n", "if-no-files-found: error\n          retention-days: 90\n", 'actions/upload-artifact input "retention-days" is not allowed'],
@@ -5215,7 +5266,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh riscv64\n"],
       [RELEASE_X86_BUILD, "      - run: cargo test --workspace\n"],
       [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh x86_64 --debug\n"],
-      [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh x86_64 && ./scripts/release-publish.sh\n"]
+      [RELEASE_X86_BUILD, "      - run: ./scripts/release-build.sh x86_64 && ./scripts/release-publish.sh\n"],
+      [RELEASE_CTL_LINUX_BUILD, "      - run: ./scripts/release-ctl.sh x86_64-unknown-linux-gnu\n"],
+      [RELEASE_CTL_LINUX_BUILD, "      - run: ./scripts/release-ctl.sh x86_64-unknown-linux-musl --debug\n"],
+      [RELEASE_CTL_LINUX_BUILD, "      - run: ./scripts/release-ctl.sh\n"],
+      [RELEASE_CTL_LINUX_BUILD, "      - run: sudo apt-get install -y musl-tools\n"]
     ].each do |original, replacement|
       errors = check_release(mutate_release(original, replacement))
       assert_error errors, "cannot safely interpret run command"
@@ -5227,11 +5282,28 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     [
       ["  image-x86_64:\n    runs-on: ubuntu-24.04\n", "  image-x86_64:\n    runs-on: ubuntu-24.04-arm\n"],
-      ["  publish:\n    needs: [image-x86_64, image-aarch64]\n    runs-on: ubuntu-24.04\n",
-       "  publish:\n    needs: [image-x86_64, image-aarch64]\n    runs-on: ubuntu-24.04-arm\n"]
+      ["  publish:\n#{RELEASE_PUBLISH_NEEDS}    runs-on: ubuntu-24.04\n",
+       "  publish:\n#{RELEASE_PUBLISH_NEEDS}    runs-on: ubuntu-24.04-arm\n"],
+      [RELEASE_CTL_LINUX_JOB, RELEASE_CTL_LINUX_JOB.sub("ubuntu-24.04", "ubuntu-24.04-arm")],
+      [RELEASE_CTL_MACOS_JOB, RELEASE_CTL_MACOS_JOB.sub("macos-15", "ubuntu-24.04-arm")]
     ].each do |original, replacement|
       errors = check_release(mutate_release(original, replacement))
       assert_error errors, 'runner OS cannot be determined from runs-on "ubuntu-24.04-arm"'
+    end
+  end
+
+  def test_macos_15_runner_is_limited_to_the_release_ctl_macos_job
+    assert_error check(workflow_with_run(runs_on: "macos-15")), 'runner OS cannot be determined from runs-on "macos-15"'
+    assert_error check_ci(workflow_with_run(runs_on: "macos-15")), 'runner OS cannot be determined from runs-on "macos-15"'
+
+    [
+      ["  image-x86_64:\n    runs-on: ubuntu-24.04\n", "  image-x86_64:\n    runs-on: macos-15\n"],
+      ["  publish:\n#{RELEASE_PUBLISH_NEEDS}    runs-on: ubuntu-24.04\n",
+       "  publish:\n#{RELEASE_PUBLISH_NEEDS}    runs-on: macos-15\n"],
+      [RELEASE_CTL_LINUX_JOB, RELEASE_CTL_LINUX_JOB.sub("ubuntu-24.04", "macos-15")]
+    ].each do |original, replacement|
+      errors = check_release(mutate_release(original, replacement))
+      assert_error errors, 'runner OS cannot be determined from runs-on "macos-15"'
     end
   end
 
