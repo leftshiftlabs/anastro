@@ -102,8 +102,30 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  desktop-macos:
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ./scripts/release-desktop.sh
+      - run: ./scripts/release-desktop-sign.sh
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos
+          path: dist/
+          if-no-files-found: error
+
   publish:
-    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux, ctl-macos]
+    needs: [image-x86_64, image-aarch64, ctl-x86_64-linux, ctl-aarch64-linux, ctl-macos, desktop-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
