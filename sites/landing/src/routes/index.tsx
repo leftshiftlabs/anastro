@@ -256,9 +256,9 @@ function Home() {
                     Capability
                   </th>
                   <th className="px-4 py-4 font-medium" scope="col">
-                    <span className="block text-ink">Local harnesses</span>
+                    <span className="block text-ink">Local orchestrators</span>
                     <span className="mt-0.5 block text-xs font-normal text-muted">
-                      T3 Code, CLI agents
+                      T3 Code, Orca, Conductor
                     </span>
                   </th>
                   <th className="px-4 py-4 font-medium" scope="col">
