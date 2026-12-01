@@ -412,6 +412,8 @@ class RunCommandScanner
     %w[./scripts/release-ctl.sh aarch64-apple-darwin],
     %w[./scripts/release-ctl.sh x86_64-apple-darwin],
     %w[./scripts/release-ctl-sign.sh],
+    %w[./scripts/release-desktop.sh],
+    %w[./scripts/release-desktop-sign.sh],
     %w[./scripts/release-publish.sh]
   ].map(&:freeze).freeze
   APPROVED_WORKFLOW_PROGRAMS = (
@@ -1609,7 +1611,7 @@ class WorkflowSecurityChecker
       step_keys: %w[uses with].freeze,
       inputs: {
         "name" => ActionInputPolicy.new(
-          literal_values: %w[image-x86_64 image-aarch64 ctl-x86_64-linux ctl-aarch64-linux ctl-macos].freeze,
+          literal_values: %w[image-x86_64 image-aarch64 ctl-x86_64-linux ctl-aarch64-linux ctl-macos desktop-macos].freeze,
           expression_values: [].freeze
         ).freeze,
         "path" => ActionInputPolicy.new(
@@ -1729,7 +1731,8 @@ class WorkflowSecurityChecker
     "image-aarch64" => { arch: "aarch64", runner: "ubuntu-24.04-arm" }.freeze
   }.freeze
   # The anastroctl jobs hold no write permissions. Only ctl-macos binds to the
-  # release environment, for the Developer ID signing step.
+  # release environment, for the Developer ID signing step. desktop-macos
+  # builds the desktop app and signs it the same way.
   RELEASE_CTL_JOBS = {
     "ctl-x86_64-linux" => { runner: "ubuntu-24.04", targets: %w[x86_64-unknown-linux-musl].freeze }.freeze,
     "ctl-aarch64-linux" => { runner: "ubuntu-24.04-arm", targets: %w[aarch64-unknown-linux-musl].freeze }.freeze,
@@ -1747,14 +1750,21 @@ class WorkflowSecurityChecker
     "SECUREBOOT_PCR_KEY" => "${{ secrets.SECUREBOOT_PCR_KEY }}"
   }.freeze
   RELEASE_CTL_SIGN_JOB = "ctl-macos"
-  RELEASE_CTL_SIGNING_ENVIRONMENT = %w[
+  RELEASE_DESKTOP_JOB = "desktop-macos"
+  RELEASE_DESKTOP_RUNNER = "macos-15"
+  RELEASE_MACOS_SIGNING_ENVIRONMENT = %w[
     APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD
     APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
   ].to_h { |name| [name, "${{ secrets.#{name} }}"] }.freeze
   RELEASE_CTL_SIGN_STEP_POLICY = {
     "run" => "./scripts/release-ctl-sign.sh",
-    "env" => RELEASE_CTL_SIGNING_ENVIRONMENT
+    "env" => RELEASE_MACOS_SIGNING_ENVIRONMENT
   }.freeze
+  RELEASE_DESKTOP_SIGN_STEP_POLICY = {
+    "run" => "./scripts/release-desktop-sign.sh",
+    "env" => RELEASE_MACOS_SIGNING_ENVIRONMENT
+  }.freeze
+  RELEASE_SIGNING_JOBS = [*RELEASE_IMAGE_JOBS.keys, RELEASE_CTL_SIGN_JOB, RELEASE_DESKTOP_JOB].freeze
   RELEASE_PUBLISH_STEP_POLICY = {
     "run" => "./scripts/release-publish.sh",
     "env" => { "GH_TOKEN" => "${{ github.token }}" }.freeze
@@ -1819,8 +1829,22 @@ class WorkflowSecurityChecker
       RELEASE_CTL_JOBS.to_h do |job, settings|
         [job, release_ctl_job_policy(job, settings.fetch(:runner), settings.fetch(:targets))]
       end,
+      RELEASE_DESKTOP_JOB => {
+        "runs-on" => RELEASE_DESKTOP_RUNNER,
+        "environment" => RELEASE_ENVIRONMENT,
+        "timeout-minutes" => "120",
+        "steps" => [
+          release_action_step_policy("actions/checkout", { "persist-credentials" => "false" }),
+          { "run" => "./scripts/release-desktop.sh" }.freeze,
+          RELEASE_DESKTOP_SIGN_STEP_POLICY,
+          release_action_step_policy(
+            "actions/upload-artifact",
+            { "name" => RELEASE_DESKTOP_JOB, "path" => "dist/", "if-no-files-found" => "error" }
+          )
+        ].freeze
+      }.freeze,
       RELEASE_PUBLISH_JOB => {
-        "needs" => (RELEASE_IMAGE_JOBS.keys + RELEASE_CTL_JOBS.keys).freeze,
+        "needs" => (RELEASE_IMAGE_JOBS.keys + RELEASE_CTL_JOBS.keys + [RELEASE_DESKTOP_JOB]).freeze,
         "runs-on" => "ubuntu-24.04",
         "permissions" => RELEASE_PUBLISH_PERMISSIONS,
         "steps" => [
@@ -2546,6 +2570,8 @@ class WorkflowSecurityChecker
   def release_job_runner(parsed, job_key)
     return unless parsed.label == RELEASE_WORKFLOW
 
+    return RELEASE_DESKTOP_RUNNER if job_key.value == RELEASE_DESKTOP_JOB
+
     (RELEASE_IMAGE_JOBS[job_key.value] || RELEASE_CTL_JOBS[job_key.value])&.fetch(:runner)
   end
 
@@ -2556,21 +2582,20 @@ class WorkflowSecurityChecker
   end
 
   # Deployment environments expose environment secrets to a job. Only the
-  # release image jobs and ctl-macos may bind to one, and only to the
-  # protected release environment.
+  # release image jobs, ctl-macos, and desktop-macos may bind to one, and only
+  # to the protected release environment.
   def check_job_environment(parsed, job_key, job)
     environment = mapping_value(job, "environment")
     return unless environment
 
-    signing_job = release_image_job(parsed, job_key) ||
-                  (parsed.label == RELEASE_WORKFLOW && job_key.value == RELEASE_CTL_SIGN_JOB)
+    signing_job = parsed.label == RELEASE_WORKFLOW && RELEASE_SIGNING_JOBS.include?(job_key.value)
     return if signing_job && yaml_node_matches_policy?(environment, RELEASE_ENVIRONMENT)
 
     add_node_error(
       parsed,
       environment,
       "job #{job_key.value.inspect} environment is allowed only as environment: #{RELEASE_ENVIRONMENT} " \
-      "on the #{RELEASE_IMAGE_JOBS.keys.join(', ')} and #{RELEASE_CTL_SIGN_JOB} jobs of #{RELEASE_WORKFLOW}"
+      "on the #{RELEASE_SIGNING_JOBS[0...-1].join(', ')} and #{RELEASE_SIGNING_JOBS.last} jobs of #{RELEASE_WORKFLOW}"
     )
   end
 
@@ -2582,7 +2607,10 @@ class WorkflowSecurityChecker
       return RELEASE_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
     end
     if job_key.value == RELEASE_CTL_SIGN_JOB && yaml_node_matches_policy?(step, RELEASE_CTL_SIGN_STEP_POLICY)
-      return RELEASE_CTL_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
+      return RELEASE_MACOS_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
+    end
+    if job_key.value == RELEASE_DESKTOP_JOB && yaml_node_matches_policy?(step, RELEASE_DESKTOP_SIGN_STEP_POLICY)
+      return RELEASE_MACOS_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
     end
     if job_key.value == RELEASE_PUBLISH_JOB && yaml_node_matches_policy?(step, RELEASE_PUBLISH_STEP_POLICY)
       return RELEASE_PUBLISH_STEP_POLICY.fetch("env").transform_values { |value| [value] }

@@ -6,8 +6,20 @@ sidebar:
 ---
 
 Anastro's native apps wrap the web UI for macOS, Linux, Windows, and iPhone, connecting directly to
-your cluster over iroh using an enrolled device key—no public HTTPS endpoint needed. There are no
-prebuilt downloads yet; build them from source.
+your cluster over iroh using an enrolled device key—no public HTTPS endpoint needed.
+
+## Install the desktop app on macOS
+
+Each release publishes a signed and notarized universal (Apple silicon and Intel) app for macOS 13 or
+later. Install it with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask leftshiftlabs/leftshiftlabs/anastro-desktop
+```
+
+Or download `anastro-desktop-<version>-universal-apple-darwin.dmg` from the
+[latest release](https://github.com/leftshiftlabs/anastro/releases/latest) and drag **Anastro** to
+**Applications**. Linux, Windows, and iPhone builds aren't published yet; build them from source.
 
 ## Run or build the desktop app
 

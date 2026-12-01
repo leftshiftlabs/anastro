@@ -78,8 +78,9 @@ in the spec.
 
 ## Apps and tooling
 
-- **No prebuilt desktop or iPhone downloads.** Build from source (iOS requires Xcode and your own
-  Apple Developer signing).
+- **No prebuilt Linux, Windows, or iPhone apps.** Releases publish only the macOS desktop app
+  ([Install it](/using/apps/#install-the-desktop-app-on-macos)). Build the others from source (iOS
+  requires Xcode and your own Apple Developer signing).
 - **`anastroctl api` supports `GET` only.** Use specific subcommands for mutations; a general local
   HTTP proxy (`anastroctl proxy`) is planned.
 - **No CI OIDC workload identity yet.** Store an API key in `ANASTRO_KEY` for CI jobs.
