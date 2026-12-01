@@ -27,7 +27,7 @@ const layers: { title: string; points: string[] }[] = [
     title: "Configuration",
     points: [
       "A node takes a config only if it's signed by an operator key its current config trusts, and refuses one issued before the one it runs.",
-      "Upgrades require your operator key's signature too. For published releases, anastroctl verifies the project's signature on the release manifest and signs it with your operator key; nodes verify both signatures and every file's hash against the keys baked into their image. Neither the project nor releases.anastro.dev can push or alter a release on your cluster.",
+      "Upgrades require your operator key's signature too. For published releases, anastroctl verifies the project's signature on the release manifest and signs it with your operator key; nodes accept only a manifest your operator key signed, check every file's hash against it, and check the image's Secure Boot signatures against the keys baked into their own image. Neither the project nor releases.anastro.dev can push or alter a release on your cluster.",
       "Secret values never appear in config: they're references into an age-encrypted bundle, unsealed on the nodes at boot.",
     ],
   },
