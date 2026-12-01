@@ -464,7 +464,7 @@ function Home() {
               </p>
             </div>
             <code className="block max-w-full overflow-x-auto rounded-md border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
-              anastroctl cluster upgrade --release v0.0.1
+              anastroctl cluster upgrade --release v0.0.2
             </code>
           </div>
 

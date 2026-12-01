@@ -51,16 +51,16 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    cargo install --path crates/anastroctl
    ```
 
-2. Download the installer ISO for your node's architecture—[x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/anastro-0.0.1-aarch64.iso)—or get it from the
+2. Download the installer ISO for your node's architecture—[x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.2/anastro-0.0.2-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.2/anastro-0.0.2-aarch64.iso)—or get it from the
    [latest release](https://github.com/leftshiftlabs/anastro/releases/latest) with the GitHub CLI,
    and check it was built by the release workflow:
 
    ```sh
-   gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
-   gh attestation verify anastro-0.0.1-x86_64.iso --repo leftshiftlabs/anastro
+   gh release download v0.0.2 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
+   gh attestation verify anastro-0.0.2-x86_64.iso --repo leftshiftlabs/anastro
    ```
 
-   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.0.1-x86_64.iso
+   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.0.2-x86_64.iso
    of=/dev/sdX bs=4M conv=fsync`). It's signed with the Anastro project's Secure Boot keys: put the
    node's firmware in Secure Boot setup mode and pick the enroll entry in the boot menu the first
    time (VMs in setup mode enroll on their own). To use your own keys instead, follow
@@ -130,9 +130,9 @@ identity is the only key that can decrypt `secrets.age`.
    [[node.network.interfaces]]
    match     = { mac = "bc:24:11:00:00:01" }
    dhcp      = false
-   addresses = ["10.10.0.11/24"]
-   gateway   = "10.10.0.1"
-   dns       = ["10.10.0.1"]
+   addresses = ["10.10.0.21/24"]
+   gateway   = "10.10.0.2"
+   dns       = ["10.10.0.2"]
    ```
 
 4. Push the first config. The node installs itself to `install_disk`, seals its `/var` encryption
@@ -158,7 +158,7 @@ network until they're installed.
 
    [contexts.test]
    nodes = [
-     { name = "node1", node_id = "<endpoint id>", addrs = ["10.10.0.11:7444"] },
+     { name = "node1", node_id = "<endpoint id>", addrs = ["10.10.0.21:7444"] },
    ]
    ```
 
