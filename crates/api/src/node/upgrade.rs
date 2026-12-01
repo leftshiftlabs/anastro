@@ -4041,7 +4041,7 @@ mod tests {
              set -eu\n\
              definitions=${1#--definitions=}\n\
              printf started > \"$definitions/started\"\n\
-             (sleep 1; printf escaped > \"$definitions/helper-escaped\") &\n\
+             (sleep 4; printf escaped > \"$definitions/helper-escaped\") &\n\
              wait\n",
         )
         .unwrap();
@@ -4054,7 +4054,8 @@ mod tests {
             &staging_limits(),
             Path::new("/dev/fake-disk"),
             version().as_str(),
-            UpgradeDeadline::after(Duration::from_millis(500)),
+            // Room for staging on a slow machine; the helper outlives it.
+            UpgradeDeadline::after(Duration::from_secs(3)),
         )
         .await;
 
@@ -4071,7 +4072,7 @@ mod tests {
         assert!(!release_path.exists());
         let staging_root = root.join(SYSUPDATE_STAGING_ROOT);
         assert_eq!(std::fs::read_dir(staging_root).unwrap().count(), 0);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tokio::time::sleep(Duration::from_millis(4100)).await;
         assert!(!layout.run_dir.join("sysupdate.d/helper-escaped").exists());
         temp.cleanup().unwrap();
     }
