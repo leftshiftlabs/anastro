@@ -399,13 +399,18 @@ class RunCommandScanner
     %w[git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts]
   ].map(&:freeze).freeze
   # The release workflow runs only these commands, and no other workflow may
-  # run them. The scripts build, sign, and publish release images.
+  # run them. The scripts build, sign, and publish release images and build
+  # the anastroctl binaries.
   RELEASE_WORKFLOW_COMMANDS = [
     %w[./scripts/release-runner-setup.sh],
     %w[./scripts/release-build.sh x86_64],
     %w[./scripts/release-build.sh aarch64],
     %w[./scripts/release-sign.sh x86_64],
     %w[./scripts/release-sign.sh aarch64],
+    %w[./scripts/release-ctl.sh x86_64-unknown-linux-musl],
+    %w[./scripts/release-ctl.sh aarch64-unknown-linux-musl],
+    %w[./scripts/release-ctl.sh aarch64-apple-darwin],
+    %w[./scripts/release-ctl.sh x86_64-apple-darwin],
     %w[./scripts/release-publish.sh]
   ].map(&:freeze).freeze
   APPROVED_WORKFLOW_PROGRAMS = (
@@ -1603,7 +1608,7 @@ class WorkflowSecurityChecker
       step_keys: %w[uses with].freeze,
       inputs: {
         "name" => ActionInputPolicy.new(
-          literal_values: %w[image-x86_64 image-aarch64].freeze,
+          literal_values: %w[image-x86_64 image-aarch64 ctl-x86_64-linux ctl-aarch64-linux ctl-macos].freeze,
           expression_values: [].freeze
         ).freeze,
         "path" => ActionInputPolicy.new(
@@ -1722,7 +1727,13 @@ class WorkflowSecurityChecker
     "image-x86_64" => { arch: "x86_64", runner: "ubuntu-24.04" }.freeze,
     "image-aarch64" => { arch: "aarch64", runner: "ubuntu-24.04-arm" }.freeze
   }.freeze
-  RELEASE_ONLY_RUNNER_OS = { "ubuntu-24.04-arm" => "linux" }.freeze
+  # The anastroctl jobs hold no environment, secrets, or write permissions.
+  RELEASE_CTL_JOBS = {
+    "ctl-x86_64-linux" => { runner: "ubuntu-24.04", targets: %w[x86_64-unknown-linux-musl].freeze }.freeze,
+    "ctl-aarch64-linux" => { runner: "ubuntu-24.04-arm", targets: %w[aarch64-unknown-linux-musl].freeze }.freeze,
+    "ctl-macos" => { runner: "macos-15", targets: %w[aarch64-apple-darwin x86_64-apple-darwin].freeze }.freeze
+  }.freeze
+  RELEASE_ONLY_RUNNER_OS = { "ubuntu-24.04-arm" => "linux", "macos-15" => "macos" }.freeze
   RELEASE_PUBLISH_JOB = "publish"
   RELEASE_PUBLISH_PERMISSIONS = {
     "contents" => "write",
@@ -1767,6 +1778,21 @@ class WorkflowSecurityChecker
     }.freeze
   end
 
+  def self.release_ctl_job_policy(job, runner, targets)
+    {
+      "runs-on" => runner,
+      "timeout-minutes" => "60",
+      "steps" => [
+        release_action_step_policy("actions/checkout", { "persist-credentials" => "false" }),
+        *targets.map { |target| { "run" => "./scripts/release-ctl.sh #{target}" }.freeze },
+        release_action_step_policy(
+          "actions/upload-artifact",
+          { "name" => job, "path" => "dist/", "if-no-files-found" => "error" }
+        )
+      ].freeze
+    }.freeze
+  end
+
   # The complete reviewed release workflow. Every key, step, and value must
   # match, so release.yml cannot gain jobs, steps, keys, or inputs.
   RELEASE_WORKFLOW_POLICY = {
@@ -1776,8 +1802,11 @@ class WorkflowSecurityChecker
     "jobs" => RELEASE_IMAGE_JOBS.to_h do |job, settings|
       [job, release_image_job_policy(settings.fetch(:arch), settings.fetch(:runner))]
     end.merge(
+      RELEASE_CTL_JOBS.to_h do |job, settings|
+        [job, release_ctl_job_policy(job, settings.fetch(:runner), settings.fetch(:targets))]
+      end,
       RELEASE_PUBLISH_JOB => {
-        "needs" => RELEASE_IMAGE_JOBS.keys.freeze,
+        "needs" => (RELEASE_IMAGE_JOBS.keys + RELEASE_CTL_JOBS.keys).freeze,
         "runs-on" => "ubuntu-24.04",
         "permissions" => RELEASE_PUBLISH_PERMISSIONS,
         "steps" => [
@@ -2498,6 +2527,12 @@ class WorkflowSecurityChecker
     RELEASE_IMAGE_JOBS[job_key.value]
   end
 
+  def release_job_runner(parsed, job_key)
+    return unless parsed.label == RELEASE_WORKFLOW
+
+    (RELEASE_IMAGE_JOBS[job_key.value] || RELEASE_CTL_JOBS[job_key.value])&.fetch(:runner)
+  end
+
   def release_publish_permissions?(parsed, job_key, permissions)
     parsed.label == RELEASE_WORKFLOW &&
       job_key.value == RELEASE_PUBLISH_JOB &&
@@ -2709,7 +2744,7 @@ class WorkflowSecurityChecker
       add_node_error(parsed, key, "#{location} mixes reusable-workflow key #{key.value.inspect} with an ordinary job")
     end
 
-    release_runner = release_image_job(parsed, job_key)&.fetch(:runner)
+    release_runner = release_job_runner(parsed, job_key)
     runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location, release_runner: release_runner)
     postgres_service = check_job_services(parsed, job_key, job, location)
     job_environment = read_environment(parsed, mapping_value(job, "env"), location)
@@ -3020,7 +3055,7 @@ class WorkflowSecurityChecker
 
     os = APPROVED_RUNNER_OS[runs_on.value]
     return os if os
-    # ubuntu-24.04-arm is approved only for the release image job that uses it.
+    # ubuntu-24.04-arm and macos-15 are approved only for the release jobs that use them.
     return RELEASE_ONLY_RUNNER_OS[runs_on.value] if runs_on.value == release_runner
 
     add_node_error(parsed, runs_on, "#{location} runner OS cannot be determined from runs-on #{runs_on.value.inspect}")
