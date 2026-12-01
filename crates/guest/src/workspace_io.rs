@@ -1109,6 +1109,7 @@ mod tests {
         write_file_owned(&root, "nested/secret", 0o600, "secret", Some(owner)).unwrap();
         write_file_unconditionally_owned(&root, "editor", b"first", Some(owner)).unwrap();
         std::fs::write(workspace.path().join("conditional"), b"old").unwrap();
+        let existing = std::fs::symlink_metadata(workspace.path().join("conditional")).unwrap();
         assert_eq!(
             write_file_if_hash_owned(
                 &root,
@@ -1121,10 +1122,17 @@ mod tests {
             ConditionalWrite::Written
         );
 
-        for relative in ["nested", "nested/secret", "editor", "conditional"] {
+        for relative in ["nested", "nested/secret", "editor"] {
             let metadata = std::fs::symlink_metadata(workspace.path().join(relative)).unwrap();
             assert_eq!((metadata.uid(), metadata.gid()), (owner.uid, owner.gid));
         }
+        // A replaced file keeps its owner. BSDs give a new file its directory's
+        // group, so that isn't necessarily the writer's.
+        let replaced = std::fs::symlink_metadata(workspace.path().join("conditional")).unwrap();
+        assert_eq!(
+            (replaced.uid(), replaced.gid()),
+            (existing.uid(), existing.gid())
+        );
         assert_eq!(
             std::fs::read(workspace.path().join("editor")).unwrap(),
             b"first"
