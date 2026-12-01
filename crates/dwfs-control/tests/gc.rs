@@ -228,7 +228,9 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
     upload_pack(&db, &store, &a, &[oid(1)], long_ago()).await;
     let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
     portable(&db, &store, &a, &s1).await;
-    let target = OffsetDateTime::now_utc();
+    // Postgres keeps microseconds; Linux clocks have nanoseconds.
+    let now = OffsetDateTime::now_utc();
+    let target = now.replace_microsecond(now.microsecond()).unwrap();
 
     // Written after the restore's target: in the store, not the catalog.
     let (p2, pack, _) = encode_pack(&[(oid(2), EntryKind::Block, b"two")]);
