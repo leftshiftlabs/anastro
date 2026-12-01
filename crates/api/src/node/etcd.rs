@@ -714,6 +714,7 @@ mod restart_tests {
     }
 
     async fn fake_etcd() -> (Locks, String, tokio::task::JoinHandle<()>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let state = Locks::default();
         let app = Router::new()
             .route("/health", get(|| async { Json(json!({"health": "true"})) }))
