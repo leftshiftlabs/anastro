@@ -64,7 +64,7 @@ export function Network() {
         <Key color="var(--an-ink)" thick>
           Attached for the run
         </Key>
-        <span className="sm:ml-auto">Open source (AGPL-3.0) · x86_64 &amp; aarch64</span>
+        <span className="sm:ml-auto">Open source (AGPL-3.0) · Signed ISOs for x86_64 &amp; aarch64</span>
       </figcaption>
     </figure>
   );

@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { docsUrl } from "../links";
+import { docsUrl, githubUrl } from "../links";
 
 export const Route = createFileRoute("/security")({
   component: Security,
@@ -11,7 +11,7 @@ const layers: { title: string; points: string[] }[] = [
     title: "The image",
     points: [
       "Every node boots the same read-only system, built with Nix. Its store is checked block by block with dm-verity, so a changed file reads as an error rather than running.",
-      "Production builds require your Secure Boot public keys and an external signing step. The firmware verifies the signed bootloader and kernel image; development outputs are explicitly unsigned.",
+      "Signed releases for x86_64 and aarch64 are built in CI, attested with build provenance, and signed with the project's Secure Boot keys from a protected release environment requiring maintainer approval. You can also build and sign images with your own keys using an external local signing step; development outputs are explicitly unsigned.",
       "There is no SSH daemon, no shell to log in to and no package manager.",
     ],
   },
@@ -19,15 +19,15 @@ const layers: { title: string; points: string[] }[] = [
     title: "The disk",
     points: [
       "Everything a node keeps (its key, config, secrets and database) is on a LUKS2 partition whose key is sealed by the node's TPM to its Secure Boot state.",
-      "The disk opens only on the machine that sealed it. With Secure Boot keys of your own, it opens only for an image those keys signed, and stays locked if Secure Boot is turned off.",
-      "Releases carry an epoch: once a node runs a security fix, older releases can no longer open its disk.",
+      "The disk opens only on the machine that sealed it, with Secure Boot on, for an image signed by the cluster's enrolled Secure Boot and PCR keys (either the project's release keys or your own).",
+      "Releases carry an epoch and a monotonic generation: nodes refuse downgrades, and once a node blesses a higher epoch, older releases can no longer open its disk.",
     ],
   },
   {
     title: "Configuration",
     points: [
       "A node takes a config only if it's signed by an operator key its current config trusts, and refuses one issued before the one it runs.",
-      "Releases are signed the same way, so a node upgrades only to an image you signed.",
+      "Upgrades require your operator key's signature too. For published releases, anastroctl verifies the project's signature on the release manifest and signs it with your operator key; nodes verify both signatures and every file's hash against the keys baked into their image. Neither the project nor releases.anastro.dev can push or alter a release on your cluster.",
       "Secret values never appear in config: they're references into an age-encrypted bundle, unsealed on the nodes at boot.",
     ],
   },
@@ -92,15 +92,24 @@ function Security() {
             <p className="prose-measure m-0">
               On a node that runs both the control plane and machines, a VM escape would reach the
               database and the cluster's keys. Use such nodes for trusted work and testing, and
-              dedicated workers for anything else. Release signing in CI and external key managers are still to
-              come.
+              dedicated workers for anything else. A cluster's Secure Boot keys are fixed at
+              install (in-place db key rotation/revocation and external key managers are still to
+              come).
             </p>
-            <a
-              href={`${docsUrl}/reference/security/`}
-              className="mt-4 inline-block text-agent underline underline-offset-4"
-            >
-              Read the full security model
-            </a>
+            <div className="mt-4 flex flex-wrap gap-x-6 gap-y-2">
+              <a
+                href={`${docsUrl}/reference/security/`}
+                className="text-agent underline underline-offset-4"
+              >
+                Read the full security model
+              </a>
+              <a
+                href={`${githubUrl}/security/advisories/new`}
+                className="text-agent underline underline-offset-4"
+              >
+                Report a vulnerability
+              </a>
+            </div>
           </div>
         </div>
       </section>
