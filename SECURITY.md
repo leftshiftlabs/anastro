@@ -12,8 +12,9 @@ you'd rather we didn't.
 
 ## Supported versions
 
-Anastro is early and has no prebuilt releases. Fixes land on `main`; build from the latest commit
-to pick them up.
+Anastro is early: only the latest release gets fixes. Upgrade to it with
+`anastroctl cluster upgrade --release <tag>` ([releases](https://github.com/leftshiftlabs/anastro/releases)),
+or build from the latest commit on `main` if you build your own images.
 
 ## Scope
 
