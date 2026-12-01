@@ -1899,6 +1899,8 @@ class WorkflowSecurityChecker
         check_workflow(parsed)
       elsif file.label == FUNDING_FILE
         check_funding(parsed)
+      elsif file.label == SECRET_SCANNING_FILE
+        check_secret_scanning(parsed)
       else
         local_action_path = file.is_a?(SourceFile) ? file.local_action_path : nil
         check_action_metadata(parsed, local_action_path)
@@ -3105,6 +3107,24 @@ class WorkflowSecurityChecker
 
       add_node_error(parsed, value, "FUNDING.yml #{key.value} must be a string or a list of strings")
     end
+  end
+
+  # secret_scanning.yml only lists paths secret scanning skips and nothing runs
+  # it. Hold it to that one key so it can't carry anything else.
+  SECRET_SCANNING_FILE = ".github/secret_scanning.yml"
+
+  def check_secret_scanning(parsed)
+    root = parsed.root
+    pairs = root.is_a?(Psych::Nodes::Mapping) ? mapping_pairs(root).to_a : []
+    unless pairs.length == 1 && pairs[0][0].is_a?(Psych::Nodes::Scalar) && pairs[0][0].value == "paths-ignore"
+      add_node_error(parsed, root, "secret_scanning.yml must be a mapping with only paths-ignore")
+      return
+    end
+
+    paths = pairs[0][1]
+    return if paths.is_a?(Psych::Nodes::Sequence) && paths.children.all? { |entry| entry.is_a?(Psych::Nodes::Scalar) }
+
+    add_node_error(parsed, paths, "secret_scanning.yml paths-ignore must be a list of strings")
   end
 
   def check_action_metadata(parsed, local_action_path = nil)

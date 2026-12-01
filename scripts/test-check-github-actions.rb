@@ -4725,6 +4725,32 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error elsewhere, "action runs metadata must be exactly one lowercase mapping"
   end
 
+  def test_secret_scanning_file_allows_only_paths_ignore
+    allowed = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/secret_scanning.yml", "paths-ignore:\n  - \"vendor/**\"\n")
+    end
+    assert_empty allowed
+
+    extra_key = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/secret_scanning.yml", "paths-ignore: [vendor]\nruns:\n  using: node24\n")
+    end
+    assert_error extra_key, "secret_scanning.yml must be a mapping with only paths-ignore"
+
+    nested = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/secret_scanning.yml", "paths-ignore:\n  - nested: value\n")
+    end
+    assert_error nested, "secret_scanning.yml paths-ignore must be a list of strings"
+
+    elsewhere = check_tree do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+      write_yaml(root, ".github/other/secret_scanning.yml", "paths-ignore: [vendor]\n")
+    end
+    assert_error elsewhere, "action runs metadata must be exactly one lowercase mapping"
+  end
+
   def test_repository_check_rejects_generated_local_action_metadata
     with_git_repository(workflow: workflow_with_local_action) do |root|
       write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
