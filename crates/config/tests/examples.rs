@@ -787,7 +787,7 @@ fn configs_nodes_stored_before_removals_still_load() {
     let loaded = anastro_config::from_stored(&text).unwrap();
     assert_eq!(loaded.cluster.id, cfg.cluster.id);
 
-    let dir = std::env::temp_dir().join(format!("anastro-removed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("anastro-stored-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("anastro.toml"),
