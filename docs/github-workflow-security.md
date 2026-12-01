@@ -31,8 +31,11 @@ It has six jobs:
 - `ctl-x86_64-linux`, `ctl-aarch64-linux`, and `ctl-macos` build `anastroctl`
   with `./scripts/release-ctl.sh`: statically linked against musl on
   `ubuntu-24.04` and `ubuntu-24.04-arm`, and for both macOS targets on
-  `macos-15`. They have no environment, no secrets, and no write permissions.
-  The macOS binaries are not notarized.
+  `macos-15`. They have no write permissions. The Linux jobs have no
+  environment and no secrets. `ctl-macos` binds to the `release` environment,
+  and `./scripts/release-ctl-sign.sh` signs both macOS binaries with the Left
+  Shift Logical Developer ID Application certificate and notarizes them with
+  Apple.
 - `publish` waits for all five jobs, downloads their artifacts, attests build
   provenance for them, and publishes the GitHub release.
 
@@ -43,12 +46,15 @@ Several controls stack up:
   request that adds another trigger fails `workflow-security`. Even if its
   edited copy runs, a fork pull request gets a read-only token and no secrets.
 - Protected environment. The `release` environment requires a reviewer to
-  approve each run and only accepts deployments from `v*` tags. Its secrets,
-  `SECUREBOOT_DB_KEY` and `SECUREBOOT_PCR_KEY`, are not available to any other
-  job, branch, or pull request, even if someone edits the workflow.
-- Secrets only in the sign step. The keys are passed as environment variables
-  to `./scripts/release-sign.sh` and to no other step. The build and the Nix
-  install run earlier in the job and never see them.
+  approve each run and only accepts deployments from `v*` tags. Its secrets
+  are not available to any other job, branch, or pull request, even if someone
+  edits the workflow.
+- Secrets only in the sign steps. `SECUREBOOT_DB_KEY` and `SECUREBOOT_PCR_KEY`
+  are passed as environment variables to `./scripts/release-sign.sh`, and the
+  Apple signing and notary credentials to `./scripts/release-ctl-sign.sh`, and
+  to no other step. The builds and the Nix install run earlier in their jobs
+  and never see them. `release-ctl-sign.sh` imports the certificate into a
+  temporary keychain that it deletes when it exits.
 - Write permissions only in `publish`. The workflow default stays
   `contents: read`. `publish` alone gets `contents: write` to create the
   release, plus `id-token: write` and `attestations: write` for the
@@ -64,14 +70,14 @@ The checker accepts exactly this file, compared against
 and anything extra fails. The relaxations it needs apply only to
 `.github/workflows/release.yml`, and some only to specific jobs or steps. The
 tag trigger, the `release` environment, the `ubuntu-24.04-arm` and `macos-15`
-runners, the `publish` permissions, the two secret expressions,
+runners, the `publish` permissions, the seven secret expressions,
 `${{ github.token }}`, the four release actions (`cachix/install-nix-action`,
 `actions/upload-artifact`, `actions/download-artifact`,
-`actions/attest-build-provenance`), and the five release scripts are all
+`actions/attest-build-provenance`), and the six release scripts are all
 rejected in any other workflow. Within `release.yml`, `macos-15` is accepted
 only on `ctl-macos`, and `ubuntu-24.04-arm` only on `image-aarch64` and
-`ctl-aarch64-linux`. Outside those two
-approved `env` entries, the checker rejects any expression or `if:` condition
+`ctl-aarch64-linux`. Outside the approved sign and publish
+`env` entries, the checker rejects any expression or `if:` condition
 that mentions `secrets` or `token`, in every workflow.
 
 ## The workflow checker
@@ -130,8 +136,13 @@ Environment `release`:
 
 - Required reviewer: the maintainer.
 - Deployment branches and tags: selected tags matching `v*` only.
-- Environment secrets: `SECUREBOOT_DB_KEY` and `SECUREBOOT_PCR_KEY`. Keep
-  them out of repository and organization secrets.
+- Environment secrets: `SECUREBOOT_DB_KEY` and `SECUREBOOT_PCR_KEY` for the
+  images, and for the macOS `anastroctl` binaries `APPLE_DEVELOPER_ID_P12`
+  (base64 of a `.p12` with the Developer ID Application certificate and its
+  key), `APPLE_DEVELOPER_ID_PASSWORD`, and an App Store Connect API key for
+  notarization: `APPLE_NOTARY_KEY` (the `.p8` contents), `APPLE_NOTARY_KEY_ID`,
+  and `APPLE_NOTARY_ISSUER_ID`. Keep them out of repository and organization
+  secrets.
 
 Actions settings:
 

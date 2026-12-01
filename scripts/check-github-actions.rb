@@ -411,6 +411,7 @@ class RunCommandScanner
     %w[./scripts/release-ctl.sh aarch64-unknown-linux-musl],
     %w[./scripts/release-ctl.sh aarch64-apple-darwin],
     %w[./scripts/release-ctl.sh x86_64-apple-darwin],
+    %w[./scripts/release-ctl-sign.sh],
     %w[./scripts/release-publish.sh]
   ].map(&:freeze).freeze
   APPROVED_WORKFLOW_PROGRAMS = (
@@ -1727,7 +1728,8 @@ class WorkflowSecurityChecker
     "image-x86_64" => { arch: "x86_64", runner: "ubuntu-24.04" }.freeze,
     "image-aarch64" => { arch: "aarch64", runner: "ubuntu-24.04-arm" }.freeze
   }.freeze
-  # The anastroctl jobs hold no environment, secrets, or write permissions.
+  # The anastroctl jobs hold no write permissions. Only ctl-macos binds to the
+  # release environment, for the Developer ID signing step.
   RELEASE_CTL_JOBS = {
     "ctl-x86_64-linux" => { runner: "ubuntu-24.04", targets: %w[x86_64-unknown-linux-musl].freeze }.freeze,
     "ctl-aarch64-linux" => { runner: "ubuntu-24.04-arm", targets: %w[aarch64-unknown-linux-musl].freeze }.freeze,
@@ -1743,6 +1745,15 @@ class WorkflowSecurityChecker
   RELEASE_SIGNING_ENVIRONMENT = {
     "SECUREBOOT_DB_KEY" => "${{ secrets.SECUREBOOT_DB_KEY }}",
     "SECUREBOOT_PCR_KEY" => "${{ secrets.SECUREBOOT_PCR_KEY }}"
+  }.freeze
+  RELEASE_CTL_SIGN_JOB = "ctl-macos"
+  RELEASE_CTL_SIGNING_ENVIRONMENT = %w[
+    APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD
+    APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
+  ].to_h { |name| [name, "${{ secrets.#{name} }}"] }.freeze
+  RELEASE_CTL_SIGN_STEP_POLICY = {
+    "run" => "./scripts/release-ctl-sign.sh",
+    "env" => RELEASE_CTL_SIGNING_ENVIRONMENT
   }.freeze
   RELEASE_PUBLISH_STEP_POLICY = {
     "run" => "./scripts/release-publish.sh",
@@ -1779,18 +1790,21 @@ class WorkflowSecurityChecker
   end
 
   def self.release_ctl_job_policy(job, runner, targets)
-    {
-      "runs-on" => runner,
+    signed = job == RELEASE_CTL_SIGN_JOB
+    policy = { "runs-on" => runner }
+    policy["environment"] = RELEASE_ENVIRONMENT if signed
+    policy.merge(
       "timeout-minutes" => "60",
       "steps" => [
         release_action_step_policy("actions/checkout", { "persist-credentials" => "false" }),
         *targets.map { |target| { "run" => "./scripts/release-ctl.sh #{target}" }.freeze },
+        *(signed ? [RELEASE_CTL_SIGN_STEP_POLICY] : []),
         release_action_step_policy(
           "actions/upload-artifact",
           { "name" => job, "path" => "dist/", "if-no-files-found" => "error" }
         )
       ].freeze
-    }.freeze
+    ).freeze
   end
 
   # The complete reviewed release workflow. Every key, step, and value must
@@ -2542,18 +2556,21 @@ class WorkflowSecurityChecker
   end
 
   # Deployment environments expose environment secrets to a job. Only the
-  # release image jobs may bind to one, and only to the protected release
-  # environment.
+  # release image jobs and ctl-macos may bind to one, and only to the
+  # protected release environment.
   def check_job_environment(parsed, job_key, job)
     environment = mapping_value(job, "environment")
     return unless environment
-    return if release_image_job(parsed, job_key) && yaml_node_matches_policy?(environment, RELEASE_ENVIRONMENT)
+
+    signing_job = release_image_job(parsed, job_key) ||
+                  (parsed.label == RELEASE_WORKFLOW && job_key.value == RELEASE_CTL_SIGN_JOB)
+    return if signing_job && yaml_node_matches_policy?(environment, RELEASE_ENVIRONMENT)
 
     add_node_error(
       parsed,
       environment,
       "job #{job_key.value.inspect} environment is allowed only as environment: #{RELEASE_ENVIRONMENT} " \
-      "on the #{RELEASE_IMAGE_JOBS.keys.join(' and ')} jobs of #{RELEASE_WORKFLOW}"
+      "on the #{RELEASE_IMAGE_JOBS.keys.join(', ')} and #{RELEASE_CTL_SIGN_JOB} jobs of #{RELEASE_WORKFLOW}"
     )
   end
 
@@ -2563,6 +2580,9 @@ class WorkflowSecurityChecker
     image_job = release_image_job(parsed, job_key)
     if image_job && yaml_node_matches_policy?(step, self.class.release_sign_step_policy(image_job.fetch(:arch)))
       return RELEASE_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
+    end
+    if job_key.value == RELEASE_CTL_SIGN_JOB && yaml_node_matches_policy?(step, RELEASE_CTL_SIGN_STEP_POLICY)
+      return RELEASE_CTL_SIGNING_ENVIRONMENT.transform_values { |value| [value] }
     end
     if job_key.value == RELEASE_PUBLISH_JOB && yaml_node_matches_policy?(step, RELEASE_PUBLISH_STEP_POLICY)
       return RELEASE_PUBLISH_STEP_POLICY.fetch("env").transform_values { |value| [value] }
