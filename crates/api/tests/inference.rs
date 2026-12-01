@@ -1313,13 +1313,11 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
     let chat = c.upstream("/v1/chat/completions");
     assert_eq!(chat[0].1["stream_options"]["include_usage"], true);
 
+    // Streams record usage when they finish, so rows can land out of request order.
     let usage = c.usage(3).await;
-    assert_eq!(
-        usage[0],
-        ("gpt-test".into(), 20, 4, "ok".into(), Some(thread))
-    );
-    assert_eq!(usage[1].3, "cut_off");
-    assert_eq!((usage[2].1, usage[2].2), (9, 2));
+    assert!(usage.contains(&("gpt-test".into(), 20, 4, "ok".into(), Some(thread))));
+    assert!(usage.iter().any(|u| u.0 == "cutoff" && u.3 == "cut_off"));
+    assert!(usage.iter().any(|u| (u.1, u.2) == (9, 2)));
 
     let auth = format!("Bearer {token}");
     let (status, _, models) = c
