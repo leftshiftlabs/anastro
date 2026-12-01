@@ -1,7 +1,8 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Network } from "../components/network";
+import { DownloadIso } from "../components/download-iso";
 import { ThreadDemo } from "../components/thread-demo";
-import { docsUrl, releasesUrl } from "../links";
+import { docsUrl, isoUrl } from "../links";
 
 export const Route = createFileRoute("/")({
   component: Home,
@@ -177,8 +178,8 @@ const workflows = [
 const steps: { title: string; text: string; command: string }[] = [
   {
     title: "Download the signed ISO",
-    text: "Grab the signed x86_64 or aarch64 installer ISO from GitHub Releases, verify its build provenance, and boot via BMC or USB with Secure Boot in setup mode.",
-    command: "gh release download v0.0.1 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'",
+    text: "Grab the signed x86_64 or aarch64 installer ISO, verify its build provenance, and boot via BMC or USB with Secure Boot in setup mode.",
+    command: `curl -LO ${isoUrl("x86_64")}`,
   },
   {
     title: "Initialize the config repo",
@@ -216,18 +217,13 @@ function Home() {
             isolated Linux microVMs on hardware you own. Start solo on one box from a signed
             installer ISO, then turn on HA, secrets, GitHub workflows, and org controls via git.
           </p>
-          <div className="flex flex-wrap gap-3 lg:justify-end">
+          <div className="flex flex-wrap items-start gap-3 lg:justify-end">
+            <DownloadIso />
             <a
               href={`${docsUrl}/start/quickstart/`}
-              className="rounded-lg bg-ink px-5 py-2.5 font-medium text-bg hover:opacity-90"
-            >
-              Read the quickstart
-            </a>
-            <a
-              href={releasesUrl}
               className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
             >
-              GitHub Releases
+              Read the quickstart
             </a>
           </div>
         </div>
@@ -477,13 +473,8 @@ function Home() {
               Requires x86_64 or aarch64 with UEFI and TPM 2.0. Supports S3, R2, Garage, or local
               disk storage, plus optional VFIO GPU and USB passthrough on dedicated workers.
             </p>
-            <div className="flex flex-wrap gap-3">
-              <a
-                href={releasesUrl}
-                className="rounded-lg bg-ink px-5 py-2.5 font-medium text-bg hover:opacity-90"
-              >
-                Download the ISO
-              </a>
+            <div className="flex flex-wrap items-start gap-3">
+              <DownloadIso />
               <a
                 href={`${docsUrl}/start/quickstart/`}
                 className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
