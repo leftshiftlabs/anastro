@@ -119,7 +119,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "anastro-agent-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.10.1",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-agents-client"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "reqwest",
  "serde",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-api"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-agents-client",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-api-types"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-config"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-iroh-transport",
  "authenticode",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-db"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "serde",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfs-control"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfs-engine"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes-gcm",
  "anastro-agent-proto",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfs-frontends"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-dwfs-engine",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfsd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-egress"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anyhow",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-fakehost"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-guest"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anyhow",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-hardware"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-api-types",
  "anyhow",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-hostagent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-inference"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "data-encoding",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-integrations"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-integrations",
  "anyhow",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-iroh-transport"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-keyd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-objects"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-config",
  "anastro-db",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-objstore"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-api-types",
  "anastro-config",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-scheduler"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-secretd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-api-types",
  "anastro-db",
@@ -741,14 +741,14 @@ dependencies = [
 
 [[package]]
 name = "anastro-telemetry"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "anastroctl"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "age",
  "anastro-agent-proto",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "anastrod"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-agents-client",
@@ -7808,7 +7808,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-api",
  "anastro-config",

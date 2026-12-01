@@ -24,7 +24,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-agent-proto",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/agents-client": {
         "bins": {},
@@ -40,7 +40,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-agents-client",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/anastroctl": {
         "bins": {
@@ -71,7 +71,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastroctl",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/anastrod": {
         "bins": {
@@ -109,7 +109,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastrod",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/api": {
         "bins": {},
@@ -171,7 +171,7 @@ CRATES = {
             "threads": "tests/threads.rs",
             "users": "tests/users.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/api-types": {
         "bins": {},
@@ -187,7 +187,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-api-types",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/config": {
         "bins": {},
@@ -207,7 +207,7 @@ CRATES = {
         "tests": {
             "examples": "tests/examples.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/db": {
         "bins": {},
@@ -236,7 +236,7 @@ CRATES = {
             "secrets": "tests/secrets.rs",
             "threads": "tests/threads.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/dwfs-control": {
         "bins": {},
@@ -266,7 +266,7 @@ CRATES = {
             "gc": "tests/gc.rs",
             "invariants": "tests/invariants.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/dwfs-engine": {
         "bins": {},
@@ -289,7 +289,7 @@ CRATES = {
             "transfer": "tests/transfer.rs",
             "volume": "tests/volume.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/dwfs-frontends": {
         "bins": {},
@@ -314,7 +314,7 @@ CRATES = {
         "tests": {
             "fuse": "tests/fuse.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/dwfsd": {
         "bins": {},
@@ -346,7 +346,7 @@ CRATES = {
             "fuse": "tests/fuse.rs",
             "runner": "tests/runner.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/egress": {
         "bins": {},
@@ -364,7 +364,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-egress",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/fakehost": {
         "bins": {},
@@ -389,7 +389,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-fakehost",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/guest": {
         "bins": {
@@ -419,7 +419,7 @@ CRATES = {
             "agent": "tests/agent.rs",
             "git": "tests/git.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/hardware": {
         "bins": {},
@@ -439,7 +439,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-hardware",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/hostagent": {
         "bins": {},
@@ -468,7 +468,7 @@ CRATES = {
             "egress": "tests/egress.rs",
             "kvm": "tests/kvm.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/inference": {
         "bins": {},
@@ -484,7 +484,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-inference",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/integrations": {
         "bins": {},
@@ -507,7 +507,7 @@ CRATES = {
             "mcp": "tests/mcp.rs",
             "opd": "tests/opd.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/iroh-transport": {
         "bins": {},
@@ -526,7 +526,7 @@ CRATES = {
             "agents": "tests/agents.rs",
             "roundtrip": "tests/roundtrip.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/keyd": {
         "bins": {},
@@ -553,7 +553,7 @@ CRATES = {
             "keyd": "tests/keyd.rs",
             "lease_rollout": "tests/lease_rollout.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/objects": {
         "bins": {},
@@ -578,7 +578,7 @@ CRATES = {
         "tests": {
             "gateway": "tests/gateway.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/objstore": {
         "bins": {},
@@ -599,7 +599,7 @@ CRATES = {
         "tests": {
             "objstore": "tests/objstore.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/scheduler": {
         "bins": {},
@@ -623,7 +623,7 @@ CRATES = {
         "tests": {
             "gc": "tests/gc.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/secretd": {
         "bins": {},
@@ -644,7 +644,7 @@ CRATES = {
         "tests": {
             "secretd": "tests/secretd.rs"
         },
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/telemetry": {
         "bins": {},
@@ -660,7 +660,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "anastro-telemetry",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     },
     "crates/xtask": {
         "bins": {
@@ -681,7 +681,7 @@ CRATES = {
         "license": "AGPL-3.0-or-later",
         "name": "xtask",
         "tests": {},
-        "version": "0.0.1"
+        "version": "0.0.2"
     }
 }
 

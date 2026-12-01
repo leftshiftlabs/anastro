@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-agent-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.10.1",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-api-types"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-config"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "authenticode",
  "base64 0.22.1",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-api-types",
  "anastro-iroh-transport",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfs-engine"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes-gcm",
  "anastro-agent-proto",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfs-frontends"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-dwfs-engine",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-dwfsd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "anastro-iroh-transport"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "anastroctl"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "age",
  "anastro-agent-proto",
