@@ -297,6 +297,16 @@ pub struct NodeVersion {
     /// release it runs. Absent from releases before it.
     #[serde(default)]
     pub arch: Option<String>,
+    /// The SHA-256 of the Secure Boot certificate the node's image trusts
+    /// releases to be signed with, as a release's `ANASTRO-SECURITY.json`
+    /// names it. Absent from releases before it and images without one.
+    #[serde(default)]
+    pub secure_boot_certificate_sha256: Option<String>,
+    /// The SHA-256 of the PCR public key the node's image trusts releases'
+    /// PCR policies to be signed with, as a release's `ANASTRO-SECURITY.json`
+    /// names it. Absent from releases before it and images without one.
+    #[serde(default)]
+    pub pcr_public_key_sha256: Option<String>,
 }
 
 /// Move a node to another OS image version (§9.3).

@@ -296,7 +296,7 @@ async fn upgrade(
     }))
 }
 
-fn read_image_trust(variable: &str) -> Result<Vec<u8>, ApiError> {
+pub(super) fn read_image_trust(variable: &str) -> Result<Vec<u8>, ApiError> {
     let path = std::env::var_os(variable)
         .ok_or_else(|| internal(format!("{variable} is not configured for this image")))?;
     let metadata = std::fs::symlink_metadata(&path).map_err(internal)?;

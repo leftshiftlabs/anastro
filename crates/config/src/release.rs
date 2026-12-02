@@ -980,6 +980,32 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The SHA-256 a release's `ANASTRO-SECURITY.json` names a Secure Boot
+/// certificate by (one PEM certificate): over its DER.
+pub fn secure_boot_certificate_sha256(pem: &[u8]) -> Result<String, String> {
+    let anchors = Certificate::load_pem_chain(pem)
+        .map_err(|error| format!("invalid Secure Boot certificate: {error}"))?;
+    let [anchor] = anchors.as_slice() else {
+        return Err("Secure Boot certificate file must contain exactly one certificate".into());
+    };
+    let der = anchor
+        .to_der()
+        .map_err(|error| format!("encoding Secure Boot certificate: {error}"))?;
+    Ok(hex_sha256(&der))
+}
+
+/// The SHA-256 a release's `ANASTRO-SECURITY.json` names a PCR public key
+/// (PEM) by: over its DER.
+pub fn pcr_public_key_sha256(pem: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(pem).map_err(|_| "PCR public key is not UTF-8 PEM")?;
+    let key = rsa::PublicKey::from_public_key_pem(text)
+        .map_err(|error| format!("invalid PCR public key: {error}"))?;
+    let der = key
+        .to_public_key_der()
+        .map_err(|error| format!("encoding PCR public key: {error}"))?;
+    Ok(hex_sha256(der.as_bytes()))
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
 }
@@ -988,6 +1014,25 @@ fn hex_sha256(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn trust_hashes_match_what_project_releases_name() {
+        // v0.0.1's x86_64-ANASTRO-SECURITY.json names the project's keys so.
+        assert_eq!(
+            secure_boot_certificate_sha256(include_bytes!(
+                "../../../nix/release/secureboot-public/db.crt"
+            ))
+            .unwrap(),
+            "15c992ab24224b47009cade4cb08341febb664aa19e9f95937238ed97d647fee"
+        );
+        assert_eq!(
+            pcr_public_key_sha256(include_bytes!(
+                "../../../nix/release/secureboot-public/tpm2-pcr-public-key.pem"
+            ))
+            .unwrap(),
+            "2ce55c5460d02e2d6ca085eaaf31cd8e9ce727dca7d7618044e425c8fc88b360"
+        );
+    }
 
     const UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64.efi");
     const ARM64_UKI: &[u8] = include_bytes!("../tests/signed-uki-aarch64.efi");

@@ -14,11 +14,12 @@ use anastro_api_types::{
 };
 use anastro_config::Repo;
 use anastro_config::apply::{
-    RELEASE_SECURITY_FILE, release_message, signed_message, validate_release_security,
+    RELEASE_SECURITY_FILE, ReleaseSecurity, release_message, signed_message,
+    validate_release_security,
 };
 use anastro_config::published::{
     MANIFEST_FILE, MANIFEST_SIGNATURE_FILE, MAX_MANIFEST_BYTES, MAX_MANIFEST_SIGNATURE_BYTES,
-    ProjectKey, manifest_message, parse_published_release, tag_version,
+    ProjectKey, PublishedRelease, manifest_message, parse_published_release, tag_version,
 };
 use anastro_config::release::{MAX_UKI_BYTES, ReleaseManifest, parse_release_manifest};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
@@ -1881,6 +1882,69 @@ async fn published_release_request(
     })
 }
 
+const MAX_PUBLISHED_SECURITY_BYTES: usize = 64 << 10;
+
+/// A published release's `ANASTRO-SECURITY.json`, as the checked manifest of
+/// `request` lists it: which keys the release is signed with.
+async fn published_release_security(
+    http: &reqwest::Client,
+    request: &UpgradeRequest,
+) -> anyhow::Result<ReleaseSecurity> {
+    let manifest = request.manifest.as_deref().unwrap_or_default();
+    let release = parse_published_release(manifest.as_bytes()).map_err(anyhow::Error::msg)?;
+    let file = release
+        .file(RELEASE_SECURITY_FILE)
+        .with_context(|| format!("the manifest lists no {RELEASE_SECURITY_FILE}"))?;
+    let bytes = fetch_small(http, &file.url, MAX_PUBLISHED_SECURITY_BYTES).await?;
+    listed_security(&release, &bytes)
+}
+
+/// `bytes`, the release's `ANASTRO-SECURITY.json`, if they're what its
+/// manifest lists.
+fn listed_security(release: &PublishedRelease, bytes: &[u8]) -> anyhow::Result<ReleaseSecurity> {
+    let file = release
+        .file(RELEASE_SECURITY_FILE)
+        .with_context(|| format!("the manifest lists no {RELEASE_SECURITY_FILE}"))?;
+    let (sha256, _) = sha256_bounded_reader(bytes, MAX_PUBLISHED_SECURITY_BYTES as u64)?;
+    if sha256 != file.sha256 {
+        bail!("{} doesn't match the manifest", file.url);
+    }
+    serde_json::from_slice(bytes).with_context(|| file.url.clone())
+}
+
+/// Refuse a published release a node won't take because its image trusts
+/// other keys: it was installed with its own, not from the project's ISO.
+fn takes_release(
+    node: &str,
+    running: &NodeVersion,
+    tag: &str,
+    security: &ReleaseSecurity,
+) -> anyhow::Result<()> {
+    let keys = [
+        (
+            "Secure Boot certificate",
+            &running.secure_boot_certificate_sha256,
+            &security.secure_boot_certificate_sha256,
+        ),
+        (
+            "PCR public key",
+            &running.pcr_public_key_sha256,
+            &security.pcr_public_key_sha256,
+        ),
+    ];
+    for (what, trusted, signed) in keys {
+        if trusted.as_ref().is_some_and(|trusted| trusted != signed) {
+            bail!(
+                "{node} trusts a different {what} than {tag} is signed with: it was installed with \
+                 its own Secure Boot keys, so it takes only releases signed with them (upgrade it \
+                 with --url and --version). Published releases need nodes installed from the \
+                 project's ISO"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// An operator key's signature over a project release's manifest.
 fn manifest_signature(key: &SecretKey, manifest: &[u8]) -> ReleaseSignature {
     ReleaseSignature {
@@ -1902,7 +1966,9 @@ async fn node_arch(session: &Session, node: &str, running: &NodeVersion) -> anyh
             .map(|inventory| inventory.arch)
             .with_context(|| {
                 format!(
-                    "{node} doesn't report its architecture; upgrade it with --url and --version"
+                    "{node} runs a release from before nodes reported their architecture, and \
+                     before published releases, so it was built with its own Secure Boot keys: \
+                     upgrade it with --url and --version to a release signed with them"
                 )
             })?,
     };
@@ -1955,14 +2021,19 @@ async fn upgrade_requests(
                     let request =
                         published_release_request(&http, &project, releases_url, tag, &arch, key)
                             .await?;
+                    let security = published_release_security(&http, &request)
+                        .await
+                        .with_context(|| request.url.clone())?;
                     println!(
                         "{tag} for {arch}: signed {} with {}",
                         request.url,
                         key.public()
                     );
-                    by_arch.insert(arch.clone(), serde_json::to_value(request)?);
+                    by_arch.insert(arch.clone(), (serde_json::to_value(request)?, security));
                 }
-                bodies.insert(node.name.clone(), by_arch[&arch].clone());
+                let (body, security) = &by_arch[&arch];
+                takes_release(&node.name, &running, tag, security)?;
+                bodies.insert(node.name.clone(), body.clone());
             }
         }
     }
@@ -2264,6 +2335,8 @@ mod tests {
             boot_complete: complete,
             boot_blessed: blessed,
             arch: None,
+            secure_boot_certificate_sha256: None,
+            pcr_public_key_sha256: None,
         };
         assert!(!kept(&v(true, Some(false))));
         assert!(kept(&v(true, Some(true))));
@@ -4054,6 +4127,90 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{address}/"), task)
+    }
+
+    /// v0.0.1's `x86_64-ANASTRO-SECURITY.json`, and its manifest's listing.
+    const V0_0_1_SECURITY: &str = r#"{"format":3,"version":"0.0.1","secure_boot":true,"pcrs":[7,11],"epoch":1,"generation":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_0.0.1.efi","uki_sha256":"e63045343a3de422f06f21d9602d62701230ce3eb0807d5261aade383380fc43","architecture":"x86_64","secure_boot_certificate_sha256":"15c992ab24224b47009cade4cb08341febb664aa19e9f95937238ed97d647fee","pcr_public_key_sha256":"2ce55c5460d02e2d6ca085eaaf31cd8e9ce727dca7d7618044e425c8fc88b360"}"#;
+
+    fn v0_0_1_release() -> PublishedRelease {
+        let file = |name: &str, sha256: &str| {
+            format!(
+                r#"{{"name": "{name}", "url": "https://github.com/leftshiftlabs/anastro/releases/download/v0.0.1/x86_64-{name}", "sha256": "{sha256}", "size": 443}}"#
+            )
+        };
+        let manifest = format!(
+            r#"{{"format": 1, "tag": "v0.0.1", "version": "0.0.1", "arch": "x86_64", "files": [{}, {}]}}"#,
+            file(
+                "ANASTRO-SECURITY.json",
+                "e64943d2722d678bd11b75e71be1412b19a97841bc5c0bf4dc3dcad613eb5822"
+            ),
+            file("SHA256SUMS", &"1".repeat(64)),
+        );
+        parse_published_release(manifest.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_release_s_keys_come_from_the_security_file_its_manifest_lists() {
+        let release = v0_0_1_release();
+        let security = listed_security(&release, V0_0_1_SECURITY.as_bytes()).unwrap();
+        assert_eq!(
+            security.secure_boot_certificate_sha256,
+            "15c992ab24224b47009cade4cb08341febb664aa19e9f95937238ed97d647fee"
+        );
+        let tampered = V0_0_1_SECURITY.replace("15c992ab", "0d4612d4");
+        let error = listed_security(&release, tampered.as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("doesn't match the manifest"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_node_with_its_own_keys_is_refused_a_published_release() {
+        let security: ReleaseSecurity = serde_json::from_str(V0_0_1_SECURITY).unwrap();
+        let node = |certificate: Option<&str>, pcr: Option<&str>| NodeVersion {
+            node: "cp1".into(),
+            version: "0.0.1".into(),
+            git_sha: None,
+            boot_id: None,
+            image_version: Some("0.0.1".into()),
+            boot_complete: true,
+            boot_blessed: Some(true),
+            arch: Some("x86_64".into()),
+            secure_boot_certificate_sha256: certificate.map(Into::into),
+            pcr_public_key_sha256: pcr.map(Into::into),
+        };
+        let project_certificate =
+            "15c992ab24224b47009cade4cb08341febb664aa19e9f95937238ed97d647fee";
+        let project_pcr = "2ce55c5460d02e2d6ca085eaaf31cd8e9ce727dca7d7618044e425c8fc88b360";
+        let own = "0d4612d47a3dbda480ae2e15574c948002ea99f87e52ed4527b192cd54a8953e";
+        takes_release(
+            "cp1",
+            &node(Some(project_certificate), Some(project_pcr)),
+            "v0.0.2",
+            &security,
+        )
+        .unwrap();
+        // A node from before it reported its keys is left to refuse on its own.
+        takes_release("cp1", &node(None, None), "v0.0.2", &security).unwrap();
+        for (certificate, pcr, what) in [
+            (own, project_pcr, "Secure Boot certificate"),
+            (project_certificate, own, "PCR public key"),
+        ] {
+            let error = takes_release(
+                "cp1",
+                &node(Some(certificate), Some(pcr)),
+                "v0.0.2",
+                &security,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!("cp1 trusts a different {what} than v0.0.2")),
+                "{error}"
+            );
+            assert!(error.contains("project's ISO"), "{error}");
+        }
     }
 
     #[tokio::test]

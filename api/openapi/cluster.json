@@ -27467,6 +27467,20 @@
           "node": {
             "type": "string"
           },
+          "pcr_public_key_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 of the PCR public key the node's image trusts releases'\nPCR policies to be signed with, as a release's `ANASTRO-SECURITY.json`\nnames it. Absent from releases before it and images without one."
+          },
+          "secure_boot_certificate_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 of the Secure Boot certificate the node's image trusts\nreleases to be signed with, as a release's `ANASTRO-SECURITY.json`\nnames it. Absent from releases before it and images without one."
+          },
           "version": {
             "type": "string"
           }

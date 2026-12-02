@@ -64,7 +64,22 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
         arch: anastro_config::release::expected_architecture()
             .ok()
             .map(Into::into),
+        secure_boot_certificate_sha256: image_trust_sha256(
+            "ANASTRO_SECURE_BOOT_CERTIFICATE",
+            anastro_config::release::secure_boot_certificate_sha256,
+        ),
+        pcr_public_key_sha256: image_trust_sha256(
+            "ANASTRO_PCR_PUBLIC_KEY",
+            anastro_config::release::pcr_public_key_sha256,
+        ),
     })
+}
+
+/// A key the image trusts releases to be signed with, hashed as a release's
+/// `ANASTRO-SECURITY.json` names it.
+fn image_trust_sha256(variable: &str, hash: fn(&[u8]) -> Result<String, String>) -> Option<String> {
+    let pem = super::upgrade::read_image_trust(variable).ok()?;
+    hash(&pem).ok()
 }
 
 /// Whether this boot has reached `boot-complete.target`. A boot
