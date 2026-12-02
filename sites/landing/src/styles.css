@@ -11,6 +11,11 @@
   --color-agent: var(--an-agent);
   --color-machine: var(--an-machine);
   --color-on-agent: var(--an-on-agent);
+  --color-kelp-0: var(--kelp-0);
+  --color-kelp-25: var(--kelp-25);
+  --color-kelp-50: var(--kelp-50);
+  --color-kelp-75: var(--kelp-75);
+  --color-kelp-100: var(--kelp-100);
   --font-sans: var(--an-font);
   --font-display: var(--an-display);
   --font-mono: var(--an-mono);
@@ -18,6 +23,33 @@
 
 :root {
   color-scheme: dark;
+
+  /* Kelp forest: the landing's palette. Deep water at the top of the gradient, sunlit
+     sand at the bottom. Verdigris and lilac from the brand give way to sea teal and kelp. */
+  --kelp-0: #08130f;
+  --kelp-25: #15332f;
+  --kelp-50: #51664d;
+  --kelp-75: #a5a36e;
+  --kelp-100: #e3d7a4;
+  --gradient-kelp-forest: linear-gradient(
+    180deg,
+    var(--kelp-0) 0%,
+    var(--kelp-25) 25%,
+    var(--kelp-50) 50%,
+    var(--kelp-75) 75%,
+    var(--kelp-100) 100%
+  );
+
+  --an-bg: var(--kelp-0);
+  --an-panel: #0c1a16;
+  --an-raised: #12251f;
+  --an-ink: #ebe3c3;
+  --an-muted: #93a08f;
+  --an-rule: #1f3530;
+  --an-agent: #c9c38a;     /* kelp, lit */
+  --an-machine: #6fb3a6;   /* sea teal */
+  --an-on-agent: var(--kelp-0);
+  --an-display: var(--an-font);
 }
 
 html {
@@ -48,10 +80,59 @@ body {
 
 .display {
   font-family: var(--an-display);
-  font-weight: 700;
-  letter-spacing: -0.015em;
+  font-weight: 300;
+  letter-spacing: -0.035em;
   line-height: 1.02;
   text-wrap: balance;
+}
+
+/* Mono metadata, as on a swatch card: "25%  #15332F". */
+.meta {
+  font-family: var(--an-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  color: var(--an-muted);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--an-ink) 35%, transparent);
+  border-radius: 999px;
+  padding: 0.18rem 0.7rem;
+  font-family: var(--an-mono);
+  font-size: 0.72rem;
+  color: var(--an-ink);
+}
+
+.kelp {
+  background: var(--gradient-kelp-forest);
+}
+
+/* Fluted glass: 14px ribs, each a lens with a lit left edge and a shaded right one.
+   Sits over whatever it covers and smears it sideways. Needs a positioned element. */
+.fluted {
+  --rib: 14px;
+  isolation: isolate;
+}
+.fluted::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  backdrop-filter: blur(1.6px);
+  -webkit-backdrop-filter: blur(1.6px);
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgb(255 255 255 / 0.1) 0,
+      rgb(255 255 255 / 0.02) 1.5px,
+      transparent 4px,
+      rgb(0 0 0 / 0.06) 9px,
+      rgb(0 0 0 / 0.3) calc(var(--rib) - 0.5px),
+      rgb(255 255 255 / 0.14) var(--rib)
+    );
 }
 
 .prose-measure {

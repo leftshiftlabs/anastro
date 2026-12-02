@@ -86,7 +86,7 @@ function Security() {
           </div>
         ))}
 
-        <div className="grid gap-4 rounded-xl border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12">
+        <div className="grid gap-4 border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12">
           <h2 className="display m-0 text-xl">Where it stops today</h2>
           <div className="text-muted">
             <p className="prose-measure m-0">

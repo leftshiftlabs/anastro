@@ -53,9 +53,9 @@ export function ThreadDemo() {
 
   return (
     <figure className="m-0">
-      <div className="overflow-hidden rounded-xl border border-rule bg-panel shadow-[0_1px_0_var(--an-rule),0_24px_48px_-32px_rgb(23_35_58/0.45)]">
+      <div className="overflow-hidden border border-rule bg-panel shadow-[0_1px_0_var(--an-rule),0_24px_48px_-32px_rgb(0_0_0/0.6)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-4 py-3">
-          <span className="display text-[0.95rem]">Fix the flaky auth test</span>
+          <span className="text-[0.95rem] font-medium">Fix the flaky auth test</span>
           <span
             className="inline-flex items-center gap-2 rounded-full border border-rule px-2.5 py-0.5 font-mono text-xs text-muted"
             aria-live="polite"

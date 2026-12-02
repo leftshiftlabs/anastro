@@ -1,6 +1,6 @@
 import { HeadContent, Link, Outlet, createRootRoute } from "@tanstack/react-router";
-import mark from "@anastro/brand/mark.svg";
 import { docsUrl, githubUrl, releasesUrl } from "../links";
+import { Mark, Swatches } from "../components/kelp";
 
 export const Route = createRootRoute({
   component: Root,
@@ -14,8 +14,8 @@ function Root() {
       <HeadContent />
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6 px-5 py-5 sm:px-8">
         <Link to="/" className="flex items-center gap-2.5 rounded-md">
-          <img src={mark} alt="" width={28} height={28} />
-          <span className="display text-lg">Anastro</span>
+          <Mark size={28} />
+          <span className="display text-xl">Anastro</span>
         </Link>
         <nav className="-mr-2 flex items-center text-[0.95rem] text-muted sm:gap-1">
           <a className="rounded-md px-2 py-1.5 hover:text-ink sm:px-3" href={docsUrl}>
@@ -37,9 +37,10 @@ function Root() {
         <Outlet />
       </main>
       <footer className="border-t border-rule">
+        <Swatches />
         <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-sm text-muted sm:px-8">
           <span className="flex items-center gap-2">
-            <img src={mark} alt="" width={20} height={20} />
+            <Mark size={20} />
             Anastro is open source under the AGPL-3.0 license.
           </span>
           <span className="flex flex-wrap gap-5">

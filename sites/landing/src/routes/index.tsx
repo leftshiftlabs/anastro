@@ -1,5 +1,6 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { Network } from "../components/network";
+import { Network, NetworkKey } from "../components/network";
+import { KelpCard, SectionMark } from "../components/kelp";
 import { DownloadIso } from "../components/download-iso";
 import { ThreadDemo } from "../components/thread-demo";
 import { docsUrl, isoUrl } from "../links";
@@ -201,39 +202,47 @@ const steps: { title: string; text: string; command: string }[] = [
 function Home() {
   return (
     <>
-      <section className="mx-auto flex max-w-6xl flex-col px-5 pt-6 pb-8 sm:px-8 lg:pt-10 lg:pb-10">
-        <p className="m-0 font-mono text-xs tracking-wide text-agent uppercase">
-          Open-source appliance OS for coding agents
-        </p>
-        <h1
-          className="display m-0 mt-3 max-w-[18ch]"
-          style={{ fontSize: "clamp(2.5rem, min(6vw, 8.5svh), 4.75rem)" }}
-        >
-          Own your agent software factory.
-        </h1>
-        <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
-          <p className="prose-measure m-0 text-lg text-muted">
-            An immutable, git-driven OS combining a multi-provider thread control plane with
-            isolated Linux microVMs on hardware you own. Start solo on one box from a signed
-            installer ISO, then turn on HA, secrets, GitHub workflows, and org controls via git.
-          </p>
-          <div className="flex flex-wrap items-start gap-3 lg:justify-end">
-            <DownloadIso />
-            <a
-              href={`${docsUrl}/start/quickstart/`}
-              className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
+      <section className="mx-auto max-w-6xl px-5 pt-6 pb-10 sm:px-8 lg:pt-10">
+        <div className="grid gap-10 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:items-stretch">
+          <div className="flex flex-col">
+            <SectionMark n={1} tag="open-source appliance OS" />
+            <h1
+              className="display m-0 max-w-[16ch]"
+              style={{ fontSize: "clamp(2.75rem, min(6.4vw, 9svh), 5.25rem)" }}
             >
-              Read the quickstart
-            </a>
+              Own your agent software factory.
+            </h1>
+            <p className="prose-measure m-0 mt-7 text-lg text-muted">
+              An immutable, git-driven OS combining a multi-provider thread control plane with
+              isolated Linux microVMs on hardware you own. Start solo on one box from a signed
+              installer ISO, then turn on HA, secrets, GitHub workflows, and org controls via git.
+            </p>
+            <div className="mt-8 flex flex-wrap items-start gap-3 lg:mt-auto lg:pt-10">
+              <DownloadIso />
+              <a
+                href={`${docsUrl}/start/quickstart/`}
+                className="rounded-full border border-ink/35 px-5 py-2.5 font-medium hover:border-ink"
+              >
+                Read the quickstart
+              </a>
+            </div>
+          </div>
+          <KelpCard />
+        </div>
+      </section>
+
+      <section className="border-t border-rule">
+        <div className="fluted relative h-48 overflow-hidden bg-[linear-gradient(90deg,var(--kelp-0),var(--kelp-25)_35%,var(--kelp-25)_65%,var(--kelp-0))] sm:h-56 lg:h-64">
+          <div className="absolute inset-0 flex flex-col">
+            <Network />
           </div>
         </div>
-        <div className="-mx-5 mt-8 flex h-44 min-h-0 flex-col sm:-mx-8 sm:h-52 lg:h-60">
-          <Network />
-        </div>
+        <NetworkKey />
       </section>
 
       <section className="border-t border-rule bg-panel">
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <SectionMark n={2} tag="compare" />
           <h2 className="display m-0 max-w-[26ch] text-3xl sm:text-4xl">
             The agent control plane and the sandboxes, on hardware you own
           </h2>
@@ -244,7 +253,7 @@ function Home() {
             appliance OS.
           </p>
 
-          <div className="mt-10 overflow-x-auto rounded-xl border border-rule bg-bg">
+          <div className="mt-10 overflow-x-auto border border-rule bg-bg">
             <table className="w-full min-w-[46rem] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-rule">
@@ -303,6 +312,7 @@ function Home() {
       <section className="border-t border-rule">
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
           <div className="max-w-3xl">
+            <SectionMark n={3} tag="git-ops" />
             <h2 className="display m-0 text-3xl sm:text-4xl">
               Start on one box. Scale to an org in git.
             </h2>
@@ -339,7 +349,7 @@ function Home() {
               ))}
             </ol>
 
-            <div className="overflow-hidden rounded-xl border border-rule bg-panel lg:sticky lg:top-6">
+            <div className="overflow-hidden border border-rule bg-panel lg:sticky lg:top-6">
               <div className="flex items-center justify-between border-b border-rule px-4 py-3 font-mono text-xs text-muted">
                 <span>prod/anastro.toml</span>
                 <span className="text-agent">signed · git-ops</span>
@@ -359,6 +369,7 @@ function Home() {
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
           <div className="flex flex-wrap items-end justify-between gap-6">
             <div>
+              <SectionMark n={4} tag="guardrails" />
               <h2 className="display m-0 max-w-[24ch] text-3xl sm:text-4xl">
                 Built-in security and control mechanisms
               </h2>
@@ -370,7 +381,7 @@ function Home() {
             </div>
             <Link
               to="/security"
-              className="shrink-0 rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
+              className="shrink-0 rounded-full border border-ink/35 px-5 py-2.5 font-medium hover:border-ink"
             >
               Read the security architecture
             </Link>
@@ -391,6 +402,7 @@ function Home() {
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
           <div className="grid gap-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
             <div>
+              <SectionMark n={5} tag="snapshots" />
               <h2 className="display m-0 text-3xl sm:text-4xl">
                 Rewind a thread, and its files with it
               </h2>
@@ -431,6 +443,7 @@ function Home() {
 
       <section className="border-t border-rule bg-panel text-ink">
         <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <SectionMark n={6} tag="install" />
           <h2 className="display m-0 text-3xl sm:text-4xl">Boot your first node</h2>
           <p className="prose-measure mt-4 text-muted">
             Download a signed installer ISO for x86_64 or aarch64—or build and sign images with
@@ -453,7 +466,7 @@ function Home() {
             ))}
           </ol>
 
-          <div className="mt-10 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-rule bg-bg px-4 py-4">
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-4 border border-rule bg-bg px-4 py-4">
             <div className="min-w-0">
               <p className="m-0 text-sm font-semibold text-ink">
                 One-command upgrades from signed releases
@@ -477,7 +490,7 @@ function Home() {
               <DownloadIso />
               <a
                 href={`${docsUrl}/start/quickstart/`}
-                className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
+                className="rounded-full border border-ink/35 px-5 py-2.5 font-medium hover:border-ink"
               >
                 Read the quickstart
               </a>
