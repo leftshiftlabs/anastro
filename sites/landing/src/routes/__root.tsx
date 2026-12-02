@@ -13,7 +13,7 @@ function Root() {
     <div className="flex min-h-dvh flex-col">
       <HeadContent />
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6 px-5 py-4 sm:px-8">
-        <Link to="/" className="flex items-center gap-2.5 rounded-md">
+        <Link to="/" className="flex items-center gap-2.5">
           <Mark size={28} />
           <span className="display text-xl">Anastro</span>
         </Link>

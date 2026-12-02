@@ -53,11 +53,11 @@ export function ThreadDemo() {
 
   return (
     <figure className="m-0">
-      <div className="overflow-hidden border border-rule bg-panel shadow-[0_1px_0_var(--an-rule),0_24px_48px_-32px_rgb(0_0_0/0.6)]">
+      <div className="overflow-hidden border border-rule bg-panel">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-4 py-3">
           <span className="text-[0.95rem] font-medium">Fix the flaky auth test</span>
           <span
-            className="inline-flex items-center gap-2 rounded-full border border-rule px-2.5 py-0.5 font-mono text-xs text-muted"
+            className="pill text-muted"
             aria-live="polite"
           >
             <span className="size-1.5 rounded-full bg-agent" aria-hidden />
@@ -90,7 +90,7 @@ export function ThreadDemo() {
                   Roll forward
                 </button>
               </div>
-              <ol className="m-0 list-none p-0 opacity-45" aria-label="Side branch">
+              <ol className="m-0 list-none p-0 opacity-65" aria-label="Side branch">
                 {branch.map((entry, i) => (
                   <Row key={i} entry={entry} canRollBack={false} onRollBack={() => {}} />
                 ))}
@@ -117,14 +117,14 @@ function Row({
   onRollBack: () => void;
 }) {
   return (
-    <li className="group grid grid-cols-[5.5rem_1fr] gap-3 py-2">
-      <div className="flex flex-col items-start gap-1 pt-0.5">
+    <li className="group grid grid-cols-1 gap-1 py-2 sm:grid-cols-[5.5rem_1fr] sm:gap-3">
+      <div className="flex items-center justify-between gap-1 pt-0.5 sm:flex-col sm:items-start sm:justify-start">
         <span className="text-xs text-muted">{entry.kind === "you" ? "you" : "agent"}</span>
         {canRollBack && (
           <button
             type="button"
             onClick={onRollBack}
-            className="-ml-1 cursor-pointer px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-55 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+            className="-ml-1 cursor-pointer px-1 py-1.5 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:py-0 sm:opacity-75 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
           >
             Roll back here
           </button>

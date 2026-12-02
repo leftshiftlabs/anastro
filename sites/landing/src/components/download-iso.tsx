@@ -5,8 +5,8 @@ export function DownloadIso() {
   const [arch, setArch] = useState<IsoArch>("x86_64");
   return (
     <div className="flex flex-col items-start gap-1.5">
-      <div className="flex overflow-hidden rounded-full bg-kelp-100 text-kelp-0">
-        <a href={isoUrl(arch)} className="py-2.5 pr-4 pl-5 font-medium hover:opacity-90">
+      <div className="flex rounded-full border border-transparent bg-kelp-100 text-kelp-0">
+        <a href={isoUrl(arch)} className="rounded-l-full py-2.5 pr-4 pl-5 font-medium hover:opacity-90 focus-visible:outline-offset-2">
           Download ISO
         </a>
         <label className="relative flex items-center border-l border-bg/25">
@@ -14,7 +14,7 @@ export function DownloadIso() {
           <select
             value={arch}
             onChange={(e) => setArch(e.target.value as IsoArch)}
-            className="h-full cursor-pointer appearance-none bg-transparent py-2.5 pr-9 pl-3 font-mono text-sm text-bg outline-none hover:opacity-90"
+            className="h-full cursor-pointer appearance-none bg-transparent py-2.5 pr-9 pl-3 font-mono text-sm text-bg hover:opacity-90 focus-visible:rounded-r-full focus-visible:outline-offset-2"
           >
             {isoArches.map((a) => (
               <option key={a} value={a} className="bg-bg text-ink">

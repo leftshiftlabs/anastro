@@ -3,7 +3,7 @@ import { Network, NetworkKey } from "../components/network";
 import { KelpCard, SectionMark } from "../components/kelp";
 import { DownloadIso } from "../components/download-iso";
 import { ThreadDemo } from "../components/thread-demo";
-import { docsUrl, isoUrl } from "../links";
+import { docsUrl, isoUrl, latestVersion } from "../links";
 
 export const Route = createFileRoute("/")({
   component: Home,
@@ -180,7 +180,7 @@ const steps: { title: string; text: string; command: string }[] = [
   {
     title: "Download the signed ISO",
     text: "Grab the signed x86_64 or aarch64 installer ISO, verify its build provenance, and boot via BMC or USB with Secure Boot in setup mode.",
-    command: `curl -LO ${isoUrl("x86_64")}`,
+    command: `curl -LO \\\n  ${isoUrl("x86_64")}`,
   },
   {
     title: "Initialize the config repo",
@@ -241,7 +241,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel">
-        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-14">
           <SectionMark n={2} tag="compare" />
           <h2 className="display m-0 max-w-[26ch] text-3xl sm:text-4xl">
             The agent control plane and the sandboxes, on hardware you own
@@ -254,10 +254,10 @@ function Home() {
           </p>
 
           <div className="mt-8 overflow-x-auto border border-rule bg-bg">
-            <table className="w-full min-w-[46rem] border-collapse text-left text-sm">
+            <table className="w-full min-w-[46rem] border-separate border-spacing-0 text-left text-sm [&_tbody_tr>*]:border-t [&_tbody_tr>*]:border-t-rule">
               <thead>
-                <tr className="border-b border-rule">
-                  <th className="w-[10.5rem] px-4 py-3 font-medium text-muted" scope="col">
+                <tr>
+                  <th className="sticky left-0 z-10 w-[7rem] bg-bg sm:w-[10.5rem] px-4 py-3 font-medium text-muted" scope="col">
                     Capability
                   </th>
                   <th className="px-4 py-3 font-medium" scope="col">
@@ -291,8 +291,8 @@ function Home() {
               </thead>
               <tbody>
                 {comparisons.map((row) => (
-                  <tr key={row.dimension} className="border-t border-rule align-top">
-                    <th className="px-4 py-3 font-medium text-ink" scope="row">
+                  <tr key={row.dimension} className="align-top">
+                    <th className="sticky left-0 z-10 bg-bg px-4 py-3 font-medium text-ink" scope="row">
                       {row.dimension}
                     </th>
                     <td className="px-4 py-3 text-muted">{row.local}</td>
@@ -310,7 +310,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule">
-        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-14">
           <div className="max-w-3xl">
             <SectionMark n={3} tag="git-ops" />
             <h2 className="display m-0 text-3xl sm:text-4xl">
@@ -339,7 +339,7 @@ function Home() {
                     />
                   </div>
                   <div>
-                    <h3 className="display m-0 text-xl leading-snug">{stage.title}</h3>
+                    <h3 className="m-0 text-lg leading-snug font-semibold">{stage.title}</h3>
                     <p className="m-0 mt-1 font-mono text-xs text-agent">{stage.subtitle}</p>
                     <p className="prose-measure m-0 mt-3 text-[0.95rem] text-muted">
                       {stage.text}
@@ -366,7 +366,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel">
-        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-14">
           <div className="flex flex-wrap items-end justify-between gap-6">
             <div>
               <SectionMark n={4} tag="guardrails" />
@@ -399,7 +399,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule">
-        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-14">
           <div className="grid gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-12">
             <div>
               <SectionMark n={5} tag="snapshots" />
@@ -424,7 +424,7 @@ function Home() {
             <ThreadDemo />
           </div>
 
-          <div className="mt-12 grid gap-x-8 gap-y-6 border-t border-rule pt-10 sm:grid-cols-2">
+          <div className="mt-10 grid gap-x-8 gap-y-6 sm:grid-cols-2">
             {workflows.map((workflow) => (
               <article key={workflow.title} className="flex flex-col border-t border-rule pt-4">
                 <h3 className="m-0 text-lg font-semibold">{workflow.title}</h3>
@@ -442,7 +442,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel text-ink">
-        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-14">
           <SectionMark n={6} tag="install" />
           <h2 className="display m-0 text-3xl sm:text-4xl">Boot your first node</h2>
           <p className="prose-measure mt-4 text-muted">
@@ -459,7 +459,7 @@ function Home() {
                 </span>
                 <h3 className="mt-1 mb-0 text-lg font-semibold">{step.title}</h3>
                 <p className="mt-1.5 mb-3 text-[0.95rem] text-muted">{step.text}</p>
-                <code className="mt-auto block overflow-x-auto border border-rule bg-bg px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
+                <code className="mt-auto block overflow-x-auto border border-rule bg-bg px-3 py-2 font-mono text-[0.78rem] break-all whitespace-pre-wrap">
                   {step.command}
                 </code>
               </li>
@@ -467,7 +467,7 @@ function Home() {
           </ol>
 
           <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border border-rule bg-bg px-4 py-4">
-            <div className="min-w-0">
+            <div className="min-w-0 max-w-xl">
               <p className="m-0 text-sm font-semibold text-ink">
                 One-command upgrades from signed releases
               </p>
@@ -477,7 +477,7 @@ function Home() {
               </p>
             </div>
             <code className="block max-w-full overflow-x-auto border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
-              anastroctl cluster upgrade --release v0.0.3
+              anastroctl cluster upgrade --release v{latestVersion}
             </code>
           </div>
 

@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { docsUrl, githubUrl } from "../links";
+import { SectionMark } from "../components/kelp";
 
 export const Route = createFileRoute("/security")({
   component: Security,
@@ -59,7 +60,8 @@ const layers: { title: string; points: string[] }[] = [
 function Security() {
   return (
     <>
-      <section className="mx-auto max-w-6xl px-5 pt-6 pb-10 sm:px-8 lg:pt-10">
+      <section className="mx-auto max-w-6xl px-5 pt-4 pb-8 sm:px-8 lg:pt-6">
+        <span className="pill mb-4">security model</span>
         <h1 className="display m-0 max-w-4xl text-[2.4rem] sm:text-6xl">
           Security from the first boot
         </h1>
@@ -70,12 +72,15 @@ function Security() {
       </section>
 
       <section className="mx-auto max-w-6xl px-5 pb-14 sm:px-8">
-        {layers.map((layer) => (
+        {layers.map((layer, i) => (
           <div
             key={layer.title}
             className="grid gap-4 border-t border-rule py-8 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-10"
           >
-            <h2 className="display m-0 text-2xl">{layer.title}</h2>
+            <div>
+              <SectionMark n={i + 1} of={layers.length} />
+              <h2 className="display m-0 text-2xl">{layer.title}</h2>
+            </div>
             <ul className="m-0 grid list-none gap-4 p-0">
               {layer.points.map((point) => (
                 <li key={point} className="prose-measure text-muted">
@@ -86,7 +91,7 @@ function Security() {
           </div>
         ))}
 
-        <div className="grid gap-4 border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-10">
+        <div className="grid gap-4 border-t-2 border-machine pt-8 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-10">
           <h2 className="display m-0 text-xl">Where it stops today</h2>
           <div className="text-muted">
             <p className="prose-measure m-0">
