@@ -29,13 +29,15 @@ pub struct Account {
     pub linked_by: Option<Uuid>,
     pub linked_at: OffsetDateTime,
     pub last_refresh: Option<OffsetDateTime>,
+    /// What the provider's usage endpoint last said (§17.3).
+    pub usage: Option<serde_json::Value>,
 }
 
 macro_rules! account {
     () => {
         "id, org_id, kind, label, status, status_detail, limited_until, base_url, plan, \
      provider_account, email, limits, credential_version, is_default, daily_token_budget, linked_by, \
-     linked_at, last_refresh"
+     linked_at, last_refresh, usage"
     };
 }
 
@@ -195,6 +197,7 @@ pub async fn reauth_account(
     let account: Option<Account> = sqlx::query_as(concat!(
         "update inference.accounts set credential_version = credential_version + 1, \
          status = 'active', status_detail = null, limited_until = null, last_refresh = now(), \
+         usage = null, usage_probed_at = null, pending_reset = null, \
          plan = coalesce($2, plan), provider_account = coalesce($3, provider_account), \
          email = coalesce($4, email) \
          where id = $1 and removed_at is null returning ",
@@ -431,6 +434,162 @@ pub async fn record_limits(
     sqlx::query("update inference.accounts set limits = $2 where id = $1")
         .bind(id)
         .bind(limits)
+        .execute(&mut *conn)
+        .await
+        .map(drop)
+}
+
+/// Merge what Claude Code's rate-limit events said into `limits.claude`,
+/// window by window.
+pub async fn merge_claude_limits(
+    db: &Db,
+    id: Uuid,
+    claude: serde_json::Value,
+    observed_at: &str,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "update inference.accounts set limits = jsonb_set( \
+           limits || jsonb_build_object('observed_at', $3::text), '{claude}', \
+           coalesce(limits -> 'claude', '{}'::jsonb) || $2) where id = $1",
+    )
+    .bind(id)
+    .bind(claude)
+    .bind(observed_at)
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+}
+
+/// Store what a usage probe read (or why it couldn't), and the plan it named.
+pub async fn record_probe(
+    db: &Db,
+    id: Uuid,
+    usage: serde_json::Value,
+    plan: Option<&str>,
+) -> Result<Option<Account>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(concat!(
+        "update inference.accounts set usage = $2, usage_probed_at = now(), plan = coalesce($3, plan) \
+         where id = $1 and removed_at is null returning ",
+        account!()
+    ))
+    .bind(id)
+    .bind(usage)
+    .bind(plan)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Claim up to `limit` accounts whose usage is due a probe: limited ones
+/// after `limited_every`, others after `every`. Claiming stamps
+/// `usage_probed_at`, so other nodes skip them.
+pub async fn claim_probes(
+    db: &Db,
+    kinds: &[&str],
+    every: time::Duration,
+    limited_every: time::Duration,
+    limit: i64,
+) -> Result<Vec<Account>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let secs = |d: time::Duration| d.whole_seconds() as f64;
+    sqlx::query_as(concat!(
+        "update inference.accounts set usage_probed_at = now() where id in ( \
+           select id from inference.accounts where removed_at is null and kind = any($1) \
+             and status not in ('needs_reauth', 'not_eligible', 'revoked') \
+             and (usage_probed_at is null or usage_probed_at < now() - make_interval(secs => \
+               case when status = 'limited' then $3 else $2 end)) \
+           order by usage_probed_at nulls first limit $4 for update skip locked) returning ",
+        account!()
+    ))
+    .bind(kinds)
+    .bind(secs(every))
+    .bind(secs(limited_every))
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// A limit that ended before its reset time (§17.3): the account is active
+/// again, and threads it paused (only those on `model`, when given) are due
+/// now, with their snoozes until the old reset. Returns the threads.
+pub async fn clear_limit(db: &Db, id: Uuid, model: Option<&str>) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("select status from inference.accounts where id = $1 for update")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() == Some("limited") {
+        set_status(&mut tx, id, "active", None, None).await?;
+    }
+    let threads: Vec<Uuid> = sqlx::query_scalar(
+        "with due as (select thread_id, reset_at from threads.limit_recovery \
+            where account = $1 and reset_at > now() and ($2::text is null or model = $2) for update), \
+         snoozes as (update threads.thread_user_state s set snoozed_until = now() from due \
+            where s.thread_id = due.thread_id and s.snoozed_until = due.reset_at) \
+         update threads.limit_recovery r set reset_at = now(), retry_after = now() from due \
+           where r.thread_id = due.thread_id returning r.thread_id",
+    )
+    .bind(id)
+    .bind(model)
+    .fetch_all(&mut *tx)
+    .await?;
+    for thread in &threads {
+        emit_event(
+            &mut *tx,
+            "thread.limit_recovery",
+            &format!("thread:{thread}"),
+            serde_json::json!({ "account": id, "cleared": true }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(threads)
+}
+
+/// Serializes reset redemptions on an account, for the transaction.
+pub async fn lock_resets(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('inference.reset:' || $1::text, 0))")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// The request ID for redeeming `credit`: the pending one when it's for the
+/// same credit (a retry), else a new one, kept until the provider answers.
+/// Committed at once, so a node that dies mid-redemption leaves it for the
+/// retry; callers hold [`lock_resets`] on another connection.
+pub async fn reset_request(db: &Db, id: Uuid, credit: &str) -> Result<String, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let pending: Option<serde_json::Value> =
+        sqlx::query_scalar("select pending_reset from inference.accounts where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    if let Some(p) = pending
+        && p["credit"] == credit
+        && let Some(request) = p["request"].as_str()
+    {
+        return Ok(request.to_owned());
+    }
+    let request = Uuid::new_v4().simple().to_string();
+    sqlx::query("update inference.accounts set pending_reset = $2 where id = $1")
+        .bind(id)
+        .bind(serde_json::json!({ "credit": credit, "request": request }))
+        .execute(&mut *conn)
+        .await?;
+    Ok(request)
+}
+
+/// The provider answered a redemption: the next one is a new request.
+pub async fn settle_reset(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update inference.accounts set pending_reset = null where id = $1")
+        .bind(id)
         .execute(&mut *conn)
         .await
         .map(drop)

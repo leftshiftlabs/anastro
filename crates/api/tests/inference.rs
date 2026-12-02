@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use anastro_api::{AppState, Inference, ServeOptions, ThreadGrant, app};
 use anastro_db::{Db, PgPool};
+use anastro_inference::claude::ClaudeConfig;
 use anastro_inference::codex::{CodexConfig, unsigned_jwt};
 use anastro_inference::{Kek, Signer, sse};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path as UrlPath, RawQuery, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +25,8 @@ use uuid::Uuid;
 const ANTHROPIC_KEY: &str = "sk-ant-test-0123456789";
 const OPENAI_KEY: &str = "sk-openai-test-0123456789";
 const CLAUDE_TOKEN: &str = "sk-ant-oat01-test-subscription-0123456789";
+/// A Claude login's access token (Claude's are `sk-ant-oat01-` too).
+const CLAUDE_ACCESS: &str = "sk-ant-oat01-test-login-access-0123456789";
 const AGY_REFRESH: &str = "agy-refresh-token-0123456789";
 const SIDECAR_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -42,6 +45,16 @@ struct Fake {
     expires_in: i64,
     /// What the Codex backend's `/models` answers; a 500 without.
     codex_models: Option<Value>,
+    /// The OpenAI model `limited` answers normally: its limit ended early.
+    limit_lifted: bool,
+    /// The Codex login's primary window, and its reset credits.
+    codex_used: f64,
+    codex_credits: Vec<Value>,
+    /// Consume calls answered 502 before one goes through.
+    codex_consume_fail: u32,
+    /// The Claude login's 5-hour window, and its grant's resets left.
+    claude_used: f64,
+    claude_resets_left: i64,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -134,7 +147,11 @@ async fn claude(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> 
     assert!(header(&headers, "anastro-claude-token").starts_with("sk-ant-oat01-"));
     let v = record(&fake, "/claude/messages", &headers, &body).await;
     if v["stream"] == true {
-        events(&[
+        // Like the sidecar, a rate-limit event as a comment callers ignore.
+        let mut body = String::from(
+            ": anastro-rate-limit {\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"utilization\":0.25,\"resetsAt\":4102444800}\n\n",
+        );
+        for (e, d) in [
             (
                 "message_start",
                 json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":0}}}),
@@ -144,10 +161,170 @@ async fn claude(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> 
                 json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
             ),
             ("message_stop", json!({"type":"message_stop"})),
-        ])
+        ] {
+            body += &sse::encode(e, &d.to_string());
+        }
+        ([("content-type", "text/event-stream")], body).into_response()
     } else {
         Json(json!({"type":"message","model":v["model"],"content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":12,"output_tokens":3}})).into_response()
     }
+}
+
+fn bearer_is(headers: &HeaderMap, token: &str) -> bool {
+    header(headers, "authorization") == format!("Bearer {token}")
+}
+
+async fn wham_usage(State(fake): State<Shared>, headers: HeaderMap) -> Response {
+    record(&fake, "/backend-api/wham/usage", &headers, &Bytes::new()).await;
+    let f = fake.lock().unwrap();
+    if !bearer_is(&headers, &f.access) || header(&headers, "chatgpt-account-id") != "acct_1" {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Json(json!({ "plan_type": "pro", "rate_limit": {
+        "primary_window": { "used_percent": f.codex_used, "reset_at": now + 3600, "limit_window_seconds": 18000 },
+        "secondary_window": { "used_percent": 10, "reset_at": now + 3 * 86400, "limit_window_seconds": 604800 },
+    } }))
+    .into_response()
+}
+
+async fn wham_credits(State(fake): State<Shared>, headers: HeaderMap) -> Response {
+    record(
+        &fake,
+        "/backend-api/wham/rate-limit-reset-credits",
+        &headers,
+        &Bytes::new(),
+    )
+    .await;
+    let f = fake.lock().unwrap();
+    if !bearer_is(&headers, &f.access) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "credits": f.codex_credits })).into_response()
+}
+
+async fn wham_consume(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(
+        &fake,
+        "/backend-api/wham/rate-limit-reset-credits/consume",
+        &headers,
+        &body,
+    )
+    .await;
+    let mut f = fake.lock().unwrap();
+    if !bearer_is(&headers, &f.access) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if f.codex_consume_fail > 0 {
+        f.codex_consume_fail -= 1;
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let credit = v["credit_id"].as_str().unwrap_or_default().to_owned();
+    match f
+        .codex_credits
+        .iter_mut()
+        .find(|c| c["id"] == credit.as_str())
+    {
+        Some(c) if c["status"] == "available" => {
+            c["status"] = json!("redeemed");
+            c["request"] = v["redeem_request_id"].clone();
+            f.codex_used = 0.0;
+            Json(json!({ "code": "reset" })).into_response()
+        }
+        Some(c) if c["request"] == v["redeem_request_id"] => {
+            Json(json!({ "code": "already_redeemed" })).into_response()
+        }
+        _ => Json(json!({ "code": "no_credit" })).into_response(),
+    }
+}
+
+async fn claude_token(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(&fake, "/v1/oauth/token", &headers, &body).await;
+    assert_eq!(v["client_id"], ClaudeConfig::pinned().client_id);
+    match v["grant_type"].as_str() {
+        Some("authorization_code") => {
+            assert!(v["code_verifier"].as_str().is_some_and(|c| c.len() >= 43));
+            if v["code"] != "claude_code_1" {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "invalid_grant" })),
+                )
+                    .into_response();
+            }
+        }
+        Some("refresh_token") => assert_eq!(v["refresh_token"], "claude-refresh-1"),
+        other => panic!("grant {other:?}"),
+    }
+    Json(json!({ "access_token": CLAUDE_ACCESS, "refresh_token": "claude-refresh-1", "expires_in": 3600,
+                 "scope": "user:profile user:inference user:sessions:claude_code",
+                 "account": { "uuid": "claude-acct", "email_address": "c@example.com" },
+                 "organization": { "uuid": "claude-org-1" } }))
+    .into_response()
+}
+
+async fn claude_profile(State(fake): State<Shared>, headers: HeaderMap) -> Response {
+    record(&fake, "/api/oauth/profile", &headers, &Bytes::new()).await;
+    if !bearer_is(&headers, CLAUDE_ACCESS) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "organization": { "organization_type": "claude_max" } })).into_response()
+}
+
+async fn claude_usage(
+    State(fake): State<Shared>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    record(&fake, "/api/oauth/usage", &headers, &Bytes::new()).await;
+    assert_eq!(query.as_deref(), Some("cedar_ember=1&skip_spend=1"));
+    assert_eq!(header(&headers, "anthropic-beta"), "oauth-2025-04-20");
+    if bearer_is(&headers, CLAUDE_TOKEN) {
+        // A setup token lacks the profile scope.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "message": "scope" } })),
+        )
+            .into_response();
+    }
+    if !bearer_is(&headers, CLAUDE_ACCESS) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let f = fake.lock().unwrap();
+    Json(json!({
+        "five_hour": { "utilization": f.claude_used, "resets_at": "2099-01-01T05:00:00Z" },
+        "seven_day": { "utilization": 40.0, "resets_at": "2099-01-07T00:00:00Z" },
+        "cedar_ember": { "eligible": true, "next_grant_id": "g_session", "grants": [
+            { "id": "g_session", "resets_left": f.claude_resets_left, "usable_now": f.claude_resets_left > 0, "type": "session" },
+        ] },
+    }))
+    .into_response()
+}
+
+async fn claude_reset(
+    State(fake): State<Shared>,
+    UrlPath(org): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let v = record(
+        &fake,
+        "/api/organizations/reset_rate_limits",
+        &headers,
+        &body,
+    )
+    .await;
+    assert_eq!(org, "claude-org-1");
+    assert_eq!(v["program"], "cedar_ember");
+    if !bearer_is(&headers, CLAUDE_ACCESS) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut f = fake.lock().unwrap();
+    if v["grant_id"] != "g_session" || f.claude_resets_left == 0 {
+        return Json(json!({ "result": "ineligible" })).into_response();
+    }
+    f.claude_resets_left -= 1;
+    f.claude_used = 0.0;
+    Json(json!({ "result": "reset" })).into_response()
 }
 
 fn agy_credential() -> String {
@@ -242,7 +419,7 @@ async fn openai_responses(State(fake): State<Shared>, headers: HeaderMap, body: 
             }}}),
         )]);
     }
-    if model == "limited" {
+    if model == "limited" && !fake.lock().unwrap().limit_lifted {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [
@@ -410,6 +587,22 @@ async fn fake_provider() -> (String, Shared) {
         .route("/api/accounts/deviceauth/usercode", post(usercode))
         .route("/api/accounts/deviceauth/token", post(device_token))
         .route("/oauth/token", post(oauth_token))
+        .route("/backend-api/wham/usage", get(wham_usage))
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(wham_credits),
+        )
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits/consume",
+            post(wham_consume),
+        )
+        .route("/v1/oauth/token", post(claude_token))
+        .route("/api/oauth/profile", get(claude_profile))
+        .route("/api/oauth/usage", get(claude_usage))
+        .route(
+            "/api/organizations/{org}/reset_rate_limits",
+            post(claude_reset),
+        )
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -440,6 +633,8 @@ impl Cluster {
         let mut codex = CodexConfig::pinned();
         codex.issuer = base.clone();
         codex.backend = format!("{base}/backend-api/codex");
+        let mut claude = ClaudeConfig::pinned();
+        claude.token_url = format!("{base}/v1/oauth/token");
         let signer = Signer::generate();
         let inference: Vec<Arc<Inference>> = keks
             .into_iter()
@@ -448,6 +643,7 @@ impl Cluster {
                     Inference::new(kek.clone(), signer.clone())
                         .with_agents(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
                         .with_codex(codex.clone())
+                        .with_claude(claude.clone())
                         .with_claude_api(&base)
                         .with_http_base_urls(true),
                 )
@@ -1362,15 +1558,17 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
     assert_eq!(header(&headers, "anastro-inference-error"), "limited");
     assert!(header(&headers, "retry-after").parse::<u64>().unwrap() > 100);
     let before = c.upstream("/v1/responses").len();
+    // A limited account is still asked, as the provider's own clients do:
+    // the provider answers a limit that still holds.
     let (status, _, body) = c
-        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .gateway("/v1/inference/responses", &token, &[], request("limited"))
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(String::from_utf8_lossy(&body).contains("resets at"));
     assert_eq!(
         c.upstream("/v1/responses").len(),
-        before,
-        "not sent upstream"
+        before + 1,
+        "sent upstream"
     );
     let mut acct = Value::Null;
     for _ in 0..50 {
@@ -1392,6 +1590,21 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
     }
     assert_eq!(acct["status"], "limited");
     assert_eq!(acct["limits"]["x-ratelimit-remaining-requests"], "0");
+
+    // A test is asked of the provider too, and its success ends a limit that
+    // ended early.
+    let (status, tested) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{account}/test"),
+            Some(owner.key),
+            Some(json!({ "model": "gpt-test" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert_eq!(tested["account"]["status"], "active");
+    assert_eq!(c.upstream("/v1/responses").len(), before + 2);
 
     // Budgets: once spent, the account pauses rather than failing.
     sqlx::query("update inference.accounts set status = 'active', limited_until = null")
@@ -2537,6 +2750,40 @@ async fn the_gateway_records_thread_pauses_for_http_and_stream_limits(pool: PgPo
     assert_eq!(stored_account, account);
     assert!(reset > time::OffsetDateTime::now_utc() + time::Duration::seconds(100));
     assert!(!armed);
+    // Its limit ends early (a reset redeemed elsewhere): the account is still
+    // asked, and the first completed response ends the limit and makes the
+    // thread's pause due now.
+    c.fake.lock().unwrap().limit_lifted = true;
+    let (status, _, _) = c
+        .gateway(
+            "/v1/inference/responses",
+            &token,
+            &[],
+            json!({"model": "limited", "stream": true, "input": "hi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut ended = false;
+    for _ in 0..100 {
+        let (status, due): (String, bool) = sqlx::query_as(
+            "select a.status, r.reset_at <= now() from inference.accounts a \
+             join threads.limit_recovery r on r.account = a.id where r.thread_id = $1",
+        )
+        .bind(thread)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if status == "active" && due {
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ended,
+        "an early end of the limit resumes the thread's pause"
+    );
+    c.fake.lock().unwrap().limit_lifted = false;
     // Reset and trigger the same failure inside an otherwise successful SSE response.
     sqlx::query("update inference.accounts set status = 'active', limited_until = null")
         .execute(&pool)
@@ -2691,4 +2938,390 @@ async fn rotating_the_inference_kek(pool: PgPool) {
         (st["rewrapped"].as_u64(), st["remaining"].as_u64()),
         (Some(0), Some(0))
     );
+}
+
+/// Wait for an account's usage to show what a background write recorded.
+async fn account(c: &Cluster, who: EndpointId, id: &str) -> Value {
+    c.call(
+        Method::GET,
+        &format!("/v1/inference/accounts/{id}"),
+        Some(who),
+        None,
+    )
+    .await
+    .1
+}
+
+fn window<'a>(account: &'a Value, id: &str) -> &'a Value {
+    account["usage"]["windows"]
+        .as_array()
+        .and_then(|w| w.iter().find(|w| w["id"] == id))
+        .unwrap_or_else(|| panic!("no {id} window: {account}"))
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn codex_usage_is_probed_and_resets_are_redeemed_once(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let member = user(&pool, "member").await;
+    org(&pool, "acme", &[(&owner, "owner"), (&member, "member")]).await;
+    let expires = (time::OffsetDateTime::now_utc() + time::Duration::days(5))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.access = "codex-access".into();
+        f.codex_used = 100.0;
+        f.codex_credits = vec![
+            json!({ "id": "credit_1", "status": "available", "reset_type": "codex_rate_limits", "expires_at": expires }),
+        ];
+        f.codex_consume_fail = 1;
+    }
+    let auth = json!({ "tokens": { "access_token": "codex-access", "refresh_token": "r", "id_token": id_token() } });
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "codex_auth": auth })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["account"]["id"].as_str().unwrap().to_owned();
+    // Members may read usage now; only managers spend a credit.
+    let (status, probed) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/usage"),
+            Some(member.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{probed}");
+    assert_eq!(probed["usage"]["probe"], "ok");
+    assert_eq!(window(&probed, "primary")["used_percent"], 100.0);
+    assert_eq!(window(&probed, "primary")["label"], "Session");
+    assert_eq!(window(&probed, "secondary")["kind"], "weekly");
+    assert_eq!(probed["usage"]["reset_credits"]["available"], 1);
+    assert_eq!(probed["usage"]["reset_credits"]["next"], "credit_1");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/reset"),
+            Some(member.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The account is limited and a thread-less pause would wait days.
+    sqlx::query("update inference.accounts set status = 'limited', limited_until = now() + interval '3 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // No answer the first time: the retry is the same redemption.
+    let reset = format!("/v1/inference/accounts/{id}/reset");
+    let (status, _) = c
+        .call(Method::POST, &reset, Some(owner.key), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, done) = c
+        .call(Method::POST, &reset, Some(owner.key), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["outcome"], "reset");
+    assert_eq!(done["account"]["status"], "active");
+    assert_eq!(window(&done["account"], "primary")["used_percent"], 0.0);
+    let consumed = c.upstream("/backend-api/wham/rate-limit-reset-credits/consume");
+    assert_eq!(consumed.len(), 2);
+    assert_eq!(consumed[0].1["credit_id"], "credit_1");
+    assert_eq!(
+        consumed[0].1["redeem_request_id"], consumed[1].1["redeem_request_id"],
+        "a retry after no answer reuses the request"
+    );
+    // The credit is spent.
+    let (status, again) = c
+        .call(Method::POST, &reset, Some(owner.key), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["outcome"], "no_credit");
+    assert_eq!(
+        c.upstream("/backend-api/wham/rate-limit-reset-credits/consume")
+            .len(),
+        2
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_probe_that_finds_the_limit_gone_ends_it(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.access = "codex-access".into();
+        f.codex_used = 100.0;
+    }
+    let auth = json!({ "tokens": { "access_token": "codex-access", "refresh_token": "r", "id_token": id_token() } });
+    let (_, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "codex_auth": auth })),
+        )
+        .await;
+    let id = body["account"]["id"].as_str().unwrap().to_owned();
+    // The sweep claims an account due a probe once, then waits its interval:
+    // 10 minutes, or 2 while it's limited.
+    let db = Db::from(pool.clone());
+    let claim = || {
+        anastro_db::inference::claim_probes(
+            &db,
+            &["codex-oauth", "claude-code"],
+            time::Duration::minutes(10),
+            time::Duration::minutes(2),
+            8,
+        )
+    };
+    assert_eq!(claim().await.unwrap().len(), 1);
+    assert!(claim().await.unwrap().is_empty(), "claimed once");
+    sqlx::query("update inference.accounts set status = 'limited', limited_until = now() + interval '3 days', \
+                 usage_probed_at = now() - interval '3 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(claim().await.unwrap().len(), 1, "limited: due again after 2 minutes");
+    let usage = format!("/v1/inference/accounts/{id}/usage");
+    let (_, still) = c.call(Method::POST, &usage, Some(owner.key), None).await;
+    assert_eq!(still["status"], "limited", "used up: still limited");
+    // Reset in ChatGPT, say.
+    c.fake.lock().unwrap().codex_used = 3.0;
+    let (_, ended) = c.call(Method::POST, &usage, Some(owner.key), None).await;
+    assert_eq!(ended["status"], "active", "{ended}");
+    assert_eq!(window(&ended, "primary")["used_percent"], 3.0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn claude_logins_sign_in_read_usage_and_redeem_resets(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 2).await;
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    c.fake.lock().unwrap().claude_used = 100.0;
+    c.fake.lock().unwrap().claude_resets_left = 1;
+    let start = || async {
+        let (status, body) = c
+            .call(
+                Method::POST,
+                "/v1/inference/accounts",
+                Some(owner.key),
+                Some(json!({ "kind": "claude-code", "label": "Claude Max" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let login = body["login"].clone();
+        assert_eq!(login["user_code"], "");
+        let url = login["verification_uri"].as_str().unwrap().to_owned();
+        assert!(
+            url.starts_with(&ClaudeConfig::pinned().authorize_url),
+            "{url}"
+        );
+        assert!(url.contains("code_challenge_method=S256") && url.contains("scope=user%3Aprofile"));
+        let state = url
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned();
+        (login["id"].as_str().unwrap().to_owned(), state)
+    };
+    let c = &c;
+    let wait = |id: String| async move {
+        for _ in 0..100 {
+            let (_, l) = c
+                .call(
+                    Method::GET,
+                    &format!("/v1/inference/logins/{id}"),
+                    Some(owner.key),
+                    None,
+                )
+                .await;
+            if l["status"] != "pending" {
+                return l;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the sign-in never finished");
+    };
+    // A code from another sign-in is refused.
+    let (login, _) = start().await;
+    let (status, _, _) = c
+        .call_on(
+            1,
+            Method::POST,
+            &format!("/v1/inference/logins/{login}/code"),
+            Some(owner.key),
+            &[],
+            Some(json!({ "code": "claude_code_1#not-this-state" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let failed = wait(login).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    // The page's code#state, pasted on another node, links the account there.
+    let (login, state) = start().await;
+    let (status, _, _) = c
+        .call_on(
+            1,
+            Method::POST,
+            &format!("/v1/inference/logins/{login}/code"),
+            Some(owner.key),
+            &[],
+            Some(json!({ "code": format!(" claude_code_1#{state} ") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let linked = wait(login).await;
+    assert_eq!(linked["status"], "linked", "{linked}");
+    let id = linked["account"].as_str().unwrap().to_owned();
+    let a = account(c, owner.key, &id).await;
+    assert_eq!(
+        (a["email"].as_str(), a["plan"].as_str()),
+        (Some("c@example.com"), Some("max"))
+    );
+    assert_eq!(a["kind"], "claude-code");
+
+    // Requests run on the login's access token.
+    let (status, _, _) = c.call_on(0, Method::POST, "/v1/inference/messages", Some(owner.key),
+        &[("anastro-account", &id)],
+        Some(json!({"model":"claude-haiku-4-5","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"ping"}]}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = c.upstream("/claude/messages");
+    assert_eq!(
+        header(&sent.last().unwrap().0, "anastro-claude-token"),
+        CLAUDE_ACCESS
+    );
+
+    let (status, probed) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/usage"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{probed}");
+    assert_eq!(probed["usage"]["probe"], "ok");
+    assert_eq!(window(&probed, "five_hour")["used_percent"], 100.0);
+    assert_eq!(window(&probed, "seven_day")["used_percent"], 40.0);
+    let credits = &probed["usage"]["reset_credits"];
+    assert_eq!(
+        (credits["available"].as_i64(), credits["next"].as_str()),
+        (Some(1), Some("g_session"))
+    );
+    assert_eq!(credits["options"][0]["label"], "5-hour reset");
+
+    let reset = format!("/v1/inference/accounts/{id}/reset");
+    let (status, done) = c
+        .call(
+            Method::POST,
+            &reset,
+            Some(owner.key),
+            Some(json!({ "credit": "g_session" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["outcome"], "reset");
+    assert_eq!(window(&done["account"], "five_hour")["used_percent"], 0.0);
+    let claims = c.upstream("/api/organizations/reset_rate_limits");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].1["grant_id"], "g_session");
+    assert!(
+        claims[0].1["request_id"]
+            .as_str()
+            .is_some_and(|r| r.len() == 32)
+    );
+    // An unknown credit isn't sent to Claude.
+    let (status, none) = c
+        .call(
+            Method::POST,
+            &reset,
+            Some(owner.key),
+            Some(json!({ "credit": "g_other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(none["outcome"], "no_credit");
+    assert_eq!(c.upstream("/api/organizations/reset_rate_limits").len(), 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn setup_token_accounts_show_usage_from_responses(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "claude-code", "claude_token": CLAUDE_TOKEN })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["account"]["id"].as_str().unwrap().to_owned();
+    let (status, probed) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/usage"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(probed["usage"]["probe"], "unsupported", "{probed}");
+    assert!(
+        probed["usage"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sign in to Claude")
+    );
+    assert!(
+        c.upstream("/api/oauth/usage").is_empty(),
+        "a setup token isn't sent to the usage endpoint"
+    );
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/reset"),
+            Some(owner.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, response) = c.call_on(0, Method::POST, "/v1/inference/messages", Some(owner.key),
+        &[("anastro-account", &id)],
+        Some(json!({"model":"claude-haiku-4-5","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"ping"}]}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&response).contains("anastro-rate-limit"),
+        "passed through untouched"
+    );
+    let mut a = Value::Null;
+    for _ in 0..100 {
+        a = account(&c, owner.key, &id).await;
+        if a["usage"]["windows"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(window(&a, "five_hour")["used_percent"], 25.0, "{a}");
+    assert_eq!(window(&a, "five_hour")["resets_at"], "2100-01-01T00:00:00Z");
+    assert_eq!(a["usage"]["probe"], "unsupported");
 }

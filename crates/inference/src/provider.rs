@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::AccountKind;
+use crate::claude::ClaudeTokens;
 use crate::codex::{CodexConfig, CodexTokens};
 use crate::sse;
 
@@ -42,9 +43,13 @@ pub enum Credential {
         key: String,
     },
     Codex(CodexTokens),
+    /// A long-lived token from `claude setup-token`.
     ClaudeCode {
         token: String,
     },
+    /// A Claude login, as Claude Code signs in: it refreshes, and can read
+    /// the plan's usage and redeem its resets.
+    ClaudeOauth(ClaudeTokens),
     /// The sign-in file Antigravity's own `agy --login` wrote.
     Antigravity {
         token: String,
@@ -57,8 +62,25 @@ impl std::fmt::Debug for Credential {
             Self::ApiKey { .. } => f.write_str("ApiKey(..)"),
             Self::Codex(t) => t.fmt(f),
             Self::ClaudeCode { .. } => f.write_str("ClaudeCode(..)"),
+            Self::ClaudeOauth(t) => t.fmt(f),
             Self::Antigravity { .. } => f.write_str("Antigravity(..)"),
         }
+    }
+}
+
+impl Credential {
+    /// What Claude Code signs in with: a setup token or a login's access token.
+    pub fn claude_token(&self) -> Option<&str> {
+        match self {
+            Self::ClaudeCode { token } => Some(token),
+            Self::ClaudeOauth(t) => Some(&t.access_token),
+            _ => None,
+        }
+    }
+
+    /// Whether the credential refreshes, so a 401 is worth one refresh.
+    pub fn refreshes(&self) -> bool {
+        matches!(self, Self::Codex(_) | Self::ClaudeOauth(_))
     }
 }
 
@@ -350,6 +372,8 @@ pub struct Meter {
     pub error_code: Option<String>,
     /// When the error says a limit resets, in seconds.
     pub resets_in: Option<u64>,
+    /// What Claude Code's rate-limit events said, for the account's `limits`.
+    pub rate_limits: Map<String, Value>,
     collect: bool,
     items: Vec<Value>,
     response: Option<Value>,
@@ -366,6 +390,7 @@ impl Meter {
             error: None,
             error_code: None,
             resets_in: None,
+            rate_limits: Map::new(),
             collect,
             items: Vec::new(),
             response: None,
@@ -376,6 +401,25 @@ impl Meter {
     pub fn feed(&mut self, chunk: &[u8]) {
         for event in self.parser.feed(chunk) {
             self.event(&event);
+        }
+        for comment in std::mem::take(&mut self.parser.comments) {
+            let Some(info) = comment
+                .strip_prefix("anastro-rate-limit ")
+                .and_then(|j| serde_json::from_str::<Value>(j).ok())
+            else {
+                continue;
+            };
+            if let Some(Value::Object(claude)) =
+                crate::usage::claude_event_limits(&info).and_then(|mut m| m.remove("claude"))
+            {
+                let into = self
+                    .rate_limits
+                    .entry("claude")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(into) = into {
+                    into.extend(claude);
+                }
+            }
         }
     }
 

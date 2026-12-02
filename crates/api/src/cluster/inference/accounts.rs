@@ -11,6 +11,7 @@ use anastro_api_types::inference::{
 };
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Login, NewAccount, Profile};
+use anastro_inference::claude::{self, Pkce};
 use anastro_inference::codex::{self, CodexTokens, DeviceCode, LoginError, Poll};
 use anastro_inference::provider;
 use anastro_inference::{AccountKind, Claims, Credential, Meter, TokenKind};
@@ -42,7 +43,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(revoke_token))
 }
 
-fn user_of(principal: &Principal) -> Result<Uuid, ApiError> {
+pub(super) fn user_of(principal: &Principal) -> Result<Uuid, ApiError> {
     match principal {
         Principal::User { id, .. } => Ok(*id),
         _ => Err(ApiError::new(
@@ -65,7 +66,11 @@ fn not_manager() -> ApiError {
 
 /// An account in one of the caller's orgs, with their role there. Accounts
 /// in other orgs are reported missing.
-async fn account_for(db: &Db, user: Uuid, id: Uuid) -> Result<(Account, String), ApiError> {
+pub(super) async fn account_for(
+    db: &Db,
+    user: Uuid,
+    id: Uuid,
+) -> Result<(Account, String), ApiError> {
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "no such inference account");
     let account = store::get_account(db, id).await?.ok_or_else(missing)?;
     let role = store::org_role(db, account.org_id, user)
@@ -74,7 +79,7 @@ async fn account_for(db: &Db, user: Uuid, id: Uuid) -> Result<(Account, String),
     Ok((account, role))
 }
 
-async fn managed(db: &Db, user: Uuid, id: Uuid) -> Result<Account, ApiError> {
+pub(super) async fn managed(db: &Db, user: Uuid, id: Uuid) -> Result<Account, ApiError> {
     let (account, role) = account_for(db, user, id).await?;
     if !manager(&role) {
         return Err(not_manager());
@@ -281,6 +286,10 @@ async fn link_account(
                     "claude-code accounts take only claude_token credentials",
                 ));
             }
+            if req.claude_token.is_none() {
+                let login = start_claude_login(&inf, &db, org, None, &label, user).await?;
+                return Ok((StatusCode::ACCEPTED, Json(LinkOutcome::Pending { login })));
+            }
             (
                 Profile::default(),
                 None,
@@ -475,6 +484,93 @@ async fn link_credential(
     }
 }
 
+/// Start a Claude sign-in (§17.2): a link with this node's PKCE challenge.
+/// The code Claude's page then shows comes back through
+/// `POST /v1/inference/logins/{id}/code` on any node; this node, which holds
+/// the verifier, trades it for tokens.
+async fn start_claude_login(
+    inf: &Arc<Inference>,
+    db: &Db,
+    org: Uuid,
+    account: Option<Uuid>,
+    label: &str,
+    user: Uuid,
+) -> Result<InferenceLogin, ApiError> {
+    if inf.agents.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Claude Code needs the agents sidecar",
+        ));
+    }
+    let pkce = Pkce::generate();
+    let url = claude::authorize_url(&inf.claude, &pkce);
+    let expires_at =
+        OffsetDateTime::now_utc() + time::Duration::seconds(inf.claude.login_ttl_seconds as i64);
+    let login = store::create_login(
+        db,
+        org,
+        account,
+        AccountKind::ClaudeCode.as_str(),
+        label,
+        "",
+        user,
+        expires_at,
+        Some(&url),
+    )
+    .await?;
+    tokio::spawn(wait_claude_login(
+        inf.clone(),
+        db.clone(),
+        login.clone(),
+        pkce,
+    ));
+    Ok(login_view(inf, login))
+}
+
+async fn wait_claude_login(inf: Arc<Inference>, db: Db, login: Login, pkce: Pkce) {
+    let outcome = loop {
+        if OffsetDateTime::now_utc() >= login.expires_at {
+            break Err((
+                "expired",
+                "the code from Claude's page wasn't entered in time".to_owned(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let pasted = match store::take_login_code(&db, login.id).await {
+            Ok(Some(code)) => code,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(login = %login.id, error = %e, "reading a Claude sign-in");
+                continue;
+            }
+        };
+        let tokens = match claude::pasted_code(&pasted, &pkce) {
+            Ok(code) => claude::exchange(&inf.http, &inf.claude, &code, &pkce).await,
+            Err(e) => Err(e),
+        };
+        match tokens {
+            Ok(tokens) => break Ok(tokens),
+            Err(e) => break Err(("failed", e.to_string())),
+        }
+    };
+    let result = match outcome {
+        Ok(tokens) => {
+            let profile = Profile {
+                plan: claude::plan(&inf.http, &inf.claude, &tokens).await,
+                provider_account: tokens.account_uuid.clone(),
+                email: tokens.email.clone(),
+            };
+            link_credential(&inf, &db, &login, profile, Credential::ClaudeOauth(tokens)).await
+        }
+        Err((status, detail)) => store::finish_login(&db, login.id, status, Some(&detail), None)
+            .await
+            .map(drop),
+    };
+    if let Err(e) = result {
+        tracing::error!(login = %login.id, error = %e, "finishing a Claude sign-in");
+    }
+}
+
 /// How long an Antigravity sign-in waits for its code.
 const ANTIGRAVITY_LOGIN_TTL: time::Duration = time::Duration::minutes(15);
 
@@ -592,8 +688,9 @@ async fn wait_antigravity_login(
     }
 }
 
-/// The code Antigravity's page showed after the Google sign-in (or that page's
-/// address), for a pending `antigravity` login. Only who started it may.
+/// The code Claude's or Antigravity's page showed after signing in (or that
+/// page's address), for a pending `claude-code` or `antigravity` login. Only
+/// who started it may.
 #[utoipa::path(
     post,
     path = "/v1/inference/logins/{id}/code",
@@ -622,17 +719,21 @@ async fn login_code(
     if login.started_by != Some(user) {
         return Err(missing());
     }
-    if login.kind != AccountKind::Antigravity.as_str() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "only Antigravity sign-ins take a code",
-        ));
-    }
+    let page = match login.kind.parse::<AccountKind>() {
+        Ok(AccountKind::Antigravity) => "Antigravity's",
+        Ok(AccountKind::ClaudeCode) => "Claude's",
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "only Claude and Antigravity sign-ins take a code",
+            ));
+        }
+    };
     let code = req.code.trim();
     if code.is_empty() || code.len() > 4096 || !code.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "paste the code from Antigravity's page, or that page's whole address",
+            format!("paste the code from {page} page, or that page's whole address"),
         ));
     }
     if !store::set_login_code(&db, id, code).await? {
@@ -798,10 +899,18 @@ async fn reauth_account(
                     .await?;
             return Ok((StatusCode::ACCEPTED, Json(LinkOutcome::Pending { login })));
         }
-        AccountKind::ClaudeCode => (
-            Profile::default(),
-            claude_credential(req.claude_token.as_deref())?,
-        ),
+        AccountKind::ClaudeCode => {
+            if req.claude_token.is_none() {
+                let login =
+                    start_claude_login(&inf, &db, account.org_id, Some(id), &account.label, user)
+                        .await?;
+                return Ok((StatusCode::ACCEPTED, Json(LinkOutcome::Pending { login })));
+            }
+            (
+                Profile::default(),
+                claude_credential(req.claude_token.as_deref())?,
+            )
+        }
         AccountKind::CodexOauth => {
             let Some(auth) = &req.codex_auth else {
                 let login =
@@ -913,6 +1022,9 @@ async fn test_account(
                 let mut stream = resp.bytes_stream();
                 while let Some(Ok(chunk)) = stream.next().await {
                     meter.feed(&chunk);
+                }
+                if meter.completed && account.status == "limited" {
+                    store::clear_limit(&db, account.id, None).await?;
                 }
                 match (meter.completed, meter.error) {
                     (true, _) => None,

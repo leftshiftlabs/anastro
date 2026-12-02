@@ -1129,6 +1129,14 @@ permit (principal in Role::"cluster:operator", action == Action::"rebalance_host
 @id("redeem_enrollment:public")
 permit (principal, action == Action::"redeem_enrollment", resource);
 
+@id("redeem_inference_reset:authenticated")
+permit (principal, action == Action::"redeem_inference_reset", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("refresh_inference_usage:authenticated")
+permit (principal, action == Action::"refresh_inference_usage", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("regenerate_thread_title:project:editor")
 permit (principal, action == Action::"regenerate_thread_title", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

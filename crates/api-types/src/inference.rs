@@ -41,6 +41,9 @@ pub struct InferenceAccount {
     pub email: Option<String>,
     /// Usage-window headers the provider last reported.
     pub limits: serde_json::Value,
+    /// The plan's usage: the provider's windows and reset credits (§17.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AccountUsage>,
     pub credential_version: i64,
     /// The org's default for new threads.
     pub default: bool,
@@ -54,11 +57,112 @@ pub struct InferenceAccount {
     pub last_refresh: Option<OffsetDateTime>,
 }
 
+/// An account's plan usage (§17.3), from the provider's usage endpoint and
+/// what its responses report, whichever is newer for each window.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AccountUsage {
+    pub windows: Vec<UsageWindow>,
+    /// Resets the account can redeem; absent when the provider offers none
+    /// or they can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ResetCredits>,
+    /// When the newest of it was read.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub checked_at: Option<OffsetDateTime>,
+    /// Whether the usage endpoint can be read with this credential: a Codex
+    /// login or a Claude login can; a `claude setup-token` token, an API key or
+    /// Antigravity can't, and show only what responses report.
+    pub probe: UsageProbe,
+    /// Why the last probe failed, or what the credential lacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageProbe {
+    /// Read; or not yet tried.
+    Ok,
+    /// This credential can't read it.
+    Unsupported,
+    /// The last read failed; the windows are from before.
+    Failed,
+}
+
+/// One window the provider counts usage in.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageWindow {
+    /// Stable for the account: `five_hour`, `seven_day`, `primary`, `requests`, …
+    pub id: String,
+    /// `session`, `weekly`, `model` (one model's allowance) or `rate` (an API rate limit).
+    pub kind: String,
+    pub label: String,
+    /// 0-100.
+    pub used_percent: f64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub resets_at: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u32>,
+}
+
+/// Resets the provider lets the account redeem early.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResetCredits {
+    pub available: i64,
+    /// What a reset with no `credit` redeems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub next_expires_at: Option<OffsetDateTime>,
+    /// By kind (a 5-hour, weekly or full reset), when the provider has kinds.
+    #[serde(default)]
+    pub options: Vec<ResetOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResetOption {
+    /// Send as `credit`.
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub available: i64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// `POST /v1/inference/accounts/{id}/reset`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RedeemReset {
+    /// A reset option's `id`; default: the provider's next credit.
+    #[serde(default)]
+    pub credit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetOutcome {
+    /// The limits are refilled; paused threads resume.
+    Reset,
+    /// Nothing was used up, so the credit was kept.
+    NothingToReset,
+    /// An earlier attempt of this redemption already went through.
+    AlreadyRedeemed,
+    /// The account has no reset to redeem.
+    NoCredit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResetResult {
+    pub outcome: ResetOutcome,
+    pub account: InferenceAccount,
+}
+
 /// `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
 /// starts a device-code login unless `codex_auth` imports one; `claude-code`
-/// takes `claude_token` from `claude setup-token`; `antigravity` starts a
-/// Google sign-in through Antigravity's own CLI, finished with
-/// `POST /v1/inference/logins/{id}/code`.
+/// takes `claude_token` from `claude setup-token`, or without one starts a
+/// Claude sign-in (whose page shows a code to paste back); `antigravity`
+/// starts a Google sign-in through Antigravity's own CLI. Paste-back codes go
+/// to `POST /v1/inference/logins/{id}/code`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct LinkAccount {
     /// Org ID or name; default: your personal org, or your only one.
@@ -83,7 +187,8 @@ pub struct LinkAccount {
 }
 
 /// `POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription
-/// token, Codex login to import, or no credential for a new Codex device code.
+/// token, Codex login to import, or no credential for a new Codex device code
+/// or Claude sign-in.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct Reauth {
     /// A replacement token from `claude setup-token`.
@@ -126,9 +231,11 @@ pub struct InferenceLogin {
     pub kind: String,
     pub label: String,
     pub status: LoginStatus,
-    /// Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed.
+    /// Where to sign in: the Codex device page, Claude's sign-in link, or the
+    /// Google link Antigravity's CLI printed.
     pub verification_uri: String,
-    /// The code to enter there; empty for `antigravity`, whose page shows a code to paste back.
+    /// The code to enter there; empty for `claude-code` and `antigravity`,
+    /// whose pages show a code to paste back.
     pub user_code: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
@@ -136,14 +243,15 @@ pub struct InferenceLogin {
     pub detail: Option<String>,
 }
 
-/// `POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after
-/// the Google sign-in, or that page's whole address.
+/// `POST /v1/inference/logins/{id}/code`: the code Claude's or Antigravity's
+/// page showed after signing in, or that page's whole address.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct LoginCode {
     pub code: String,
 }
 
 /// What linking or re-authenticating did.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LinkOutcome {

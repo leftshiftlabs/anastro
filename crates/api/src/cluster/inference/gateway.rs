@@ -601,7 +601,9 @@ fn dialect_of(a: &Account) -> Dialect {
 /// The upstream response to a request on `account`, with its status checked
 /// first: the account usable, within its budget, and the credential fresh. A
 /// Codex 401 refreshes the login and retries once; a limit marks the account
-/// `limited` (§17.3).
+/// `limited` (§17.3). A limited account is still asked, like the provider's
+/// own clients do: its limit may have ended early (a reset redeemed
+/// elsewhere), and the provider answers a limit at once.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send(
     inf: &Inference,
@@ -619,11 +621,6 @@ pub(super) async fn send(
         "needs_reauth" | "not_eligible" | "revoked" => {
             let detail = account.status_detail.as_deref().unwrap_or(&account.status);
             return Err(Refused::needs_reauth(account, detail));
-        }
-        "limited" => {
-            if let Some(until) = account.limited_until.filter(|t| *t > now) {
-                return Err(Refused::limited(account, until));
-            }
         }
         _ => {}
     }
@@ -673,7 +670,7 @@ pub(super) async fn send(
                     client_stream: body["stream"] == true,
                 },
             )
-        } else if let Credential::ClaudeCode { token } = &*cred {
+        } else if let Some(token) = cred.claude_token() {
             let sidecar = inf.agents.as_ref().ok_or_else(|| {
                 Refused::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -748,8 +745,7 @@ pub(super) async fn send(
             });
         }
 
-        if status == StatusCode::UNAUTHORIZED && matches!(&*cred, Credential::Codex(_)) && !retried
-        {
+        if status == StatusCode::UNAUTHORIZED && cred.refreshes() && !retried {
             retried = true;
             (version, cred) = inf.refresh(db, account, version).await?;
             continue;
@@ -774,9 +770,6 @@ pub(super) async fn send(
             store::mark(db, account.id, "limited", Some(detail), Some(until)).await?;
             return Err(Refused::limited(account, until));
         }
-        if status.is_success() && account.status == "limited" {
-            store::mark(db, account.id, "active", None, None).await?;
-        }
         return Ok((resp, prepared));
     }
 }
@@ -795,6 +788,9 @@ struct Recorder {
     meter: Meter,
     /// The upstream body ended.
     ended: bool,
+    /// The account was marked limited when the request went out: a completed
+    /// response means the limit ended early.
+    was_limited: bool,
 }
 
 impl Drop for Recorder {
@@ -828,11 +824,24 @@ impl Drop for Recorder {
             });
         let db = self.db.clone();
         let needs_reauth = m.error_code.as_deref() == Some("authentication_error");
+        let ended_limit = self.was_limited && m.completed;
+        let rate_limits = m.rate_limits.get("claude").cloned();
         let source = self.pause_context;
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         rt.spawn(async move {
+            if let Some(claude) = rate_limits
+                && let Err(e) = store::merge_claude_limits(&db, record.account, claude, &stamp(OffsetDateTime::now_utc())).await
+            {
+                tracing::warn!(error = %e, "recording Claude's rate limits");
+            }
+            if ended_limit {
+                match store::clear_limit(&db, record.account, Some(&record.model)).await {
+                    Ok(threads) => tracing::info!(account = %record.account, threads = threads.len(), "an account's limit ended early"),
+                    Err(e) => tracing::warn!(error = %e, "ending an account's limit"),
+                }
+            }
             if needs_reauth && let Err(e) = store::mark(&db, record.account, "needs_reauth", Some("the provider rejected the account's credentials; re-authenticate the account"), None).await {
                 tracing::warn!(error = %e, "marking an account for re-authentication");
             }
@@ -988,6 +997,7 @@ async fn serve(
         },
         meter: Meter::new(dialect, codex && !prepared.client_stream),
         ended: false,
+        was_limited: account.status == "limited",
     };
     let account_header = HeaderValue::from_str(&account.id.to_string()).expect("uuid is ascii");
 
@@ -1200,6 +1210,7 @@ pub(crate) async fn sample_with(
         },
         meter: Meter::new(s.dialect, codex),
         ended: false,
+        was_limited: account.status == "limited",
     };
     let upstream = |d: String| Refused::new(StatusCode::BAD_GATEWAY, "upstream", d);
     if !status.is_success() {
@@ -1547,7 +1558,7 @@ async fn fetch_claude_catalog(
         .credential(db, account)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    let Credential::ClaudeCode { token } = &*cred else {
+    let Some(token) = cred.claude_token() else {
         return Err("not a Claude subscription credential".into());
     };
     let url = format!("{}/api/model_selector/cc", inf.claude_api);

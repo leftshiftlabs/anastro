@@ -1508,6 +1508,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inference/accounts/{id}/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem one of the account's reset credits (§17.3): the provider refills
+         *     the limits it covers, and threads the account's limit paused resume. Org
+         *     owners and admins only: a credit is spent. A retry after no answer reuses
+         *     the same request, so a credit is never spent twice.
+         */
+        post: operations["redeem_inference_reset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/accounts/{id}/test": {
         parameters: {
             query?: never;
@@ -1522,6 +1544,27 @@ export interface paths {
          *     and limits. Not recorded as anyone's usage.
          */
         post: operations["test_inference_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/accounts/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the account's usage from its provider now. Accounts that can't be
+         *     probed (a `claude setup-token` token, API keys, Antigravity) keep showing
+         *     what their responses reported.
+         */
+        post: operations["refresh_inference_usage"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1595,8 +1638,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * The code Antigravity's page showed after the Google sign-in (or that page's
-         *     address), for a pending `antigravity` login. Only who started it may.
+         * The code Claude's or Antigravity's page showed after signing in (or that
+         *     page's address), for a pending `claude-code` or `antigravity` login. Only
+         *     who started it may.
          */
         post: operations["enter_inference_login_code"];
         delete?: never;
@@ -5285,6 +5329,27 @@ export interface components {
     schemas: {
         /** @enum {string} */
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
+        /**
+         * @description An account's plan usage (§17.3), from the provider's usage endpoint and
+         *     what its responses report, whichever is newer for each window.
+         */
+        AccountUsage: {
+            /**
+             * Format: date-time
+             * @description When the newest of it was read.
+             */
+            checked_at?: string | null;
+            /** @description Why the last probe failed, or what the credential lacks. */
+            detail?: string | null;
+            /**
+             * @description Whether the usage endpoint can be read with this credential: a Codex
+             *     login or a Claude login can; a `claude setup-token` token, an API key or
+             *     Antigravity can't, and show only what responses report.
+             */
+            probe: components["schemas"]["UsageProbe"];
+            reset_credits?: components["schemas"]["ResetCredits"] | null;
+            windows: components["schemas"]["UsageWindow"][];
+        };
         /** @enum {string} */
         ActingKind: "user" | "app";
         /**
@@ -7166,6 +7231,7 @@ export interface components {
             plan?: string | null;
             status: components["schemas"]["AccountStatus"];
             status_detail?: string | null;
+            usage?: components["schemas"]["AccountUsage"] | null;
         };
         /**
          * @description A device-code login: open `verification_uri` on any signed-in device and
@@ -7187,9 +7253,15 @@ export interface components {
             /** Format: uuid */
             org: string;
             status: components["schemas"]["LoginStatus"];
-            /** @description The code to enter there; empty for `antigravity`, whose page shows a code to paste back. */
+            /**
+             * @description The code to enter there; empty for `claude-code` and `antigravity`,
+             *     whose pages show a code to paste back.
+             */
             user_code: string;
-            /** @description Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed. */
+            /**
+             * @description Where to sign in: the Codex device page, Claude's sign-in link, or the
+             *     Google link Antigravity's CLI printed.
+             */
             verification_uri: string;
         };
         InstallUrl: {
@@ -7310,9 +7382,10 @@ export interface components {
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
          *     starts a device-code login unless `codex_auth` imports one; `claude-code`
-         *     takes `claude_token` from `claude setup-token`; `antigravity` starts a
-         *     Google sign-in through Antigravity's own CLI, finished with
-         *     `POST /v1/inference/logins/{id}/code`.
+         *     takes `claude_token` from `claude setup-token`, or without one starts a
+         *     Claude sign-in (whose page shows a code to paste back); `antigravity`
+         *     starts a Google sign-in through Antigravity's own CLI. Paste-back codes go
+         *     to `POST /v1/inference/logins/{id}/code`.
          */
         LinkAccount: {
             api_key?: string | null;
@@ -7363,8 +7436,8 @@ export interface components {
             state: string;
         };
         /**
-         * @description `POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after
-         *     the Google sign-in, or that page's whole address.
+         * @description `POST /v1/inference/logins/{id}/code`: the code Claude's or Antigravity's
+         *     page showed after signing in, or that page's whole address.
          */
         LoginCode: {
             code: string;
@@ -8417,7 +8490,8 @@ export interface components {
         };
         /**
          * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription
-         *     token, Codex login to import, or no credential for a new Codex device code.
+         *     token, Codex login to import, or no credential for a new Codex device code
+         *     or Claude sign-in.
          */
         Reauth: {
             api_key?: string | null;
@@ -8461,6 +8535,11 @@ export interface components {
             name: string;
             /** @description An invite's new user's name. Default: the email. */
             user_name?: string | null;
+        };
+        /** @description `POST /v1/inference/accounts/{id}/reset`. */
+        RedeemReset: {
+            /** @description A reset option's `id`; default: the provider's next credit. */
+            credit?: string | null;
         };
         /** @description `anastroctl cluster fs reindex --since <T>`. */
         Reindex: {
@@ -8529,6 +8608,33 @@ export interface components {
             /** @description The person's words, quoted. */
             request: string;
             subjects: string[];
+        };
+        /** @description Resets the provider lets the account redeem early. */
+        ResetCredits: {
+            /** Format: int64 */
+            available: number;
+            /** @description What a reset with no `credit` redeems. */
+            next?: string | null;
+            /** Format: date-time */
+            next_expires_at?: string | null;
+            /** @description By kind (a 5-hour, weekly or full reset), when the provider has kinds. */
+            options?: components["schemas"]["ResetOption"][];
+        };
+        ResetOption: {
+            /** Format: int64 */
+            available: number;
+            description: string;
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** @description Send as `credit`. */
+            id: string;
+            label: string;
+        };
+        /** @enum {string} */
+        ResetOutcome: "reset" | "nothing_to_reset" | "already_redeemed" | "no_credit";
+        ResetResult: {
+            account: components["schemas"]["InferenceAccount"];
+            outcome: components["schemas"]["ResetOutcome"];
         };
         /** @description `POST /v1/machines/{id}/restore` (§14.8). */
         RestoreMachine: {
@@ -9746,6 +9852,11 @@ export interface components {
             user?: string | null;
         };
         UsageLimit: {
+            /**
+             * Format: uuid
+             * @description The inference account whose limit paused it.
+             */
+            account?: string | null;
             auto_resume: boolean;
             /** Format: uuid */
             id: string;
@@ -9756,6 +9867,25 @@ export interface components {
              * @description Includes a later snooze by the person who armed auto-resume.
              */
             resume_at?: string | null;
+        };
+        /** @enum {string} */
+        UsageProbe: "ok" | "unsupported" | "failed";
+        /** @description One window the provider counts usage in. */
+        UsageWindow: {
+            /** @description Stable for the account: `five_hour`, `seven_day`, `primary`, `requests`, … */
+            id: string;
+            /** @description `session`, `weekly`, `model` (one model's allowance) or `rate` (an API rate limit). */
+            kind: string;
+            label: string;
+            /** Format: date-time */
+            resets_at?: string | null;
+            /**
+             * Format: double
+             * @description 0-100.
+             */
+            used_percent: number;
+            /** Format: int32 */
+            window_minutes?: number | null;
         };
         /** @description A user, as cluster admins see them (§18.1). */
         User: {
@@ -13387,6 +13517,65 @@ export interface operations {
             };
         };
     };
+    redeem_inference_reset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedeemReset"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetResult"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The provider refused the reset */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The provider didn't answer; retry */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     test_inference_account: {
         parameters: {
             query?: never;
@@ -13416,6 +13605,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    refresh_inference_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceAccount"];
                 };
             };
             404: {

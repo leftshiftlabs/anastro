@@ -153,7 +153,11 @@ export async function claudeMessages(body: ClaudeRequest, token: string, signal:
             } else if (message.type === "assistant" && message.error) {
               const type = message.error === "rate_limit" ? "rate_limit_error" : message.error === "authentication_failed" ? "authentication_error" : "api_error";
               throw new ClaudeError(type, message.message.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n") || message.error);
-            } else if (message.type === "rate_limit_event" && message.rate_limit_info.status === "rejected") {
+            } else if (message.type === "rate_limit_event") {
+              // A comment: callers ignore it; the gateway records the account's windows from it.
+              const { status, rateLimitType, utilization, resetsAt } = message.rate_limit_info;
+              sink.enqueue(new TextEncoder().encode(`: anastro-rate-limit ${JSON.stringify({ status, rateLimitType, utilization, resetsAt })}\n\n`));
+              if (status !== "rejected") continue;
               const reset = message.rate_limit_info.resetsAt;
               throw new ClaudeError("rate_limit_error", "Claude subscription usage limit reached", reset ? Math.max(1, Math.ceil(reset - Date.now() / 1000)) : undefined);
             } else if (message.type === "result") {

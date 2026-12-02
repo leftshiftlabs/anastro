@@ -103,7 +103,7 @@ pub struct Thread {
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, coalesce(p.model, t.model) as model, \
      t.forked_from, t.forked_at_entry, t.side_of, t.spawned_by, t.kind, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
      p.effort, p.fast, p.waiting_on, p.clear_pending, greatest(t.created_at, p.updated_at) as last_activity_at, \
-     (select jsonb_build_object('id', r.id, 'reset_at', r.reset_at, 'auto_resume', r.auto_resume, \
+     (select jsonb_build_object('id', r.id, 'account', r.account, 'reset_at', r.reset_at, 'auto_resume', r.auto_resume, \
           'resume_at', case when r.auto_resume then greatest(r.reset_at, \
              (select s.snoozed_until from threads.thread_user_state s where s.thread_id = r.thread_id and s.user_id = r.armed_by)) end) \
         from threads.limit_recovery r where r.thread_id = t.id and p.status = 'failed' \

@@ -116,6 +116,9 @@ pub struct Thread {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UsageLimit {
     pub id: Uuid,
+    /// The inference account whose limit paused it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub reset_at: OffsetDateTime,
     pub auto_resume: bool,

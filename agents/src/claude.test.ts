@@ -97,6 +97,18 @@ test("reports subscription limits and invalid credentials as gateway errors", as
   }
 });
 
+test("reports rate-limit windows to the gateway in comments callers ignore", async () => {
+  const resetsAt = Math.ceil(Date.now() / 1000) + 600;
+  const info = { status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.9, resetsAt, overageStatus: "rejected" };
+  const response = await claudeMessages({ ...body, stream: true }, token, new AbortController().signal, runner([{ type: "rate_limit_event", rate_limit_info: info }, start, ...finish()]));
+  const text = await response.text();
+  expect(text).toContain(`: anastro-rate-limit {"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.9,"resetsAt":${resetsAt}}\n\n`);
+  expect(text).not.toContain("overageStatus");
+  expect(text).toContain("event: message_stop");
+  const assembled = await claudeMessages({ ...body, stream: false }, token, new AbortController().signal, runner([{ type: "rate_limit_event", rate_limit_info: info }, start, ...finish()]));
+  expect(assembled.status).toBe(200);
+});
+
 test("aborting a caller interrupts its native query and cleans up", async () => {
   const abort = new AbortController();
   let directory = "";

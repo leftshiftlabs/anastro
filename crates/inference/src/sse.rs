@@ -11,6 +11,9 @@ pub struct Event {
 
 #[derive(Debug, Default)]
 pub struct Parser {
+    /// `: anastro-…` comment lines, without the `: `. Clients ignore comments,
+    /// so the agents sidecar reports to the gateway in them.
+    pub comments: Vec<String>,
     buf: Vec<u8>,
     event: String,
     data: Vec<String>,
@@ -34,7 +37,11 @@ impl Parser {
                 }
                 continue;
             }
-            if line.starts_with(':') {
+            if let Some(comment) = line.strip_prefix(':') {
+                let comment = comment.trim_start();
+                if comment.starts_with("anastro-") {
+                    self.comments.push(comment.to_owned());
+                }
                 continue;
             }
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
@@ -68,7 +75,7 @@ mod tests {
     #[test]
     fn splits_across_chunks() {
         let mut p = Parser::default();
-        let stream = b": comment\r\nevent: response.created\r\ndata: {\"a\":1}\r\n\r\ndata: one\ndata: two\n\ndata: [DONE]\n\n";
+        let stream = b": comment\r\n: anastro-x {}\nevent: response.created\r\ndata: {\"a\":1}\r\n\r\ndata: one\ndata: two\n\ndata: [DONE]\n\n";
         let mut events = Vec::new();
         for chunk in stream.chunks(5) {
             events.extend(p.feed(chunk));
@@ -90,6 +97,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(p.comments, ["anastro-x {}"]);
         assert_eq!(
             Parser::default().feed(encode("error", "x\ny").as_bytes()),
             [Event {

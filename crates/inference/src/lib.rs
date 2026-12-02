@@ -1,14 +1,17 @@
 //! Inference accounts and the gateway's provider side (§17): credential
-//! sealing, gateway tokens, the Codex device-code login and refresh, and how
+//! sealing, gateway tokens, the Codex device-code and Claude logins and their
+//! refresh, plan usage and reset credits, and how
 //! each account kind's requests are adapted, forwarded and metered. The HTTP
 //! handlers and Postgres state live in `anastro-api` and `anastro-db`.
 
+pub mod claude;
 pub mod codex;
 pub mod crypto;
 pub mod models;
 pub mod provider;
 pub mod sse;
 pub mod token;
+pub mod usage;
 
 use std::fmt;
 use std::str::FromStr;

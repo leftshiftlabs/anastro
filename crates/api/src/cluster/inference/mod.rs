@@ -11,6 +11,7 @@ pub(crate) mod agent;
 mod gateway;
 mod reach;
 pub mod rekey;
+pub mod usage;
 
 pub(crate) use gateway::{OnBehalf, Serving, complete, sample, sample_with, serving_pinned};
 
@@ -18,9 +19,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anastro_api_types::inference::{AccountStatus, InferenceAccount};
+use anastro_api_types::inference::{AccountStatus, AccountUsage, InferenceAccount, UsageProbe};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Profile, SealedRow};
+use anastro_inference::claude::{self, ClaudeConfig};
 use anastro_inference::codex::{self, CodexConfig, CodexModel, RefreshError};
 use anastro_inference::{AccountKind, Claims, Credential, Kek, Sealed, Signer, TokenKind};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
@@ -36,6 +38,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(accounts::router())
         .merge(gateway::router())
         .merge(rekey::router())
+        .merge(usage::router())
 }
 
 /// The longest personal token by default (`inference.token_ttl.personal_max`).
@@ -47,6 +50,8 @@ pub struct Inference {
     kek: Kek,
     signer: Signer,
     codex: CodexConfig,
+    /// How Claude logins sign in and refresh, and where their usage is read.
+    claude: ClaudeConfig,
     http: reqwest::Client,
     /// The node-local agents sidecar, which runs the native subscription runtimes (Claude Code, Antigravity).
     agents: Option<anastro_agents_client::Client>,
@@ -79,6 +84,7 @@ impl Inference {
             kek,
             signer,
             codex: CodexConfig::pinned(),
+            claude: ClaudeConfig::pinned(),
             http: reach::client(false),
             agents: None,
             personal_max: PERSONAL_MAX,
@@ -97,9 +103,16 @@ impl Inference {
         self
     }
 
-    /// Read Claude subscription accounts' model catalog from `base` (tests).
+    /// Read Claude subscription accounts' model catalog, usage and resets
+    /// from `base` (tests).
     pub fn with_claude_api(mut self, base: &str) -> Self {
         self.claude_api = base.trim_end_matches('/').into();
+        self.claude.api = self.claude_api.clone();
+        self
+    }
+
+    pub fn with_claude(mut self, claude: ClaudeConfig) -> Self {
+        self.claude = claude;
         self
     }
 
@@ -246,15 +259,15 @@ impl Inference {
                 self.cache(account.id, row.version, cred)
             }
         };
+        let now = OffsetDateTime::now_utc();
         match &*cred {
-            Credential::Codex(t) if t.stale(OffsetDateTime::now_utc()) => {
-                self.refresh(db, account, version).await
-            }
+            Credential::Codex(t) if t.stale(now) => self.refresh(db, account, version).await,
+            Credential::ClaudeOauth(t) if t.stale(now) => self.refresh(db, account, version).await,
             _ => Ok((version, cred)),
         }
     }
 
-    /// Refresh a Codex login under the account's lock (§17.3). If another
+    /// Refresh a Codex or Claude login under the account's lock (§17.3). If another
     /// node refreshed since `seen` was read, its tokens are used instead:
     /// refresh tokens rotate, so two refreshes would break the account.
     async fn refresh(
@@ -274,19 +287,37 @@ impl Inference {
             tx.commit().await?;
             return Ok(self.cache(account.id, row.version, cred));
         }
-        let Credential::Codex(tokens) = &cred else {
-            tx.commit().await?;
-            return Ok(self.cache(account.id, row.version, cred));
+        let refreshed = match &cred {
+            Credential::Codex(tokens) => {
+                codex::refresh(&self.http, &self.codex, tokens)
+                    .await
+                    .map(|new| {
+                        let claims = codex::id_claims(&new.id_token);
+                        let profile = Profile {
+                            plan: claims.plan,
+                            provider_account: new.account_id.clone(),
+                            email: claims.email,
+                        };
+                        (profile, Credential::Codex(new))
+                    })
+            }
+            Credential::ClaudeOauth(tokens) => claude::refresh(&self.http, &self.claude, tokens)
+                .await
+                .map(|new| {
+                    let profile = Profile {
+                        plan: None,
+                        provider_account: new.account_uuid.clone(),
+                        email: new.email.clone(),
+                    };
+                    (profile, Credential::ClaudeOauth(new))
+                }),
+            _ => {
+                tx.commit().await?;
+                return Ok(self.cache(account.id, row.version, cred));
+            }
         };
-        match codex::refresh(&self.http, &self.codex, tokens).await {
-            Ok(new) => {
-                let claims = codex::id_claims(&new.id_token);
-                let profile = Profile {
-                    plan: claims.plan,
-                    provider_account: new.account_id.clone(),
-                    email: claims.email,
-                };
-                let new = Credential::Codex(new);
+        match refreshed {
+            Ok((profile, new)) => {
                 let version = store::save_refreshed(&mut tx, account.id, &profile, |v| {
                     self.seal(account.org_id, account.id, v, &new)
                 })
@@ -439,6 +470,12 @@ impl IntoResponse for Refused {
 }
 
 fn account_view(a: Account) -> InferenceAccount {
+    let usage = usage_view(
+        &kind_of(&a),
+        &a.limits,
+        a.usage.as_ref(),
+        OffsetDateTime::now_utc(),
+    );
     let status = match a.status.as_str() {
         // A limit that has reset reads as active until the next request says otherwise.
         "limited"
@@ -465,6 +502,7 @@ fn account_view(a: Account) -> InferenceAccount {
         plan: a.plan,
         account_id: a.provider_account,
         email: a.email,
+        usage,
         limits: a.limits,
         credential_version: a.credential_version,
         default: a.is_default,
@@ -473,6 +511,91 @@ fn account_view(a: Account) -> InferenceAccount {
         linked_at: a.linked_at,
         last_refresh: a.last_refresh,
     }
+}
+
+/// The account's usage as people see it: per window, the newer of the last
+/// probe and what responses since reported; a window past its reset reads as
+/// unused.
+fn usage_view(
+    kind: &AccountKind,
+    limits: &serde_json::Value,
+    probed: Option<&serde_json::Value>,
+    now: OffsetDateTime,
+) -> Option<AccountUsage> {
+    use anastro_inference::usage::{Window, from_limits};
+    let stamp = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str()).and_then(|s| {
+            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    let observed = stamp(limits.get("observed_at"));
+    let live = from_limits(limits);
+    let probe: Option<usage::Probed> = probed.and_then(|v| serde_json::from_value(v.clone()).ok());
+    let probe_at = probe.as_ref().and_then(|p| p.checked_at);
+    let mut windows: Vec<Window> = probe
+        .as_ref()
+        .map(|p| p.windows.clone())
+        .unwrap_or_default();
+    for w in live {
+        match windows.iter_mut().find(|p| p.id == w.id) {
+            Some(p) if observed >= probe_at => *p = w,
+            Some(_) => {}
+            None => windows.push(w),
+        }
+    }
+    let probe_state = match probe.as_ref().and_then(|p| p.error.as_ref()) {
+        Some(e) if e.kind == "unsupported" => UsageProbe::Unsupported,
+        Some(_) => UsageProbe::Failed,
+        None if probe.is_none() && !usage::probes(*kind) => UsageProbe::Unsupported,
+        None => UsageProbe::Ok,
+    };
+    if windows.is_empty() && probe.is_none() {
+        return None;
+    }
+    let detail = probe
+        .as_ref()
+        .and_then(|p| p.error.as_ref())
+        .map(|e| e.detail.clone());
+    Some(AccountUsage {
+        windows: windows
+            .into_iter()
+            .map(|mut w| {
+                if w.resets_at.is_some_and(|t| t <= now) {
+                    w.used_percent = 0.0;
+                    w.resets_at = None;
+                }
+                anastro_api_types::inference::UsageWindow {
+                    id: w.id,
+                    kind: w.kind,
+                    label: w.label,
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at,
+                    window_minutes: w.window_minutes,
+                }
+            })
+            .collect(),
+        reset_credits: probe.and_then(|p| p.reset_credits).map(|c| {
+            anastro_api_types::inference::ResetCredits {
+                available: c.available,
+                next: c.next,
+                next_expires_at: c.next_expires_at,
+                options: c
+                    .options
+                    .into_iter()
+                    .map(|o| anastro_api_types::inference::ResetOption {
+                        id: o.id,
+                        label: o.label,
+                        description: o.description,
+                        available: o.available,
+                        expires_at: o.expires_at,
+                    })
+                    .collect(),
+            }
+        }),
+        checked_at: observed.max(probe_at),
+        probe: probe_state,
+        detail,
+    })
 }
 
 fn kind_of(a: &Account) -> AccountKind {

@@ -4777,6 +4777,88 @@
         ]
       }
     },
+    "/v1/inference/accounts/{id}/reset": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Redeem one of the account's reset credits (§17.3): the provider refills\nthe limits it covers, and threads the account's limit paused resume. Org\nowners and admins only: a credit is spent. A retry after no answer reuses\nthe same request, so a credit is never spent twice.",
+        "operationId": "redeem_inference_reset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The provider refused the reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The provider didn't answer; retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/inference/accounts/{id}/test": {
       "post": {
         "tags": [
@@ -4820,6 +4902,49 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/accounts/{id}/usage": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Read the account's usage from its provider now. Accounts that can't be\nprobed (a `claude setup-token` token, API keys, Antigravity) keep showing\nwhat their responses reported.",
+        "operationId": "refresh_inference_usage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceAccount"
                 }
               }
             }
@@ -5003,7 +5128,7 @@
         "tags": [
           "inference"
         ],
-        "summary": "The code Antigravity's page showed after the Google sign-in (or that page's\naddress), for a pending `antigravity` login. Only who started it may.",
+        "summary": "The code Claude's or Antigravity's page showed after signing in (or that\npage's address), for a pending `claude-code` or `antigravity` login. Only\nwho started it may.",
         "operationId": "enter_inference_login_code",
         "parameters": [
           {
@@ -20303,6 +20428,52 @@
           "revoked"
         ]
       },
+      "AccountUsage": {
+        "type": "object",
+        "description": "An account's plan usage (§17.3), from the provider's usage endpoint and\nwhat its responses report, whichever is newer for each window.",
+        "required": [
+          "windows",
+          "probe"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the newest of it was read."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last probe failed, or what the credential lacks."
+          },
+          "probe": {
+            "$ref": "#/components/schemas/UsageProbe",
+            "description": "Whether the usage endpoint can be read with this credential: a Codex\nlogin or a Claude login can; a `claude setup-token` token, an API key or\nAntigravity can't, and show only what responses report."
+          },
+          "reset_credits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResetCredits",
+                "description": "Resets the account can redeem; absent when the provider offers none\nor they can't be read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageWindow"
+            }
+          }
+        }
+      },
       "ActingKind": {
         "type": "string",
         "enum": [
@@ -25539,6 +25710,17 @@
               "string",
               "null"
             ]
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccountUsage",
+                "description": "The plan's usage: the provider's windows and reset credits (§17.3)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -25593,11 +25775,11 @@
           },
           "user_code": {
             "type": "string",
-            "description": "The code to enter there; empty for `antigravity`, whose page shows a code to paste back."
+            "description": "The code to enter there; empty for `claude-code` and `antigravity`,\nwhose pages show a code to paste back."
           },
           "verification_uri": {
             "type": "string",
-            "description": "Where to sign in: the Codex device page, or the Google link Antigravity's CLI printed."
+            "description": "Where to sign in: the Codex device page, Claude's sign-in link, or the\nGoogle link Antigravity's CLI printed."
           }
         }
       },
@@ -25930,7 +26112,7 @@
       },
       "LinkAccount": {
         "type": "object",
-        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one; `claude-code`\ntakes `claude_token` from `claude setup-token`; `antigravity` starts a\nGoogle sign-in through Antigravity's own CLI, finished with\n`POST /v1/inference/logins/{id}/code`.",
+        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one; `claude-code`\ntakes `claude_token` from `claude setup-token`, or without one starts a\nClaude sign-in (whose page shows a code to paste back); `antigravity`\nstarts a Google sign-in through Antigravity's own CLI. Paste-back codes go\nto `POST /v1/inference/logins/{id}/code`.",
         "required": [
           "kind"
         ],
@@ -26083,7 +26265,7 @@
       },
       "LoginCode": {
         "type": "object",
-        "description": "`POST /v1/inference/logins/{id}/code`: the code Antigravity's page showed after\nthe Google sign-in, or that page's whole address.",
+        "description": "`POST /v1/inference/logins/{id}/code`: the code Claude's or Antigravity's\npage showed after signing in, or that page's whole address.",
         "required": [
           "code"
         ],
@@ -29070,7 +29252,7 @@
       },
       "Reauth": {
         "type": "object",
-        "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription\ntoken, Codex login to import, or no credential for a new Codex device code.",
+        "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription\ntoken, Codex login to import, or no credential for a new Codex device code\nor Claude sign-in.",
         "properties": {
           "api_key": {
             "type": [
@@ -29179,6 +29361,19 @@
               "null"
             ],
             "description": "An invite's new user's name. Default: the email."
+          }
+        }
+      },
+      "RedeemReset": {
+        "type": "object",
+        "description": "`POST /v1/inference/accounts/{id}/reset`.",
+        "properties": {
+          "credit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A reset option's `id`; default: the provider's next credit."
           }
         }
       },
@@ -29357,6 +29552,96 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ResetCredits": {
+        "type": "object",
+        "description": "Resets the provider lets the account redeem early.",
+        "required": [
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a reset with no `credit` redeems."
+          },
+          "next_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResetOption"
+            },
+            "description": "By kind (a 5-hour, weekly or full reset), when the provider has kinds."
+          }
+        }
+      },
+      "ResetOption": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "description",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "description": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "description": "Send as `credit`."
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "ResetOutcome": {
+        "type": "string",
+        "enum": [
+          "reset",
+          "nothing_to_reset",
+          "already_redeemed",
+          "no_credit"
+        ]
+      },
+      "ResetResult": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/InferenceAccount"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ResetOutcome"
           }
         }
       },
@@ -32985,6 +33270,14 @@
           "auto_resume"
         ],
         "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The inference account whose limit paused it."
+          },
           "auto_resume": {
             "type": "boolean"
           },
@@ -33003,6 +33296,57 @@
             ],
             "format": "date-time",
             "description": "Includes a later snooze by the person who armed auto-resume."
+          }
+        }
+      },
+      "UsageProbe": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "unsupported",
+          "failed"
+        ]
+      },
+      "UsageWindow": {
+        "type": "object",
+        "description": "One window the provider counts usage in.",
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "used_percent"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable for the account: `five_hour`, `seven_day`, `primary`, `requests`, …"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`session`, `weekly`, `model` (one model's allowance) or `rate` (an API rate limit)."
+          },
+          "label": {
+            "type": "string"
+          },
+          "resets_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "used_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "0-100."
+          },
+          "window_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
