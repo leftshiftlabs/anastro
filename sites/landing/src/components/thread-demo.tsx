@@ -85,7 +85,7 @@ export function ThreadDemo() {
                 <button
                   type="button"
                   onClick={() => setRolledTo(null)}
-                  className="rounded-md border border-rule bg-panel px-2.5 py-1 text-sm hover:border-muted"
+                  className="border border-rule bg-panel px-2.5 py-1 text-sm hover:border-muted"
                 >
                   Roll forward
                 </button>
@@ -124,7 +124,7 @@ function Row({
           <button
             type="button"
             onClick={onRollBack}
-            className="-ml-1 cursor-pointer rounded px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-55 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+            className="-ml-1 cursor-pointer px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-55 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
           >
             Roll back here
           </button>
@@ -132,7 +132,7 @@ function Row({
       </div>
       <div className="min-w-0">
         {entry.kind === "tool" ? (
-          <div className="rounded-md bg-bg px-2.5 py-1.5 font-mono text-[0.78rem] leading-relaxed">
+          <div className="bg-bg px-2.5 py-1.5 font-mono text-[0.78rem] leading-relaxed">
             <div className="break-words">
               <span className="text-muted">{entry.tool}</span> {entry.command}
             </div>

@@ -202,8 +202,8 @@ const steps: { title: string; text: string; command: string }[] = [
 function Home() {
   return (
     <>
-      <section className="mx-auto max-w-6xl px-5 pt-6 pb-10 sm:px-8 lg:pt-10">
-        <div className="grid gap-10 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:items-stretch">
+      <section className="mx-auto max-w-6xl px-5 pt-4 pb-8 sm:px-8 lg:pt-6">
+        <div className="grid gap-8 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:items-stretch">
           <div className="flex flex-col">
             <SectionMark n={1} tag="open-source appliance OS" />
             <h1
@@ -212,12 +212,12 @@ function Home() {
             >
               Own your agent software factory.
             </h1>
-            <p className="prose-measure m-0 mt-7 text-lg text-muted">
+            <p className="prose-measure m-0 mt-5 text-lg text-muted">
               An immutable, git-driven OS combining a multi-provider thread control plane with
               isolated Linux microVMs on hardware you own. Start solo on one box from a signed
               installer ISO, then turn on HA, secrets, GitHub workflows, and org controls via git.
             </p>
-            <div className="mt-8 flex flex-wrap items-start gap-3 lg:mt-auto lg:pt-10">
+            <div className="mt-6 flex flex-wrap items-start gap-3 lg:mt-auto lg:pt-6">
               <DownloadIso />
               <a
                 href={`${docsUrl}/start/quickstart/`}
@@ -232,7 +232,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule">
-        <div className="fluted relative h-48 overflow-hidden bg-[linear-gradient(90deg,var(--kelp-0),var(--kelp-25)_35%,var(--kelp-25)_65%,var(--kelp-0))] sm:h-56 lg:h-64">
+        <div className="fluted relative h-36 overflow-hidden bg-[linear-gradient(90deg,var(--kelp-0),var(--kelp-25)_35%,var(--kelp-25)_65%,var(--kelp-0))] sm:h-44 lg:h-52">
           <div className="absolute inset-0 flex flex-col">
             <Network />
           </div>
@@ -241,7 +241,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel">
-        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
           <SectionMark n={2} tag="compare" />
           <h2 className="display m-0 max-w-[26ch] text-3xl sm:text-4xl">
             The agent control plane and the sandboxes, on hardware you own
@@ -253,33 +253,33 @@ function Home() {
             appliance OS.
           </p>
 
-          <div className="mt-10 overflow-x-auto border border-rule bg-bg">
+          <div className="mt-8 overflow-x-auto border border-rule bg-bg">
             <table className="w-full min-w-[46rem] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-rule">
-                  <th className="w-[10.5rem] px-4 py-4 font-medium text-muted" scope="col">
+                  <th className="w-[10.5rem] px-4 py-3 font-medium text-muted" scope="col">
                     Capability
                   </th>
-                  <th className="px-4 py-4 font-medium" scope="col">
+                  <th className="px-4 py-3 font-medium" scope="col">
                     <span className="block text-ink">Local orchestrators</span>
                     <span className="mt-0.5 block text-xs font-normal text-muted">
                       T3 Code, Orca, Conductor
                     </span>
                   </th>
-                  <th className="px-4 py-4 font-medium" scope="col">
+                  <th className="px-4 py-3 font-medium" scope="col">
                     <span className="block text-ink">Cloud sandboxes</span>
                     <span className="mt-0.5 block text-xs font-normal text-muted">
                       boat.dev, Sprites, E2B
                     </span>
                   </th>
-                  <th className="px-4 py-4 font-medium" scope="col">
+                  <th className="px-4 py-3 font-medium" scope="col">
                     <span className="block text-ink">DIY self-hosted</span>
                     <span className="mt-0.5 block text-xs font-normal text-muted">
                       Coder + Terraform / K8s
                     </span>
                   </th>
                   <th
-                    className="border-l border-agent/35 bg-agent/10 px-4 py-4 font-medium"
+                    className="border-l border-agent/35 bg-agent/10 px-4 py-3 font-medium"
                     scope="col"
                   >
                     <span className="block text-agent">Anastro</span>
@@ -292,13 +292,13 @@ function Home() {
               <tbody>
                 {comparisons.map((row) => (
                   <tr key={row.dimension} className="border-t border-rule align-top">
-                    <th className="px-4 py-3.5 font-medium text-ink" scope="row">
+                    <th className="px-4 py-3 font-medium text-ink" scope="row">
                       {row.dimension}
                     </th>
-                    <td className="px-4 py-3.5 text-muted">{row.local}</td>
-                    <td className="px-4 py-3.5 text-muted">{row.cloud}</td>
-                    <td className="px-4 py-3.5 text-muted">{row.diy}</td>
-                    <td className="border-l border-agent/35 bg-agent/5 px-4 py-3.5 font-medium text-ink">
+                    <td className="px-4 py-3 text-muted">{row.local}</td>
+                    <td className="px-4 py-3 text-muted">{row.cloud}</td>
+                    <td className="px-4 py-3 text-muted">{row.diy}</td>
+                    <td className="border-l border-agent/35 bg-agent/5 px-4 py-3 font-medium text-ink">
                       {row.anastro}
                     </td>
                   </tr>
@@ -310,7 +310,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule">
-        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
           <div className="max-w-3xl">
             <SectionMark n={3} tag="git-ops" />
             <h2 className="display m-0 text-3xl sm:text-4xl">
@@ -324,12 +324,12 @@ function Home() {
             </p>
           </div>
 
-          <div className="mt-12 grid gap-10 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start">
-            <ol className="m-0 grid list-none gap-8 p-0">
+          <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start">
+            <ol className="m-0 grid list-none gap-6 p-0">
               {stages.map((stage) => (
                 <li
                   key={stage.step}
-                  className="grid gap-3 border-t border-rule pt-6 sm:grid-cols-[3.25rem_1fr]"
+                  className="grid gap-3 border-t border-rule pt-5 sm:grid-cols-[3.25rem_1fr]"
                 >
                   <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-2">
                     <span className="font-mono text-sm text-muted">{stage.step}</span>
@@ -366,7 +366,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel">
-        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
           <div className="flex flex-wrap items-end justify-between gap-6">
             <div>
               <SectionMark n={4} tag="guardrails" />
@@ -387,9 +387,9 @@ function Home() {
             </Link>
           </div>
 
-          <div className="mt-10 grid gap-8 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="mt-8 grid gap-x-8 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
             {controls.map((control) => (
-              <article key={control.title} className="border-t border-rule pt-5">
+              <article key={control.title} className="border-t border-rule pt-4">
                 <h3 className="m-0 text-lg font-semibold">{control.title}</h3>
                 <p className="mt-2.5 mb-0 text-[0.94rem] text-muted">{control.text}</p>
               </article>
@@ -399,20 +399,20 @@ function Home() {
       </section>
 
       <section className="border-t border-rule">
-        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
-          <div className="grid gap-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
+        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
+          <div className="grid gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-12">
             <div>
               <SectionMark n={5} tag="snapshots" />
               <h2 className="display m-0 text-3xl sm:text-4xl">
                 Rewind a thread, and its files with it
               </h2>
-              <p className="prose-measure mt-5 text-muted">
+              <p className="prose-measure mt-4 text-muted">
                 Because the thread control plane and microVM storage are one system, every command
                 that changes files snapshots the workspace beside the step. Roll back to any turn
                 and each machine rewinds with the conversation; undone steps stay on a side branch
                 you can return to.
               </p>
-              <dl className="m-0 mt-8 grid gap-4">
+              <dl className="m-0 mt-6 grid gap-3">
                 {threadHighlights.map(([title, text]) => (
                   <div key={title} className="border-t border-rule pt-4">
                     <dt className="text-[0.95rem] font-semibold">{title}</dt>
@@ -424,11 +424,11 @@ function Home() {
             <ThreadDemo />
           </div>
 
-          <div className="mt-16 grid gap-8 border-t border-rule pt-14 sm:grid-cols-2">
+          <div className="mt-12 grid gap-x-8 gap-y-6 border-t border-rule pt-10 sm:grid-cols-2">
             {workflows.map((workflow) => (
-              <article key={workflow.title} className="flex flex-col border-t border-rule pt-5">
+              <article key={workflow.title} className="flex flex-col border-t border-rule pt-4">
                 <h3 className="m-0 text-lg font-semibold">{workflow.title}</h3>
-                <p className="prose-measure mt-3 text-muted">{workflow.text}</p>
+                <p className="prose-measure mt-2 mb-4 text-muted">{workflow.text}</p>
                 <a
                   href={`${docsUrl}${workflow.path}`}
                   className="mt-auto text-agent underline underline-offset-4"
@@ -442,7 +442,7 @@ function Home() {
       </section>
 
       <section className="border-t border-rule bg-panel text-ink">
-        <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+        <div className="mx-auto max-w-6xl px-5 py-12 sm:px-8 sm:py-14">
           <SectionMark n={6} tag="install" />
           <h2 className="display m-0 text-3xl sm:text-4xl">Boot your first node</h2>
           <p className="prose-measure mt-4 text-muted">
@@ -451,22 +451,22 @@ function Home() {
             the scheduler, and the agent runtime built in.
           </p>
 
-          <ol className="m-0 mt-10 grid list-none grid-cols-1 gap-8 p-0 md:grid-cols-2">
+          <ol className="m-0 mt-8 grid list-none grid-cols-1 gap-x-8 gap-y-6 p-0 md:grid-cols-2">
             {steps.map((step, i) => (
               <li key={step.title} className="flex min-w-0 flex-col">
-                <span className="display text-3xl text-muted/60" aria-hidden>
-                  {i + 1}
+                <span className="font-mono text-sm text-muted" aria-hidden>
+                  {String(i + 1).padStart(2, "0")}
                 </span>
-                <h3 className="mt-2 mb-0 text-lg font-semibold">{step.title}</h3>
+                <h3 className="mt-1 mb-0 text-lg font-semibold">{step.title}</h3>
                 <p className="mt-1.5 mb-3 text-[0.95rem] text-muted">{step.text}</p>
-                <code className="mt-auto block overflow-x-auto rounded-md border border-rule bg-bg px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
+                <code className="mt-auto block overflow-x-auto border border-rule bg-bg px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
                   {step.command}
                 </code>
               </li>
             ))}
           </ol>
 
-          <div className="mt-10 flex flex-wrap items-center justify-between gap-4 border border-rule bg-bg px-4 py-4">
+          <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border border-rule bg-bg px-4 py-4">
             <div className="min-w-0">
               <p className="m-0 text-sm font-semibold text-ink">
                 One-command upgrades from signed releases
@@ -476,12 +476,12 @@ function Home() {
                 rolls back automatically if a node fails health checks.
               </p>
             </div>
-            <code className="block max-w-full overflow-x-auto rounded-md border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
+            <code className="block max-w-full overflow-x-auto border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
               anastroctl cluster upgrade --release v0.0.3
             </code>
           </div>
 
-          <div className="mt-10 flex flex-wrap items-center justify-between gap-6 border-t border-rule pt-8">
+          <div className="mt-8 flex flex-wrap items-center justify-between gap-6 border-t border-rule pt-6">
             <p className="prose-measure m-0 text-sm text-muted">
               Requires x86_64 or aarch64 with UEFI and TPM 2.0. Supports S3, R2, Garage, or local
               disk storage, plus optional VFIO GPU and USB passthrough on dedicated workers.

@@ -64,7 +64,7 @@ export function Network() {
 
 export function NetworkKey() {
   return (
-    <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-5 py-4 font-mono text-xs text-muted sm:px-8">
+    <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 font-mono text-xs text-muted sm:px-8">
       <Key color="var(--an-agent)">Threads</Key>
       <Key color="var(--an-machine)">MicroVMs</Key>
       <Key color="var(--an-ink)" thick>

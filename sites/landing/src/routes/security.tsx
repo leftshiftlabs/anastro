@@ -59,21 +59,21 @@ const layers: { title: string; points: string[] }[] = [
 function Security() {
   return (
     <>
-      <section className="mx-auto max-w-6xl px-5 pt-10 pb-14 sm:px-8 lg:pt-16">
+      <section className="mx-auto max-w-6xl px-5 pt-6 pb-10 sm:px-8 lg:pt-10">
         <h1 className="display m-0 max-w-4xl text-[2.4rem] sm:text-6xl">
           Security from the first boot
         </h1>
-        <p className="prose-measure mt-7 text-lg text-muted">
+        <p className="prose-measure mt-5 text-lg text-muted">
           Anastro runs code written by models next to your source and credentials. Each layer below
           assumes the one above it could fail.
         </p>
       </section>
 
-      <section className="mx-auto max-w-6xl px-5 pb-20 sm:px-8">
+      <section className="mx-auto max-w-6xl px-5 pb-14 sm:px-8">
         {layers.map((layer) => (
           <div
             key={layer.title}
-            className="grid gap-4 border-t border-rule py-10 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12"
+            className="grid gap-4 border-t border-rule py-8 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-10"
           >
             <h2 className="display m-0 text-2xl">{layer.title}</h2>
             <ul className="m-0 grid list-none gap-4 p-0">
@@ -86,7 +86,7 @@ function Security() {
           </div>
         ))}
 
-        <div className="grid gap-4 border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12">
+        <div className="grid gap-4 border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-10">
           <h2 className="display m-0 text-xl">Where it stops today</h2>
           <div className="text-muted">
             <p className="prose-measure m-0">

@@ -86,14 +86,6 @@ body {
   text-wrap: balance;
 }
 
-/* Mono metadata, as on a swatch card: "25%  #15332F". */
-.meta {
-  font-family: var(--an-mono);
-  font-size: 0.72rem;
-  letter-spacing: 0.02em;
-  color: var(--an-muted);
-}
-
 .pill {
   display: inline-flex;
   align-items: center;

@@ -12,7 +12,7 @@ const sectionCount = 6;
 
 export function SectionMark({ n, tag }: { n: number; tag: string }) {
   return (
-    <div className="mb-6 flex items-center gap-4">
+    <div className="mb-4 flex items-center gap-3">
       <span className="font-mono text-[0.95rem] tracking-tight" aria-hidden>
         <span className="font-semibold text-ink">{String(n).padStart(2, "0")}</span>
         <span className="text-muted">/{String(sectionCount).padStart(2, "0")}</span>
@@ -38,7 +38,7 @@ export function Spec({ rows }: { rows: [string, string][] }) {
 // The hero's specimen card: the kelp gradient behind fluted glass, named sideways.
 export function KelpCard() {
   return (
-    <figure className="relative m-0 flex h-[26rem] flex-col overflow-hidden border border-rule sm:h-[30rem]">
+    <figure className="relative m-0 flex min-h-[24rem] flex-col overflow-hidden border border-rule">
       <div className="kelp fluted absolute inset-0" aria-hidden />
       <div className="relative flex items-center justify-between gap-3 px-4 pt-4">
         <span className="font-mono text-[0.95rem]">
@@ -47,15 +47,15 @@ export function KelpCard() {
         </span>
         <span className="pill">appliance OS</span>
       </div>
-      <div className="relative flex flex-1 items-center justify-center">
+      <div className="relative flex flex-1 items-center justify-center py-2">
         <span
-          className="display text-[5.5rem] leading-none text-[#f4eccb] sm:text-[6.5rem]"
+          className="display text-[4.75rem] leading-none text-[#f4eccb] sm:text-[5.75rem]"
           style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}
         >
           Anastro
         </span>
       </div>
-      <figcaption className="relative px-4 pt-8 pb-4 text-kelp-0">
+      <figcaption className="relative px-4 pt-6 pb-4 text-kelp-0">
         <p className="m-0 mb-2 font-mono text-[0.78rem]">--os-anastro</p>
         <Spec
           rows={[
@@ -75,7 +75,7 @@ export function Swatches() {
       {stops.map((s) => (
         <div
           key={s.hex}
-          className={`h-28 px-3 pt-3 font-mono text-[0.7rem] leading-snug sm:h-36 ${
+          className={`h-16 px-3 pt-2.5 font-mono text-[0.7rem] leading-snug sm:h-20 ${
             s.light ? "text-kelp-0/70" : "text-ink/60"
           }`}
           style={{ background: s.hex }}
