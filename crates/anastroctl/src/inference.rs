@@ -12,8 +12,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anastro_api_types::inference::{
-    GatewayToken, InferenceAccount, InferenceLogin, IssuedToken, LinkOutcome, LoginStatus,
-    TestResult, UsageEntry,
+    AccountUsage, GatewayToken, InferenceAccount, InferenceLogin, IssuedToken, LinkOutcome,
+    LoginStatus, ResetOutcome, ResetResult, TestResult, UsageEntry, UsageProbe,
 };
 use anastro_iroh_transport::{API_ALPN, Client, Method};
 use anyhow::{Context as _, bail};
@@ -69,7 +69,7 @@ pub enum Cmd {
 
 #[derive(clap::Subcommand)]
 pub enum AccountCmd {
-    /// Your orgs' accounts: status, plan, limits, last refresh.
+    /// Your orgs' accounts: status, plan, usage, reset credits, last refresh.
     #[command(alias = "ls")]
     List {
         #[arg(long)]
@@ -78,8 +78,9 @@ pub enum AccountCmd {
     /// Link an account to an org.
     ///
     /// `codex` prints a link and a one-time code and waits until it's
-    /// entered; `openai` and `anthropic` read an API key from stdin or a
-    /// prompt.
+    /// entered; `claude` and `antigravity` print a sign-in link and read the
+    /// code their page shows; `openai` and `anthropic` read an API key from
+    /// stdin or a prompt.
     Add {
         #[arg(value_enum)]
         kind: Kind,
@@ -94,6 +95,10 @@ pub enum AccountCmd {
         /// Tokens per UTC day.
         #[arg(long)]
         budget: Option<i64>,
+        /// For `claude`: paste a token from `claude setup-token` instead of
+        /// signing in. It can't read the plan's usage or redeem resets.
+        #[arg(long)]
+        setup_token: bool,
     },
     /// Move a Codex CLI login (~/.codex/auth.json) into an org.
     ///
@@ -114,8 +119,24 @@ pub enum AccountCmd {
     },
     /// New credentials for an account, keeping its ID and the threads using it.
     ///
-    /// A new device code, or a new API key from stdin or a prompt.
-    Reauth { id: String },
+    /// A new device code or sign-in, or a new API key from stdin or a prompt.
+    Reauth {
+        id: String,
+        /// For a Claude account: paste a token from `claude setup-token`
+        /// instead of signing in.
+        #[arg(long)]
+        setup_token: bool,
+    },
+    /// Read the account's plan usage and reset credits from its provider now.
+    Usage { id: String },
+    /// Redeem one of the account's reset credits: the provider refills the
+    /// limits it covers, and threads its limit paused resume.
+    Reset {
+        id: String,
+        /// Which reset (an ID from `account list`); default: the provider's next.
+        #[arg(long)]
+        credit: Option<String>,
+    },
     /// A tiny streamed request through the account.
     Test {
         id: String,
@@ -168,7 +189,9 @@ pub enum Kind {
     Openai,
     /// An Anthropic API key (anthropic-api-key).
     Anthropic,
-    /// A Claude subscription through Claude Code. Paste a token from `claude setup-token`.
+    /// A Claude subscription through Claude Code: sign in with your Claude
+    /// account, then paste the code Claude's page shows (or pass
+    /// --setup-token).
     Claude,
     /// A Google account's Antigravity plan, through Antigravity's own agent:
     /// sign in at the Google link, then paste the code Antigravity's page shows.
@@ -210,12 +233,13 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
             label,
             base_url,
             budget,
+            setup_token,
         } => {
             let api_key = match kind {
                 Kind::Codex | Kind::Claude | Kind::Antigravity => None,
                 _ => Some(crate::secrets::read_value("API key")?),
             };
-            let claude_token = if matches!(kind, Kind::Claude) {
+            let claude_token = if matches!(kind, Kind::Claude) && setup_token {
                 Some(crate::secrets::read_value(
                     "Claude subscription token (claude setup-token)",
                 )?)
@@ -265,7 +289,7 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        AccountCmd::Reauth { id } => {
+        AccountCmd::Reauth { id, setup_token } => {
             let account: InferenceAccount = session
                 .call(
                     None,
@@ -276,8 +300,10 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
                 .await?;
             let body = if account.kind == "codex-oauth" || account.kind == "antigravity" {
                 json!({})
-            } else if account.kind == "claude-code" {
+            } else if account.kind == "claude-code" && setup_token {
                 json!({ "claude_token": crate::secrets::read_value("Claude subscription token (claude setup-token)")? })
+            } else if account.kind == "claude-code" {
+                json!({})
             } else {
                 json!({ "api_key": crate::secrets::read_value("API key")? })
             };
@@ -304,6 +330,40 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
                 None => println!("ok: {} answered in {} ms", r.model, r.latency_ms),
                 Some(d) => bail!("{}: {d}", r.model),
             }
+            Ok(())
+        }
+        AccountCmd::Usage { id } => {
+            let a: InferenceAccount = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/inference/accounts/{id}/usage"),
+                    None,
+                )
+                .await?;
+            print_accounts(&[a]);
+            Ok(())
+        }
+        AccountCmd::Reset { id, credit } => {
+            let r: ResetResult = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/inference/accounts/{id}/reset"),
+                    Some(&json!({ "credit": credit })),
+                )
+                .await?;
+            println!(
+                "{}",
+                match r.outcome {
+                    ResetOutcome::Reset =>
+                        "reset: the limits are refilled, and threads they paused resume",
+                    ResetOutcome::NothingToReset => "nothing was used up, so the credit was kept",
+                    ResetOutcome::AlreadyRedeemed => "an earlier attempt already redeemed it",
+                    ResetOutcome::NoCredit => "no reset credit to redeem",
+                }
+            );
+            print_accounts(&[r.account]);
             Ok(())
         }
         AccountCmd::Default { id } => {
@@ -446,7 +506,9 @@ fn print_accounts(accounts: &[InferenceAccount]) {
         if let Some(d) = &a.status_detail {
             println!("    {d}");
         }
-        if let Some(limits) = a.limits.as_object().filter(|l| !l.is_empty()) {
+        if let Some(u) = &a.usage {
+            print_usage(u);
+        } else if let Some(limits) = a.limits.as_object().filter(|l| !l.is_empty()) {
             let shown: Vec<String> = limits
                 .iter()
                 .filter(|(k, _)| k.contains("used-percent") || k.contains("remaining"))
@@ -456,6 +518,43 @@ fn print_accounts(accounts: &[InferenceAccount]) {
                 println!("    {}", shown.join("  "));
             }
         }
+    }
+}
+
+fn print_usage(u: &AccountUsage) {
+    let when = |t: &time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+    for w in &u.windows {
+        let mut line = format!("    {:<18} {:>3.0}% used", w.label, w.used_percent);
+        if let Some(r) = &w.resets_at {
+            line += &format!("  resets {}", when(r));
+        }
+        println!("{line}");
+    }
+    if let Some(c) = u.reset_credits.as_ref().filter(|c| c.available > 0) {
+        let mut line = format!(
+            "    {} reset credit{}",
+            c.available,
+            if c.available == 1 { "" } else { "s" }
+        );
+        if let Some(e) = &c.next_expires_at {
+            line += &format!(", next expires {}", when(e));
+        }
+        println!("{line}");
+        for o in &c.options {
+            println!(
+                "      {}  {} (×{}): {}",
+                o.id, o.label, o.available, o.description
+            );
+        }
+    }
+    match (u.probe, &u.detail) {
+        (UsageProbe::Ok, _) => {
+            if let Some(t) = &u.checked_at {
+                println!("    usage as of {}", when(t));
+            }
+        }
+        (_, Some(d)) => println!("    usage: {d}"),
+        (_, None) => {}
     }
 }
 
@@ -469,7 +568,22 @@ async fn finish(session: &Session, out: LinkOutcome) -> anyhow::Result<()> {
         }
         LinkOutcome::Pending { login } => login,
     };
-    if login.kind == "antigravity" {
+    if login.kind == "claude-code" {
+        println!(
+            "Open this link on any device and sign in with your Claude account:\n\n  {}\n\nClaude's page then shows a code. (expires {})",
+            login.verification_uri,
+            login.expires_at.format(&Rfc3339)?
+        );
+        let code = crate::secrets::read_value("Code from Claude's page (or its address)")?;
+        let _: InferenceLogin = session
+            .call(
+                None,
+                Method::POST,
+                &format!("/v1/inference/logins/{}/code", login.id),
+                Some(&json!({ "code": code.trim() })),
+            )
+            .await?;
+    } else if login.kind == "antigravity" {
         eprintln!(
             "Note: Google's terms restrict third-party access to Antigravity and it has suspended accounts over it. \
              Anastro only runs Google's own agent, but that is no guarantee. Everyone in the org will use this Google account.\n"
