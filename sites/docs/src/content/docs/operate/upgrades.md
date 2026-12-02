@@ -15,14 +15,14 @@ into it. If a node fails to come back healthy, it automatically falls back to th
 Nodes installed from a project image upgrade straight from a published release. Name its tag:
 
 ```sh
-anastroctl cluster upgrade --release v0.0.2
-anastroctl cluster upgrade --release v0.0.2 -n cp3   # or test on one replica first
+anastroctl cluster upgrade --release v0.0.3
+anastroctl cluster upgrade --release v0.0.3 -n cp3   # or test on one replica first
 ```
 
 Two keys sign along the way:
 
 1. For each architecture, CI publishes `manifest.json` at
-   `https://releases.anastro.dev/v0.0.2/<arch>/`. It lists every file of the signed release with
+   `https://releases.anastro.dev/v0.0.3/<arch>/`. It lists every file of the signed release with
    its GitHub release asset URL, SHA-256, and size. The project's Secure Boot db key signs it into
    `manifest.json.sig`.
 2. `anastroctl` asks each node for its architecture, fetches that build's manifest, and checks the

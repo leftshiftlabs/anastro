@@ -33,9 +33,9 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    `aarch64-unknown-linux-musl` (Linux, statically linked):
 
    ```sh
-   gh release download v0.0.2 --repo leftshiftlabs/anastro --pattern 'anastroctl-*-aarch64-apple-darwin.tar.gz'
-   gh attestation verify anastroctl-0.0.2-aarch64-apple-darwin.tar.gz --repo leftshiftlabs/anastro
-   tar -xzf anastroctl-0.0.2-aarch64-apple-darwin.tar.gz anastroctl
+   gh release download v0.0.3 --repo leftshiftlabs/anastro --pattern 'anastroctl-*-aarch64-apple-darwin.tar.gz'
+   gh attestation verify anastroctl-0.0.3-aarch64-apple-darwin.tar.gz --repo leftshiftlabs/anastro
+   tar -xzf anastroctl-0.0.3-aarch64-apple-darwin.tar.gz anastroctl
    sudo mv anastroctl /usr/local/bin/
    anastroctl --version
    ```
@@ -45,22 +45,22 @@ Contributors can spin up a full local cluster in VMs or containers with one comm
    To build it from source instead, clone the release's tag and install it from the dev shell:
 
    ```sh
-   git clone --branch v0.0.2 https://github.com/leftshiftlabs/anastro
+   git clone --branch v0.0.3 https://github.com/leftshiftlabs/anastro
    cd anastro
    nix develop
    cargo install --path crates/anastroctl
    ```
 
-2. Download the installer ISO for your node's architecture—[x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.2/anastro-0.0.2-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.2/anastro-0.0.2-aarch64.iso)—or get it from the
+2. Download the installer ISO for your node's architecture—[x86_64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.3/anastro-0.0.3-x86_64.iso) · [aarch64](https://github.com/leftshiftlabs/anastro/releases/download/v0.0.3/anastro-0.0.3-aarch64.iso)—or get it from the
    [latest release](https://github.com/leftshiftlabs/anastro/releases/latest) with the GitHub CLI,
    and check it was built by the release workflow:
 
    ```sh
-   gh release download v0.0.2 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
-   gh attestation verify anastro-0.0.2-x86_64.iso --repo leftshiftlabs/anastro
+   gh release download v0.0.3 --repo leftshiftlabs/anastro --pattern 'anastro-*-x86_64.iso'
+   gh attestation verify anastro-0.0.3-x86_64.iso --repo leftshiftlabs/anastro
    ```
 
-   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.0.2-x86_64.iso
+   Boot it from BMC virtual media, or write it to a USB stick (`dd if=anastro-0.0.3-x86_64.iso
    of=/dev/sdX bs=4M conv=fsync`). It's signed with the Anastro project's Secure Boot keys: put the
    node's firmware in Secure Boot setup mode and pick the enroll entry in the boot menu the first
    time (VMs in setup mode enroll on their own). To use your own keys instead, follow
