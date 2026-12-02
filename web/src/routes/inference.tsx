@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, CircleAlert, CircleCheck, Cpu, ExternalLink, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { Bot, CircleAlert, CircleCheck, Cpu, ExternalLink, Pencil, Plus, Power, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import { inferenceAccountsQuery, inferenceLoginQuery, inferenceUsageQuery, membersQuery, projectInferenceQuery } from "@/api/queries";
@@ -14,11 +14,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { RefreshIcon } from "@/components/ui/refresh-icon";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { showToast } from "@/components/ui/toast";
 import { ago, short } from "@/lib/format";
-import { type AccountKind, fmt, kindName, kinds, shown, status, today, totalsBy, windows } from "@/lib/inference";
+import { type AccountKind, accountWindows, fmt, kindName, kinds, probes, resetOutcome, shown, status, today, totalsBy } from "@/lib/inference";
 import { useCurrent } from "@/lib/org";
 import { cn } from "@/lib/utils";
 import { report, SettingsPage } from "./settings";
@@ -210,8 +212,14 @@ function Account({
     onSuccess: refresh,
     onError: report(`Removing ${a.label}`),
   });
+  const probe = useMutation({
+    mutationFn: () => call(api.POST("/v1/inference/accounts/{id}/usage", { params: { path: { id: a.id } } })),
+    onSuccess: refresh,
+    onError: report(`Refreshing ${a.label}'s usage`),
+  });
   const s = status[a.status];
-  const reported = windows(a.limits);
+  const reported = accountWindows(a);
+  const credits = a.usage?.reset_credits;
   const spent = today(usage, a);
   const thirty = totalsBy(
     usage.filter((e) => e.account === a.id),
@@ -285,7 +293,7 @@ function Account({
         )
       }
     >
-      {(reported.length > 0 || a.daily_token_budget || thirty || tested) && (
+      {(reported.length > 0 || a.usage || probes(a) || a.daily_token_budget || thirty || tested) && (
         <div className="mt-3 space-y-3">
           {(reported.length > 0 || a.daily_token_budget) && (
             <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
@@ -312,6 +320,28 @@ function Account({
               )}
             </div>
           )}
+          {(a.usage?.checked_at || a.usage?.probe === "failed" || probes(a)) && (
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              {a.usage?.checked_at && <span>Usage checked {ago(a.usage.checked_at)}</span>}
+              {a.usage?.probe === "failed" && <span>Couldn't check it: {(a.usage.detail ?? "the provider didn't answer").replace(/\.$/, "")}.</span>}
+              {probes(a) && (
+                <Button size="xs" variant="ghost" disabled={probe.isPending} onClick={() => probe.mutate()}>
+                  <RefreshIcon refreshing={probe.isPending} /> Refresh usage
+                </Button>
+              )}
+            </p>
+          )}
+          {a.usage?.probe === "unsupported" && a.usage.detail && (
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              <span>{sentence(a.usage.detail)}</span>
+              {admin && a.kind === "claude-code" && (
+                <Button size="xs" variant="ghost" onClick={onReauth}>
+                  Sign in with Claude
+                </Button>
+              )}
+            </p>
+          )}
+          {credits && credits.available > 0 && <Resets account={a} admin={admin} />}
           {thirty && (
             <p className="text-xs text-muted-foreground">
               Last 30 days: {fmt(thirty.requests)} requests · {fmt(thirty.input)} in · {fmt(thirty.output)} out
@@ -331,6 +361,85 @@ function Account({
         </div>
       )}
     </SettingsRow>
+  );
+}
+
+const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
+
+const day = (t: string) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
+
+/** The account's reset credits; owners and admins redeem one, choosing which kind when there are several (§17.3). */
+function Resets({ account: a, admin }: { account: InferenceAccount; admin: boolean }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const credits = a.usage!.reset_credits!;
+  const options = credits.options ?? [];
+  const redeem = useMutation({
+    mutationFn: (credit?: string) =>
+      call(api.POST("/v1/inference/accounts/{id}/reset", { params: { path: { id: a.id } }, body: credit ? { credit } : {} })),
+    onSuccess: (r) => {
+      setOpen(false);
+      showToast(resetOutcome[r.outcome], a.label);
+      void qc.invalidateQueries({ queryKey: ["inference", a.org, "accounts"] });
+      void qc.invalidateQueries({ queryKey: ["inference", "account", a.id] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+    onError: report(`Using a reset on ${a.label}`),
+  });
+  const count = `${credits.available} ${credits.available === 1 ? "reset" : "resets"} available`;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" data-testid={`resets-${a.label}`}>
+      <span>
+        {count}
+        {credits.next_expires_at && ` · next expires ${day(credits.next_expires_at)}`}
+      </span>
+      {admin && (
+        <>
+          <Button size="xs" variant="outline" disabled={redeem.isPending} onClick={() => setOpen(true)}>
+            {redeem.isPending ? <Spinner /> : <RotateCcw />} Use a reset
+          </Button>
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogPopup className="max-w-md">
+              <DialogHeader>
+                <DialogTitle>Use a reset on {a.label}?</DialogTitle>
+                <DialogDescription>
+                  The provider refills its limits now, and threads its limit paused resume. {options.length > 1 ? "Choose which kind:" : `${count}.`}
+                </DialogDescription>
+              </DialogHeader>
+              {options.length > 1 && (
+                <DialogPanel className="space-y-2">
+                  {options.map((o) => (
+                    <button
+                      key={o.id}
+                      type="button"
+                      disabled={o.available < 1 || redeem.isPending}
+                      onClick={() => redeem.mutate(o.id)}
+                      className="flex w-full flex-col items-start gap-0.5 rounded-xl border bg-card/40 px-4 py-3 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
+                    >
+                      <span className="text-sm font-medium">{o.label}</span>
+                      <span className="text-xs text-muted-foreground">{o.description}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {o.available} left{o.expires_at && ` · expires ${day(o.expires_at)}`}
+                      </span>
+                    </button>
+                  ))}
+                </DialogPanel>
+              )}
+              <DialogFooter variant="bare">
+                <Button variant="ghost" onClick={() => setOpen(false)}>
+                  Cancel
+                </Button>
+                {options.length <= 1 && (
+                  <Button disabled={redeem.isPending} onClick={() => redeem.mutate(options[0]?.id)}>
+                    {redeem.isPending && <Spinner />} Use a reset
+                  </Button>
+                )}
+              </DialogFooter>
+            </DialogPopup>
+          </Dialog>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -423,11 +532,14 @@ function EditAccount({ account: a }: { account: InferenceAccount }) {
   );
 }
 
+type ClaudeMethod = "sign-in" | "token";
+
 type Step = { at: "choose" } | { at: "form"; kind: AccountKind } | { at: "code"; login: InferenceLogin } | { at: "done"; label: string };
 
 /**
  * Add an account, or re-authenticate one (§17.2): an API key links at once;
- * ChatGPT shows a link and a one-time code, and links once it's entered.
+ * ChatGPT shows a link and a one-time code, and links once it's entered;
+ * Claude and Antigravity show a link whose page gives a code to paste back.
  */
 function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; reauth?: InferenceAccount; onClose(): void }) {
   const qc = useQueryClient();
@@ -436,6 +548,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
   const [label, setLabel] = useState("");
   const [key, setKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  const [method, setMethod] = useState<ClaudeMethod>("sign-in");
   const [opened, setOpened] = useState(false);
   if (open !== opened) {
     // Each time it opens, it starts over.
@@ -445,6 +558,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
       setLabel("");
       setKey("");
       setBaseUrl("");
+      setMethod("sign-in");
     }
   }
   const linked = (name: string) => {
@@ -453,9 +567,10 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
   };
   const submit = useMutation({
     mutationFn: async (kind: AccountKind) => {
-      const signIn = kind === "codex-oauth" || kind === "antigravity";
+      const claudeSignIn = kind === "claude-code" && method === "sign-in";
+      const signIn = kind === "codex-oauth" || kind === "antigravity" || claudeSignIn;
       const apiKey = signIn || kind === "claude-code" ? undefined : key.trim();
-      const claudeToken = kind === "claude-code" ? key.trim() : undefined;
+      const claudeToken = kind === "claude-code" && !claudeSignIn ? key.trim() : undefined;
       if (reauth)
         return call(
           api.POST("/v1/inference/accounts/{id}/reauth", { params: { path: { id: reauth.id } }, body: { api_key: apiKey, claude_token: claudeToken } }),
@@ -479,6 +594,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
     },
   });
   const kind = step.at === "form" ? step.kind : undefined;
+  const pasteBack = kind === "antigravity" || (kind === "claude-code" && method === "sign-in");
   const title = reauth
     ? `Re-authenticate ${reauth.label}`
     : step.at === "choose"
@@ -570,22 +686,50 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
                     </Field>
                   )}
                   {kind === "claude-code" && (
-                    <p className="text-sm text-muted-foreground">
-                      Run <code>claude setup-token</code> on your computer, sign in with your Claude plan, and paste the token here.
-                      Requests use your subscription limits. Replace the token here when it expires.
-                    </p>
+                    <Field label="How to sign in">
+                      <Choice<ClaudeMethod>
+                        label="How to sign in"
+                        value={method}
+                        onChange={setMethod}
+                        options={[
+                          ["sign-in", "Sign in with Claude"],
+                          ["token", "Setup token"],
+                        ]}
+                      />
+                    </Field>
                   )}
-                  <Field label={kind === "claude-code" ? "Subscription token" : reauth ? "New API key" : "API key"} hint="Stored encrypted on the control plane; never shown again.">
-                    <Input
-                      aria-label={kind === "claude-code" ? "Subscription token" : "API key"}
-                      type="password"
-                      autoComplete="off"
-                      font="mono"
-                      placeholder={kind === "claude-code" ? "sk-ant-oat01-…" : kind === "openai-api-key" ? "sk-…" : "sk-ant-…"}
-                      value={key}
-                      onChange={(e) => setKey(e.target.value)}
-                    />
-                  </Field>
+                  {kind === "claude-code" && method === "sign-in" ? (
+                    <p className="text-sm text-muted-foreground">
+                      {reauth
+                        ? "You'll get a new Claude sign-in link. The account keeps its ID, and threads using it carry on."
+                        : "You'll get a Claude sign-in link. Claude's page then shows a code to paste back here."}{" "}
+                      Recommended: it shows the plan's usage and lets owners and admins redeem resets. Requests use your subscription limits.
+                    </p>
+                  ) : (
+                    <>
+                      {kind === "claude-code" && (
+                        <p className="text-sm text-muted-foreground">
+                          Run <code>claude setup-token</code> on your computer, sign in with your Claude plan, and paste the token here.
+                          Requests use your subscription limits, but the plan's usage and resets can't be read with it. Replace the token
+                          here when it expires.
+                        </p>
+                      )}
+                      <Field
+                        label={kind === "claude-code" ? "Subscription token" : reauth ? "New API key" : "API key"}
+                        hint="Stored encrypted on the control plane; never shown again."
+                      >
+                        <Input
+                          aria-label={kind === "claude-code" ? "Subscription token" : "API key"}
+                          type="password"
+                          autoComplete="off"
+                          font="mono"
+                          placeholder={kind === "claude-code" ? "sk-ant-oat01-…" : kind === "openai-api-key" ? "sk-…" : "sk-ant-…"}
+                          value={key}
+                          onChange={(e) => setKey(e.target.value)}
+                        />
+                      </Field>
+                    </>
+                  )}
                   {!reauth && kind !== "claude-code" && (
                     <Field
                       label="Base URL (optional)"
@@ -614,23 +758,23 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
               <Button variant="ghost" onClick={onClose}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={submit.isPending || (kind !== "codex-oauth" && kind !== "antigravity" && !key.trim())}>
+              <Button type="submit" disabled={submit.isPending || (kind !== "codex-oauth" && !pasteBack && !key.trim())}>
                 {submit.isPending && <Spinner />}
-                {kind === "antigravity" ? "Get a link" : kind === "codex-oauth" ? "Get a code" : reauth ? kind === "claude-code" ? "Replace token" : "Replace key" : "Link account"}
+                {pasteBack ? "Get a link" : kind === "codex-oauth" ? "Get a code" : reauth ? kind === "claude-code" ? "Replace token" : "Replace key" : "Link account"}
               </Button>
             </DialogFooter>
           </form>
         )}
-        {step.at === "code" && step.login.kind === "antigravity" && (
-          <GoogleSignIn
+        {step.at === "code" && (step.login.kind === "antigravity" || step.login.kind === "claude-code") && (
+          <PasteBackSignIn
             login={step.login}
             onLinked={() => linked(step.login.label)}
-            again={() => submit.mutate("antigravity")}
+            again={() => submit.mutate(step.login.kind as AccountKind)}
             busy={submit.isPending}
             onClose={onClose}
           />
         )}
-        {step.at === "code" && step.login.kind !== "antigravity" && (
+        {step.at === "code" && step.login.kind === "codex-oauth" && (
           <DeviceCode
             login={step.login}
             onLinked={() => linked(step.login.label)}
@@ -765,11 +909,16 @@ function DeviceCode({
   );
 }
 
+const pasteBackCopy = {
+  antigravity: { name: "Antigravity", account: "Google account" },
+  "claude-code": { name: "Claude", account: "Claude account" },
+} as const;
+
 /**
- * Antigravity's sign-in: its Google link, then the code Antigravity's page shows, pasted back here and handed to the
- * waiting `agy --login`; polled until it links, expires or fails.
+ * A sign-in whose page shows a code to paste back: Claude's, or Antigravity's Google link (the code is handed to the
+ * waiting `agy --login`); polled until it links, expires or fails.
  */
-function GoogleSignIn({
+function PasteBackSignIn({
   login: started,
   onLinked,
   again,
@@ -796,6 +945,7 @@ function GoogleSignIn({
     onSuccess: () => setSent(true),
   });
   const l = login.data;
+  const copy = pasteBackCopy[started.kind as keyof typeof pasteBackCopy] ?? pasteBackCopy.antigravity;
   const done = useRef(onLinked);
   done.current = onLinked;
   useEffect(() => {
@@ -814,7 +964,7 @@ function GoogleSignIn({
           <>
             <ol className="space-y-4 text-sm">
               <li className="space-y-2">
-                <p>1. Open this link on any device and sign in with the Google account to use:</p>
+                <p>1. Open this link on any device and sign in with the {copy.account} to use:</p>
                 <div className="flex items-center gap-2">
                   <Button
                     size="sm"
@@ -828,9 +978,9 @@ function GoogleSignIn({
                 </div>
               </li>
               <li className="space-y-2">
-                <p>2. Antigravity's page then shows a code. Paste it, or the page's whole address:</p>
+                <p>2. {copy.name}'s page then shows a code. Paste it, or the page's whole address:</p>
                 <Input
-                  aria-label="Code from Antigravity"
+                  aria-label={`Code from ${copy.name}`}
                   type="password"
                   autoComplete="off"
                   font="mono"
@@ -843,7 +993,7 @@ function GoogleSignIn({
             </ol>
             {sent ? (
               <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
-                <Spinner size="sm" /> Signing in to Antigravity…
+                <Spinner size="sm" /> Signing in to {copy.name}…
               </p>
             ) : (
               <p className="text-xs text-muted-foreground">
@@ -863,7 +1013,7 @@ function GoogleSignIn({
           <Alert variant={l.status === "expired" ? "warning" : "error"} controlAlignment="first-line">
             <CircleAlert />
             <AlertTitle>{l.status === "expired" ? "The sign-in expired before its code was entered" : "Signing in failed"}</AlertTitle>
-            <AlertDescription>{l.detail ?? "Antigravity refused the sign-in."}</AlertDescription>
+            <AlertDescription>{l.detail ?? `${copy.name} refused the sign-in.`}</AlertDescription>
           </Alert>
         )}
       </DialogPanel>

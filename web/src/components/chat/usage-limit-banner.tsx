@@ -1,12 +1,16 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { GaugeIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
+import { inferenceAccountQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { upcoming } from "@/lib/format";
+import { resetOutcome } from "@/lib/inference";
+import { Confirm } from "../confirm";
 import { notify } from "../notices";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
+import { showToast } from "../ui/toast";
 
 export function limitDescription(t: Thread, now = Date.now()): string {
   const limit = t.usage_limit;
@@ -40,6 +44,19 @@ export function UsageLimitBanner({ thread }: { thread: Thread }) {
     },
     onError: (e) => notify(errorMessage(e)),
   });
+  const account = useQuery({ ...inferenceAccountQuery(thread.usage_limit?.account ?? ""), enabled: !!thread.usage_limit?.account });
+  const credits = account.data?.usage?.reset_credits?.available ?? 0;
+  const redeem = useMutation({
+    mutationFn: (id: string) => call(api.POST("/v1/inference/accounts/{id}/reset", { params: { path: { id } }, body: {} })),
+    onSuccess: (r) => {
+      showToast(resetOutcome[r.outcome], r.account.label);
+      qc.setQueryData(inferenceAccountQuery(r.account.id).queryKey, r.account);
+      void qc.invalidateQueries({ queryKey: ["inference", r.account.org, "accounts"] });
+      void qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+    onError: (e) => notify(`Using a reset: ${errorMessage(e)}`),
+  });
   const limit = thread.usage_limit;
   const future = !!limit && Date.parse(limit.reset_at) > now;
   const snoozed = future && Date.parse(thread.snoozed_until ?? "") === Date.parse(limit.reset_at);
@@ -58,6 +75,19 @@ export function UsageLimitBanner({ thread }: { thread: Thread }) {
             onClick={() => change.mutate({ snooze: !snoozed })}>
             {snoozed ? "Wake now" : "Snooze until reset"}
           </Button>
+          {account.data && credits > 0 && (
+            <Confirm
+              title={`Use a reset on ${account.data.label}?`}
+              description="It spends one of the plan's reset credits to refill its limits now. Paused threads then resume."
+              action="Use reset"
+              onConfirm={() => redeem.mutate(account.data.id)}
+              trigger={
+                <Button variant="outline" size="xs" disabled={redeem.isPending}>
+                  Use a reset ({credits} left)
+                </Button>
+              }
+            />
+          )}
         </span>}
       </AlertDescription>
     </Alert>

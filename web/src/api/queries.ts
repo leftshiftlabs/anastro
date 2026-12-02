@@ -163,6 +163,13 @@ export const inferenceAccountsQuery = (org: string) =>
     retry: false,
   });
 
+export const inferenceAccountQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["inference", "account", id],
+    queryFn: () => call(api.GET("/v1/inference/accounts/{id}", { params: { path: { id } } })),
+    retry: false,
+  });
+
 export const inferenceLoginQuery = (id: string) =>
   queryOptions({
     queryKey: ["inference", "login", id],

@@ -260,6 +260,8 @@ test("links a Claude subscription using a masked setup token", async () => {
   renderApp("/settings/inference");
   fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
   fireEvent.click(await screen.findByRole("button", { name: /Claude Code subscription/ }));
+  expect(screen.queryByLabelText("Subscription token")).toBeNull();
+  await choose("How to sign in", "Setup token");
   expect(screen.getByText("claude setup-token")).toBeInTheDocument();
   expect(screen.queryByLabelText("Base URL")).toBeNull();
   expect(screen.getByLabelText("Subscription token")).toHaveAttribute("type", "password");
@@ -326,6 +328,8 @@ test("a phone can reach Claude subscription setup from the settings menu", async
   await waitFor(() => expect(router.state.location.pathname).toBe("/settings/inference"));
   fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
   fireEvent.click(await screen.findByRole("button", { name: /Claude Code subscription/ }));
+  expect(screen.getByRole("button", { name: "Get a link" })).toBeEnabled();
+  await choose("How to sign in", "Setup token");
   expect(screen.getByText("claude setup-token")).toBeInTheDocument();
   expect(screen.getByLabelText("Subscription token")).toHaveAttribute("type", "password");
   expect(screen.getByRole("button", { name: "Link account" })).toBeDisabled();
@@ -346,6 +350,7 @@ test("replaces a Claude subscription token on the existing account", async () =>
   expect(await screen.findByRole("dialog")).toHaveTextContent("Re-authenticate My Claude");
   expect(screen.queryByLabelText("API key")).toBeNull();
   expect(screen.queryByLabelText("Base URL")).toBeNull();
+  await choose("How to sign in", "Setup token");
   const replace = screen.getByRole("button", { name: "Replace token" });
   expect(replace).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Subscription token"), { target: { value: "  sk-ant-oat01-replacement  " } });
@@ -365,7 +370,7 @@ test("members see the accounts but can't change them", async () => {
   });
   renderApp("/settings/inference");
   const pro = await screen.findByTestId("account-Frank's Pro");
-  expect(within(pro).queryByRole("button")).toBeNull();
+  expect(within(pro).getAllByRole("button").map((b) => b.textContent)).toEqual([" Refresh usage"]);
   expect(screen.queryByRole("button", { name: /Add account/ })).toBeNull();
   expect(screen.getByText(/Owners and admins of acme link/)).toBeInTheDocument();
 });
@@ -376,4 +381,191 @@ test("each project's machine tokens are in its settings", async () => {
   renderApp("/settings/inference");
   expect(await screen.findByRole("link", { name: "ios-app settings" })).toHaveAttribute("href", "/projects/p2/settings");
   expect(screen.queryByRole("link", { name: "api-server settings" })).toBeNull();
+});
+
+test("shows the plan's usage the control plane read, and refreshes it", async () => {
+  inAcme();
+  const later = new Date(Date.now() + 3 * 3_600_000).toISOString();
+  let used = 42;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": () => [
+      account({
+        limits: { "x-codex-primary-used-percent": "5", "x-codex-primary-window-minutes": "300", observed_at: now.toISOString() },
+        usage: {
+          windows: [
+            { id: "primary", kind: "session", label: "5-hour", used_percent: used, resets_at: later, window_minutes: 300 },
+            { id: "secondary", kind: "weekly", label: "Weekly", used_percent: 0 },
+          ],
+          checked_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+          probe: "failed",
+          detail: "the usage endpoint answered 500",
+        },
+      }),
+    ],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts/:id/usage": () => {
+      used = 60;
+      return account();
+    },
+  });
+  renderApp("/settings/inference");
+  const pro = await screen.findByTestId("account-Frank's Pro");
+  expect(within(pro).getByRole("meter", { name: "5-hour" })).toHaveAttribute("aria-valuenow", "42");
+  expect(within(pro).getByRole("meter", { name: "Weekly" })).toHaveAttribute("aria-valuenow", "0");
+  expect(pro).toHaveTextContent(/42% used · resets/);
+  expect(pro).toHaveTextContent("Usage checked 5m ago");
+  expect(pro).toHaveTextContent("Couldn't check it: the usage endpoint answered 500.");
+
+  fireEvent.click(within(pro).getByRole("button", { name: "Refresh usage" }));
+  await waitFor(() => expect(api.find("POST", "/v1/inference/accounts/a1/usage")).toHaveLength(1));
+  await waitFor(() => expect(within(pro).getByRole("meter", { name: "5-hour" })).toHaveAttribute("aria-valuenow", "60"));
+});
+
+test("a setup-token Claude account says it can't read usage, and offers signing in", async () => {
+  inAcme();
+  const claude = account({
+    kind: "claude-code",
+    label: "My Claude",
+    usage: {
+      windows: [],
+      probe: "unsupported",
+      detail: "a claude setup-token token can't read the plan's usage or redeem resets; sign in to Claude on this account for both",
+    },
+  });
+  fakeApi({ ...signedIn, "GET /v1/inference/accounts": [claude], "GET /v1/inference/usage": [] });
+  renderApp("/settings/inference");
+  const row = await screen.findByTestId("account-My Claude");
+  expect(row).toHaveTextContent("A claude setup-token token can't read the plan's usage or redeem resets; sign in to Claude on this account for both.");
+  expect(within(row).queryByRole("button", { name: "Refresh usage" })).toBeNull();
+  fireEvent.click(within(row).getByRole("button", { name: "Sign in with Claude" }));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Re-authenticate My Claude");
+  expect(screen.getByRole("combobox", { name: "How to sign in" })).toHaveTextContent("Sign in with Claude");
+});
+
+const credits = {
+  available: 3,
+  next: "five_hour",
+  next_expires_at: "2027-01-15T00:00:00Z",
+  options: [
+    { id: "five_hour", label: "5-hour reset", description: "Refills the 5-hour window.", available: 2, expires_at: "2027-01-15T00:00:00Z" },
+    { id: "weekly", label: "Weekly reset", description: "Refills the weekly window.", available: 1 },
+  ],
+};
+
+test("an admin chooses which reset to use, and hears what it did", async () => {
+  inAcme();
+  const limited = account({ status: "limited", limited_until: new Date(Date.now() + 3_600_000).toISOString(), usage: { windows: [], probe: "ok", reset_credits: credits } });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [limited],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts/:id/reset": { outcome: "nothing_to_reset", account: limited },
+  });
+  renderApp("/settings/inference");
+  const resets = await screen.findByTestId("resets-Frank's Pro");
+  expect(resets).toHaveTextContent("3 resets available · next expires");
+  fireEvent.click(within(resets).getByRole("button", { name: "Use a reset" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent("Refills the 5-hour window.");
+  expect(dialog).toHaveTextContent("2 left · expires");
+  fireEvent.click(within(dialog).getByRole("button", { name: /Weekly reset/ }));
+  await waitFor(() => expect(api.find("POST", "/v1/inference/accounts/a1/reset")).toHaveLength(1));
+  expect(api.find("POST", "/v1/inference/accounts/a1/reset")[0].body).toEqual({ credit: "weekly" });
+  expect(await screen.findByText("Nothing was used up, so the credit was kept.")).toBeInTheDocument();
+  await waitFor(() => expect(api.find("GET", "/v1/inference/accounts").length).toBeGreaterThan(1));
+});
+
+test("a single reset is used after confirming, and a refusal is reported", async () => {
+  inAcme();
+  const one = account({ usage: { windows: [], probe: "ok", reset_credits: { available: 1, next: "c1", options: [] } } });
+  let refused = false;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [one],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts/:id/reset": () =>
+      refused ? problem(409, "the account is cooling down after a reset") : { outcome: "reset", account: one },
+  });
+  renderApp("/settings/inference");
+  const resets = await screen.findByTestId("resets-Frank's Pro");
+  expect(resets).toHaveTextContent("1 reset available");
+  fireEvent.click(within(resets).getByRole("button", { name: "Use a reset" }));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Use a reset" }));
+  expect(await screen.findByText("Limits refilled. Threads it paused resume.")).toBeInTheDocument();
+  expect(api.find("POST", "/v1/inference/accounts/a1/reset")[0].body).toEqual({});
+
+  refused = true;
+  fireEvent.click(within(resets).getByRole("button", { name: "Use a reset" }));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Use a reset" }));
+  expect(await screen.findByText("Using a reset on Frank's Pro: the account is cooling down after a reset")).toBeInTheDocument();
+});
+
+test("members see reset credits but can't use them", async () => {
+  useUi.setState({ org: "o2" });
+  fakeApi({
+    ...signedIn,
+    "GET /v1/orgs": [{ id: "o2", name: "acme", personal: false, role: "member", created_at: "2026-01-01T00:00:00Z" }],
+    "GET /v1/inference/accounts": [account({ usage: { windows: [], probe: "ok", reset_credits: credits } })],
+    "GET /v1/inference/usage": [],
+  });
+  renderApp("/settings/inference");
+  expect(await screen.findByTestId("resets-Frank's Pro")).toHaveTextContent("3 resets available");
+  expect(screen.queryByRole("button", { name: "Use a reset" })).toBeNull();
+});
+
+test("links a Claude plan by signing in with Claude and pasting back its code", async () => {
+  inAcme();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const claude = "https://claude.ai/oauth/authorize?code=true&client_id=x&state=s";
+  const pending = login({ kind: "claude-code", label: "My Claude", verification_uri: claude, user_code: "" });
+  let status: InferenceLogin["status"] = "pending";
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts": () =>
+      new Response(JSON.stringify({ state: "pending", login: pending }), { status: 202, headers: { "content-type": "application/json" } }),
+    "POST /v1/inference/logins/:id/code": () => {
+      status = "linked";
+      return new Response(JSON.stringify(pending), { status: 202, headers: { "content-type": "application/json" } });
+    },
+    "GET /v1/inference/logins/:id": () => ({ ...pending, status, account: "a9" }),
+  });
+  renderApp("/settings/inference");
+  fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /Claude Code subscription/ }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("Recommended: it shows the plan's usage");
+  expect(screen.queryByLabelText("Subscription token")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "My Claude" } });
+  fireEvent.click(screen.getByRole("button", { name: "Get a link" }));
+  expect(await screen.findByRole("link", { name: /claude\.ai\/oauth/ })).toHaveAttribute("href", claude);
+  expect(api.find("POST", "/v1/inference/accounts")[0].body).toEqual({ kind: "claude-code", org: "o2", label: "My Claude" });
+  expect(screen.getByRole("dialog")).toHaveTextContent("sign in with the Claude account to use");
+  fireEvent.change(screen.getByLabelText("Code from Claude"), { target: { value: " abc123#state456 " } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  await waitFor(() => expect(api.find("POST", "/v1/inference/logins/l1/code")[0]?.body).toEqual({ code: "abc123#state456" }));
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  expect(await screen.findByText(/My Claude is linked/)).toBeInTheDocument();
+});
+
+test("re-authenticating a Claude account starts a new sign-in", async () => {
+  inAcme();
+  const claude = account({ kind: "claude-code", label: "My Claude" });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [claude],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts/:id/reauth": () =>
+      new Response(
+        JSON.stringify({ state: "pending", login: login({ kind: "claude-code", label: "My Claude", account: "a1", user_code: "", verification_uri: "https://claude.ai/oauth/authorize" }) }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      ),
+  });
+  renderApp("/settings/inference");
+  fireEvent.click(within(await screen.findByTestId("account-My Claude")).getByRole("button", { name: "Re-authenticate" }));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("You'll get a new Claude sign-in link");
+  fireEvent.click(screen.getByRole("button", { name: "Get a link" }));
+  expect(await screen.findByLabelText("Code from Claude")).toBeInTheDocument();
+  expect(api.find("POST", "/v1/inference/accounts/a1/reauth")[0].body).toEqual({});
 });

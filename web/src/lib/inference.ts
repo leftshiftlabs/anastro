@@ -1,5 +1,5 @@
 // Inference accounts as the UI shows them (§17.1–§17.2).
-import type { AccountStatus, InferenceAccount, UsageEntry } from "@/api/types";
+import type { AccountStatus, InferenceAccount, ResetOutcome, UsageEntry } from "@/api/types";
 
 export type AccountKind = "codex-oauth" | "openai-api-key" | "anthropic-api-key" | "claude-code" | "antigravity";
 
@@ -12,7 +12,7 @@ export const kinds: { kind: AccountKind; name: string; description: string }[] =
   {
     kind: "claude-code",
     name: "Claude Code subscription",
-    description: "Use your Claude Pro or Max plan through Claude Code with a token from claude setup-token.",
+    description: "Use your Claude Pro or Max plan through Claude Code: sign in with Claude, or paste a token from claude setup-token.",
   },
   {
     kind: "antigravity",
@@ -43,6 +43,23 @@ export const status: Record<AccountStatus, { label: string; tone: "success" | "w
 
 /** A usage window a provider reported: how much of it is used, and when it resets. */
 export type Window = { name: string; used: number; resets?: Date; detail?: string };
+
+/** The account's windows: what the control plane merged, or else the headers its responses last reported. */
+export function accountWindows(a: InferenceAccount): Window[] {
+  if (!a.usage) return windows(a.limits);
+  return a.usage.windows.map((w) => ({ name: w.label, used: w.used_percent / 100, resets: w.resets_at ? new Date(w.resets_at) : undefined }));
+}
+
+/** Whether the provider's usage endpoint can be read for this kind of account. */
+export const probes = (a: InferenceAccount) => (a.kind === "codex-oauth" || a.kind === "claude-code") && a.usage?.probe !== "unsupported";
+
+/** What redeeming a reset did. */
+export const resetOutcome: Record<ResetOutcome, string> = {
+  reset: "Limits refilled. Threads it paused resume.",
+  nothing_to_reset: "Nothing was used up, so the credit was kept.",
+  already_redeemed: "That reset had already gone through.",
+  no_credit: "No reset is available.",
+};
 
 const minutesName = (m: number) =>
   m >= 10_080 && m % 10_080 === 0
