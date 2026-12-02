@@ -109,8 +109,10 @@ async fn etcd_remove_member(
 /// Before etcd first starts on a node with no etcd data: if the cluster runs
 /// (a peer's member is healthy, so it has quorum), join it. A member that
 /// started under this node's address before is gone with its data, so it's
-/// replaced; one added but never started is joined as it is. With no cluster
-/// running, it's the cluster's first start, and etcd bootstraps it.
+/// replaced; one added but never started is joined as it is. A cluster that
+/// has formed but lost quorum is waited for, not bootstrapped beside: only
+/// when no peer belongs to a formed cluster is it the cluster's first start,
+/// and etcd bootstraps it.
 pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     let file = layout.run_dir.join("etcd-join.env");
     if std::path::Path::new(DATA).join("member").exists() {
@@ -121,18 +123,37 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     let ip = plan.ip.context("no private address")?;
     let mine = format!("https://{ip}:2381");
     let http = http();
-    let mut running = None;
-    for (name, addr) in plan.peers.iter().filter(|(n, _)| *n != plan.node) {
-        let url = format!("http://{addr}:2379");
-        if healthy(&http, &url).await {
-            running = Some((name, url));
-            break;
+    let tls = peer_tls(layout)
+        .inspect_err(|e| tracing::warn!(error = format!("{e:#}"), "no etcd peer TLS identity"))
+        .ok();
+    let peers: Vec<_> = plan.peers.iter().filter(|(n, _)| *n != plan.node).collect();
+    let mut waiting = false;
+    let (peer, url) = 'running: loop {
+        for (name, addr) in &peers {
+            let url = format!("http://{addr}:2379");
+            if healthy(&http, &url).await {
+                break 'running (name, url);
+            }
         }
-    }
-    let Some((peer, url)) = running else {
-        std::fs::remove_file(&file).ok();
-        tracing::info!("no etcd cluster runs yet: bootstrapping it");
-        return Ok(());
+        let mut formed = None;
+        for (name, addr) in &peers {
+            if member_of_formed_cluster(&http, tls.as_ref(), addr).await {
+                formed = Some(name);
+                break;
+            }
+        }
+        let Some(member) = formed else {
+            std::fs::remove_file(&file).ok();
+            tracing::info!("no etcd cluster runs yet: bootstrapping it");
+            return Ok(());
+        };
+        if !std::mem::replace(&mut waiting, true) {
+            tracing::warn!(
+                member,
+                "the etcd cluster has formed but has no quorum: waiting for it to join"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     };
     let mut members = list(&http, &url).await?;
     let ours = members
@@ -181,6 +202,36 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         "joining the running etcd cluster"
     );
     Ok(())
+}
+
+/// Whether the etcd at `addr` is a member of a cluster that has formed. Its
+/// peer listener answers without quorum, and a cluster that never formed
+/// hasn't decided its version. Members listen on TLS, or on the legacy
+/// plaintext listener during a rolling upgrade from before it.
+async fn member_of_formed_cluster(
+    http: &reqwest::Client,
+    tls: Option<&reqwest::Client>,
+    addr: &str,
+) -> bool {
+    let tls = tls.map(|c| (c, format!("https://{addr}:2381/version")));
+    let plain = (http, format!("http://{addr}:2380/version"));
+    for (client, url) in tls.into_iter().chain([plain]) {
+        if let Ok(resp) = client.get(&url).send().await
+            && let Ok(version) = resp.json::<Value>().await
+            && formed(&version)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A peer's `/version`: `etcdcluster` is `not_decided` until the cluster
+/// first has quorum, and kept from then on.
+fn formed(version: &Value) -> bool {
+    version["etcdcluster"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty() && v != "not_decided")
 }
 
 /// The member at client URL `url` is healthy: it sees a leader.
@@ -393,6 +444,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_decided_cluster_version_has_formed() {
+        // What etcd 3.6 answers on its peer port: alone in a new cluster, and
+        // alone in one that has formed, without quorum either time.
+        let new = json!({"etcdserver":"3.6.14","etcdcluster":"not_decided","storage":"3.5.0"});
+        let lost_quorum = json!({"etcdserver":"3.6.14","etcdcluster":"3.6.0","storage":"3.6.0"});
+        assert!(!formed(&new));
+        assert!(formed(&lost_quorum));
+        assert!(!formed(&json!({})));
+        assert!(!formed(&json!({"etcdcluster": ""})));
+    }
+
+    #[test]
     fn quorum_without_this_member() {
         assert_eq!(keeps_quorum(3, 2), Ok(()));
         assert_eq!(keeps_quorum(3, 1), Err(2));
@@ -431,6 +494,23 @@ fn mark_tls_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A client for peers' TLS listeners, holding this node's cluster-CA identity.
+fn peer_tls(layout: &Layout) -> anyhow::Result<reqwest::Client> {
+    let dir = layout.run_dir.join("etcd-tls");
+    let cas = reqwest::Certificate::from_pem_bundle(&std::fs::read(dir.join("ca.pem"))?)?;
+    let identity = [
+        std::fs::read(dir.join("peer.pem"))?,
+        b"\n".to_vec(),
+        std::fs::read(dir.join("peer.key"))?,
+    ]
+    .concat();
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .tls_certs_only(cas)
+        .identity(reqwest::Identity::from_pem(&identity)?)
+        .build()?)
+}
+
 /// Existing pre-TLS members need a second listener during a rolling upgrade.
 /// Fresh clusters never open the legacy listener. The marker is persistent so
 /// reboot and image rollback cannot silently reopen plaintext peers.
@@ -446,20 +526,7 @@ pub(super) async fn migrate_peer_tls(plan: &Plan, layout: &Layout) -> anyhow::Re
     if !legacy_peers() {
         return Ok(());
     }
-    let dir = layout.run_dir.join("etcd-tls");
-    let cas = reqwest::Certificate::from_pem_bundle(&std::fs::read(dir.join("ca.pem"))?)?;
-    let identity = [
-        std::fs::read(dir.join("peer.pem"))?,
-        b"\n".to_vec(),
-        std::fs::read(dir.join("peer.key"))?,
-    ]
-    .concat();
-    let builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .tls_certs_only(cas);
-    let tls = builder
-        .identity(reqwest::Identity::from_pem(&identity)?)
-        .build()?;
+    let tls = peer_tls(layout)?;
     for (_, addr) in &plan.peers {
         if !tls
             .get(format!("https://{addr}:2381/version"))
