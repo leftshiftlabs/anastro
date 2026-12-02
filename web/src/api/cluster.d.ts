@@ -7885,6 +7885,18 @@ export interface components {
             /** @description The OS image version this boot runs (`IMAGE_VERSION`). */
             image_version?: string | null;
             node: string;
+            /**
+             * @description The SHA-256 of the PCR public key the node's image trusts releases'
+             *     PCR policies to be signed with, as a release's `ANASTRO-SECURITY.json`
+             *     names it. Absent from releases before it and images without one.
+             */
+            pcr_public_key_sha256?: string | null;
+            /**
+             * @description The SHA-256 of the Secure Boot certificate the node's image trusts
+             *     releases to be signed with, as a release's `ANASTRO-SECURITY.json`
+             *     names it. Absent from releases before it and images without one.
+             */
+            secure_boot_certificate_sha256?: string | null;
             version: string;
         };
         /** @description `PATCH /v1/projects/{project}/notes`. */
