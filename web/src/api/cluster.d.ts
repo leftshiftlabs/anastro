@@ -7891,6 +7891,7 @@ export interface components {
              *     names it. Absent from releases before it and images without one.
              */
             pcr_public_key_sha256?: string | null;
+            release_floor?: components["schemas"]["ReleaseFloor"] | null;
             /**
              * @description The SHA-256 of the Secure Boot certificate the node's image trusts
              *     releases to be signed with, as a release's `ANASTRO-SECURITY.json`
@@ -8483,6 +8484,14 @@ export interface components {
              * @description Versions this pass re-wrapped from the previous KEK.
              */
             rewrapped: number;
+        };
+        /** @description A release's place in the order nodes take releases in (§9.3). */
+        ReleaseFloor: {
+            /** Format: int64 */
+            epoch: number;
+            /** Format: int64 */
+            generation: number;
+            version: string;
         };
         /**
          * @description Removal never stops machines. Drain first; optionally detach stopped machines

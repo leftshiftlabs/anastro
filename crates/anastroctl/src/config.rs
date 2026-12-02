@@ -1912,6 +1912,45 @@ fn listed_security(release: &PublishedRelease, bytes: &[u8]) -> anyhow::Result<R
     serde_json::from_slice(bytes).with_context(|| file.url.clone())
 }
 
+/// Refuse a release no newer than one a node runs or has run: nodes never go
+/// back to an earlier release, and refuse the same one again as a replay.
+fn newer_than_floor(
+    node: &str,
+    running: &NodeVersion,
+    tag: &str,
+    security: &ReleaseSecurity,
+) -> anyhow::Result<()> {
+    let Some(floor) = &running.release_floor else {
+        return Ok(());
+    };
+    let has = if running.image_version.as_deref() == Some(floor.version.as_str()) {
+        "runs"
+    } else {
+        "has already run"
+    };
+    let release = (security.epoch, security.generation);
+    let floor_order = (floor.epoch, floor.generation);
+    if release < floor_order {
+        bail!(
+            "{node} {has} {}, and {tag} is older: nodes never go back to an earlier release",
+            tag_for(&floor.version)
+        );
+    }
+    if release == floor_order {
+        bail!(
+            "{node} {has} {}, the same release as {tag} (generation {}): a node takes only a newer one",
+            tag_for(&floor.version),
+            floor.generation
+        );
+    }
+    Ok(())
+}
+
+/// A published release's tag, from its version.
+fn tag_for(version: &str) -> String {
+    format!("v{version}")
+}
+
 /// Refuse a published release a node won't take because its image trusts
 /// other keys: it was installed with its own, not from the project's ISO.
 fn takes_release(
@@ -2033,6 +2072,7 @@ async fn upgrade_requests(
                 }
                 let (body, security) = &by_arch[&arch];
                 takes_release(&node.name, &running, tag, security)?;
+                newer_than_floor(&node.name, &running, tag, security)?;
                 bodies.insert(node.name.clone(), body.clone());
             }
         }
@@ -2337,6 +2377,7 @@ mod tests {
             arch: None,
             secure_boot_certificate_sha256: None,
             pcr_public_key_sha256: None,
+            release_floor: None,
         };
         assert!(!kept(&v(true, Some(false))));
         assert!(kept(&v(true, Some(true))));
@@ -4166,6 +4207,52 @@ mod tests {
     }
 
     #[test]
+    fn a_release_no_newer_than_a_node_s_is_refused_by_name() {
+        let release = |generation| {
+            let mut security: ReleaseSecurity = serde_json::from_str(V0_0_1_SECURITY).unwrap();
+            security.generation = generation;
+            security
+        };
+        let node = |image: &str, floor: Option<(&str, u64)>| NodeVersion {
+            node: "cp2".into(),
+            version: "0.0.2".into(),
+            git_sha: None,
+            boot_id: None,
+            image_version: Some(image.into()),
+            boot_complete: true,
+            boot_blessed: Some(true),
+            arch: Some("x86_64".into()),
+            secure_boot_certificate_sha256: None,
+            pcr_public_key_sha256: None,
+            release_floor: floor.map(|(version, generation)| anastro_api_types::ReleaseFloor {
+                version: version.into(),
+                epoch: 1,
+                generation,
+            }),
+        };
+        let error = |node: &NodeVersion, tag: &str, generation| {
+            newer_than_floor("cp2", node, tag, &release(generation))
+                .unwrap_err()
+                .to_string()
+        };
+        let on_2 = node("0.0.2", Some(("0.0.2", 2)));
+        assert_eq!(
+            error(&on_2, "v0.0.1", 1),
+            "cp2 runs v0.0.2, and v0.0.1 is older: nodes never go back to an earlier release"
+        );
+        assert!(error(&on_2, "v0.0.2", 2).contains("the same release as v0.0.2"));
+        // Rolled back to 0.0.1 after blessing 0.0.2.
+        let rolled_back = node("0.0.1", Some(("0.0.2", 2)));
+        assert_eq!(
+            error(&rolled_back, "v0.0.1", 1),
+            "cp2 has already run v0.0.2, and v0.0.1 is older: nodes never go back to an earlier release"
+        );
+        newer_than_floor("cp2", &on_2, "v0.0.3", &release(3)).unwrap();
+        // A node from before it reported its floor is left to refuse on its own.
+        newer_than_floor("cp2", &node("0.0.2", None), "v0.0.1", &release(1)).unwrap();
+    }
+
+    #[test]
     fn a_node_with_its_own_keys_is_refused_a_published_release() {
         let security: ReleaseSecurity = serde_json::from_str(V0_0_1_SECURITY).unwrap();
         let node = |certificate: Option<&str>, pcr: Option<&str>| NodeVersion {
@@ -4179,6 +4266,7 @@ mod tests {
             arch: Some("x86_64".into()),
             secure_boot_certificate_sha256: certificate.map(Into::into),
             pcr_public_key_sha256: pcr.map(Into::into),
+            release_floor: None,
         };
         let project_certificate =
             "15c992ab24224b47009cade4cb08341febb664aa19e9f95937238ed97d647fee";

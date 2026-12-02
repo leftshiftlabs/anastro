@@ -27474,6 +27474,17 @@
             ],
             "description": "The SHA-256 of the PCR public key the node's image trusts releases'\nPCR policies to be signed with, as a release's `ANASTRO-SECURITY.json`\nnames it. Absent from releases before it and images without one."
           },
+          "release_floor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseFloor",
+                "description": "The newest release the node runs or has blessed: it takes only newer\nones. Absent from releases before it and images without one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "secure_boot_certificate_sha256": {
             "type": [
               "string",
@@ -29215,6 +29226,30 @@
             "format": "int64",
             "description": "Versions this pass re-wrapped from the previous KEK.",
             "minimum": 0
+          }
+        }
+      },
+      "ReleaseFloor": {
+        "type": "object",
+        "description": "A release's place in the order nodes take releases in (§9.3).",
+        "required": [
+          "version",
+          "epoch",
+          "generation"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string"
           }
         }
       },

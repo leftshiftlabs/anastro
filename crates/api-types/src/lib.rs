@@ -307,6 +307,18 @@ pub struct NodeVersion {
     /// names it. Absent from releases before it and images without one.
     #[serde(default)]
     pub pcr_public_key_sha256: Option<String>,
+    /// The newest release the node runs or has blessed: it takes only newer
+    /// ones. Absent from releases before it and images without one.
+    #[serde(default)]
+    pub release_floor: Option<ReleaseFloor>,
+}
+
+/// A release's place in the order nodes take releases in (§9.3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseFloor {
+    pub version: String,
+    pub epoch: u64,
+    pub generation: u64,
 }
 
 /// Move a node to another OS image version (§9.3).

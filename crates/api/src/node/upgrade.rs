@@ -548,29 +548,53 @@ impl AdmissionFloor {
         }
     }
 
+    /// The newest release this node runs or has blessed: it takes only
+    /// newer ones.
+    fn floor(&self) -> (ReleaseOrder, &str) {
+        match &self.blessed {
+            Some(blessed) if blessed.order() > self.current.order() => {
+                (blessed.order(), &blessed.version)
+            }
+            _ => (self.current.order(), &self.current.version),
+        }
+    }
+
     fn check(&self, candidate: &ReleaseSecurity) -> Result<(), String> {
-        let candidate = ReleaseOrder::checked(candidate.epoch, candidate.generation)
+        let order = ReleaseOrder::checked(candidate.epoch, candidate.generation)
             .map_err(|error| error.to_string())?;
-        let floor = self
-            .blessed
-            .as_ref()
-            .map(BlessedReleaseFloor::order)
-            .unwrap_or(self.current.order())
-            .max(self.current.order());
-        if candidate < floor {
+        let (floor, version) = self.floor();
+        if order < floor {
             return Err(format!(
-                "release epoch {} generation {} is below the node freshness floor epoch {} generation {}",
-                candidate.epoch, candidate.generation, floor.epoch, floor.generation
+                "release {} (epoch {} generation {}) is older than {version} (epoch {} generation {}), \
+                 which this node has already run: nodes never go back to an earlier release",
+                candidate.version, order.epoch, order.generation, floor.epoch, floor.generation
             ));
         }
-        if candidate == floor {
+        if order == floor {
             return Err(format!(
-                "release epoch {} generation {} equals the node freshness floor and is rejected as a replay",
-                candidate.epoch, candidate.generation
+                "release {} has the same epoch {} and generation {} as {version}, which this node \
+                 has already run: it's refused as a replay",
+                candidate.version, order.epoch, order.generation
             ));
         }
         Ok(())
     }
+}
+
+/// The newest release this node runs or has blessed, for `/v1/version`.
+pub(super) fn release_floor(layout: &Layout) -> Option<anastro_api_types::ReleaseFloor> {
+    let admission = AdmissionFloor::load(
+        Path::new(CURRENT_RELEASE_SECURITY),
+        &layout.release_floor,
+        image_version().as_deref(),
+    )
+    .ok()?;
+    let (order, version) = admission.floor();
+    Some(anastro_api_types::ReleaseFloor {
+        version: version.to_owned(),
+        epoch: order.epoch,
+        generation: order.generation,
+    })
 }
 
 fn read_current_release_security(path: &Path) -> anyhow::Result<CurrentReleaseSecurity> {
@@ -3287,13 +3311,13 @@ mod tests {
             floor
                 .check(&security_at(3, MAX_RELEASE_GENERATION, &"a".repeat(64)))
                 .unwrap_err()
-                .contains("below")
+                .contains("is older than")
         );
         assert!(
             floor
                 .check(&security_at(4, 11, &"b".repeat(64)))
                 .unwrap_err()
-                .contains("below")
+                .contains("is older than")
         );
         assert!(
             floor
@@ -5888,7 +5912,7 @@ mod download_tests {
 
     #[tokio::test]
     async fn freshness_rejection_precedes_release_publication() {
-        for (floor, expected) in [(order(1, 3), "below"), (order(1, 2), "replay")] {
+        for (floor, expected) in [(order(1, 3), "is older than"), (order(1, 2), "replay")] {
             let (files, signer) = signed_release(true, false, 0);
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();

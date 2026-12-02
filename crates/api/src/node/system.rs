@@ -72,6 +72,10 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
             "ANASTRO_PCR_PUBLIC_KEY",
             anastro_config::release::pcr_public_key_sha256,
         ),
+        release_floor: state
+            .layout
+            .as_ref()
+            .and_then(|layout| super::upgrade::release_floor(layout)),
     })
 }
 
