@@ -3091,7 +3091,11 @@ async fn a_probe_that_finds_the_limit_gone_ends_it(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(claim().await.unwrap().len(), 1, "limited: due again after 2 minutes");
+    assert_eq!(
+        claim().await.unwrap().len(),
+        1,
+        "limited: due again after 2 minutes"
+    );
     let usage = format!("/v1/inference/accounts/{id}/usage");
     let (_, still) = c.call(Method::POST, &usage, Some(owner.key), None).await;
     assert_eq!(still["status"], "limited", "used up: still limited");
