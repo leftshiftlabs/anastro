@@ -280,10 +280,16 @@ mod tests {
     #[test]
     fn parses_multi_host_urls() {
         let t = Target::parse(
-            "postgres://anastro@10.0.0.1:5432,10.0.0.2:5433/anastro?target_session_attrs=read-write&application_name=apid",
+            "postgres://anastro@10.0.0.1:5432,10.0.0.2:5433/anastro?target_session_attrs=read-write&sslmode=require&application_name=apid",
         )
         .unwrap();
         assert!(t.read_write);
+        for o in &t.hosts {
+            assert!(matches!(
+                o.get_ssl_mode(),
+                sqlx::postgres::PgSslMode::Require
+            ));
+        }
         let hosts: Vec<_> = t
             .hosts
             .iter()

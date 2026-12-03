@@ -91,6 +91,11 @@ every node's Secure Boot keys reset by hand.
   cutting off revoked devices within seconds. Public iroh relays and discovery are never used.
 - **Mutual TLS for `etcd`:** HA `etcd` peers authenticate with per-member mTLS certificates managed
   via `secrets.age` ([`etcd` peer certificates](/operate/networking/#etcd-peer-certificates)).
+- **TLS for Postgres:** in HA clusters, connections between nodes to Postgres (from `apid`, `schedd`
+  and replicas) use TLS 1.3 with each node's `etcd` peer certificate.
+- **Post-quantum key exchange:** iroh connections, `etcd` peers, Postgres and outbound HTTPS
+  negotiate the hybrid X25519MLKEM768, so traffic recorded today can't be decrypted later by a
+  quantum computer. They fall back to X25519 with peers that don't support it.
 
 ## Secrets at rest and in transit
 

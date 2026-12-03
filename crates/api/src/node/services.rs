@@ -57,6 +57,12 @@ pub const OPD: &str = "anastro-opd.service";
 pub const OP_SDK: &str = "anastro-op-sdk.socket";
 pub const OPD_SOCKET: &str = "/run/anastro-opd/opd.sock";
 pub const PATRONI: &str = "patroni.service";
+/// Under `run_dir`: Postgres's TLS certificate and key in HA mode.
+const PG_TLS_CERT: &str = "postgres-tls/server.pem";
+const PG_TLS_KEY: &str = "postgres-tls/server.key";
+/// Postgres 18 offers only `X25519:prime256v1` by default: lead with the
+/// post-quantum hybrid, which OpenSSL 3.5 has.
+const PG_TLS_GROUPS: &str = "X25519MLKEM768:X25519:prime256v1";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
 pub const PATRONI_OTHER: &str = "patroni-other.service";
 pub const POSTGRESQL: &str = "postgresql.service";
@@ -502,6 +508,22 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
                 mode: 0o640,
                 group: Some("etcd"),
                 unit: Some(ETCD),
+            });
+        }
+        // Postgres serves TLS with the node's etcd peer identity: a key and a
+        // certificate for its private IP. Clients don't verify it (they connect
+        // with `sslmode=require`), so no restart when it's renewed; Postgres
+        // reads the new one at its next reload.
+        for (name, path, mode, group) in [
+            (PG_TLS_CERT, "etcd/peer_certificate", 0o644, None),
+            (PG_TLS_KEY, "etcd/peer_key", 0o640, Some("patroni")),
+        ] {
+            files.push(File {
+                path: run(name),
+                content: secret(path)?,
+                mode,
+                group,
+                unit: None,
             });
         }
         let instance = |prefix: Option<&str>, bin_dir: PathBuf, other: bool| Instance {
@@ -1801,10 +1823,12 @@ fn storage(
     Ok(true)
 }
 
-/// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2).
+/// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2),
+/// over TLS. `host` rather than `hostssl` in pg_hba keeps clients from before
+/// TLS connecting while a cluster upgrades.
 pub(super) fn ha_dsn(peers: &[(String, String)]) -> String {
     format!(
-        "postgres://anastro@{}/anastro?target_session_attrs=read-write",
+        "postgres://anastro@{}/anastro?target_session_attrs=read-write&sslmode=require",
         peers
             .iter()
             .map(|(_, a)| format!("{a}:5432"))
@@ -1886,15 +1910,22 @@ fn patroni(
             "data_dir": inst.data_dir,
             "bin_dir": inst.bin_dir,
             "pgpass": pgpass,
+            // Replication and pg_rewind cross the network: encrypted, as every
+            // client in HA mode is (`ha_dsn`).
             "authentication": {
                 "superuser": { "username": "postgres" },
-                "replication": { "username": "replicator" },
-                "rewind": { "username": "rewind" },
+                "replication": { "username": "replicator", "sslmode": "require" },
+                "rewind": { "username": "rewind", "sslmode": "require" },
             },
             "parameters": {
                 "listen_addresses": format!("{ip},127.0.0.1"),
                 "unix_socket_directories": socket,
                 "password_encryption": "scram-sha-256",
+                "ssl": "on",
+                "ssl_cert_file": layout.run_dir.join(PG_TLS_CERT),
+                "ssl_key_file": layout.run_dir.join(PG_TLS_KEY),
+                "ssl_groups": PG_TLS_GROUPS,
+                "ssl_min_protocol_version": "TLSv1.3",
                 "archive_mode": if inst.other { "off" } else { "on" },
                 "archive_timeout": 60,
                 "archive_command": format!("{} wal-push %p", layout.walg.display()),
@@ -2926,6 +2957,28 @@ mod tests {
         );
         assert_eq!(key.content, "fixture-peer_key");
         assert!(plan.files.iter().all(|f| !f.path.ends_with("ca.key")));
+        let pg_key = file(&plan, PG_TLS_KEY);
+        assert_eq!(
+            (
+                pg_key.mode,
+                pg_key.group,
+                pg_key.unit,
+                pg_key.content.as_str()
+            ),
+            (0o640, Some("patroni"), None, "fixture-peer_key"),
+            "Postgres's TLS key, without a restart when it's renewed"
+        );
+        let params = &yml["postgresql"]["parameters"];
+        assert_eq!(params["ssl"], "on");
+        assert_eq!(
+            params["ssl_key_file"],
+            "/run/anastro/postgres-tls/server.key"
+        );
+        assert_eq!(params["ssl_groups"], "X25519MLKEM768:X25519:prime256v1");
+        assert_eq!(params["ssl_min_protocol_version"], "TLSv1.3");
+        let auth = &yml["postgresql"]["authentication"];
+        assert_eq!(auth["replication"]["sslmode"], "require");
+        assert_eq!(auth["rewind"]["sslmode"], "require");
 
         assert_eq!(
             yml["postgresql"]["parameters"]["archive_command"],
@@ -3735,7 +3788,7 @@ mod tests {
         );
         assert!(creds.contains("LoadCredential=db-password:"), "{creds}");
         assert!(
-            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write"),
+            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write&sslmode=require"),
             "{creds}"
         );
         assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
@@ -3746,7 +3799,7 @@ mod tests {
             "{creds}"
         );
         assert!(
-            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write"),
+            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write&sslmode=require"),
             "{creds}"
         );
         assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
