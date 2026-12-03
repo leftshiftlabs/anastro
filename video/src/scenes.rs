@@ -165,7 +165,7 @@ fn title(lt: f32) -> Svgr<'static> {
         {mark(960.0 - size / 2.0, my, size, legs, bar, MARK_COLORS)}
         {kinetic_word("title", "Anastro", 960.0, 640.0, 150.0, -5.2, lt - TITLE_NAME_AT)}
         <g opacity={line} transform={format!("translate(0 {})", (1.0 - line) * 18.0)}>
-            <text x="960" y="722" text-anchor="middle" font-family={SANS} font-size="40" fill={INK} fill-opacity="0.88">"The cluster for your coding agents."</text>
+            <text x="960" y="722" text-anchor="middle" font-family={SANS} font-size="40" fill={INK} fill-opacity="0.88">"The cluster OS for your coding agents."</text>
         </g>
     </g>)
 }
@@ -801,7 +801,7 @@ fn end(lt: f32) -> Svgr<'static> {
         {mark(960.0 - size / 2.0, my, size, legs, bar, MARK_COLORS)}
         {kinetic_word("end", "Anastro", 960.0, 560.0, 130.0, -4.5, lt - END_WORD_AT)}
         <g opacity={line} transform={format!("translate(0 {})", (1.0 - line) * 14.0)}>
-            <text x="960" y="632" text-anchor="middle" font-family={SANS} font-size="36" fill={INK} fill-opacity="0.88">"The cluster for your coding agents."</text>
+            <text x="960" y="632" text-anchor="middle" font-family={SANS} font-size="36" fill={INK} fill-opacity="0.88">"The cluster OS for your coding agents."</text>
         </g>
         <g opacity={links} transform={format!("translate(0 {})", (1.0 - links) * 14.0)}>
             <text x="960" y="770" text-anchor="middle" font-family={MONO} font-size="34" fill={INK}>"anastro.dev"</text>
