@@ -1,17 +1,17 @@
 # Overview video
 
-A one-minute overview of Anastro, made with [fframes](https://fframes.studio): 1920x1080 at
-60 fps with an original soundtrack. Nothing is a screen recording. The scenes redraw the
-landing page's kelp-forest look (`sites/landing`) and a thread like the one on it.
+A 40-second overview of Anastro, made with [fframes](https://fframes.studio): 1920x1080 at
+60 fps with an original soundtrack. Nothing is a screen recording. The scenes are drawn in the
+landing page's kelp-forest look (`sites/landing`).
 
-In order: the mark and the line, a thread that is steered mid-run and then rolled back,
-microVMs, git-ops, the security layers, credentials, scaling out, where to work from, and the
-end card.
+In order: the title drop, one cluster for your agents, running it from git, a swarm of 512
+agents each in its own microVM (the camera pulls back from one thread as it fans out), steering
+them from anywhere, and the end card.
 
 | file | what |
 | --- | --- |
 | `src/timing.rs` | every time in the video; the soundtrack reads it too |
-| `src/scenes.rs` | the nine scenes |
+| `src/scenes.rs` | the six scenes |
 | `src/lib.rs` | palette, fonts, motion helpers, shared pieces, the render CLI |
 | `sound/soundtrack.rs` | the music and interface sounds |
 | `build.rs` | writes `media/soundtrack.wav` before the crate compiles |
@@ -28,7 +28,7 @@ libraries (`brew install ffmpeg`).
 To check a moment without rendering everything:
 
 ```sh
-./target/release/overview frame "#1@11.5s"   # scene 1 at 11.5 s, to frames/
+./target/release/overview frame "#3@3s"      # the swarm scene at 3 s, to frames/
 ./target/release/overview strip -n 30        # contact sheet, strip.png
 ./target/release/overview timeline           # scenes and the audio track
 ```
@@ -39,11 +39,18 @@ dylibs built with the 27 SDK fail to load. Set `SDKROOT` yourself to use another
 ## Sound
 
 `sound/soundtrack.rs` synthesizes everything from oscillators and seeded noise, so there is
-nothing to license and the same source always gives the same file. It is 96 BPM in D major,
-one chord a bar, and every scene starts on a bar. The interface sounds (typing, rows
-landing, the rollback, each node applying, ...) are placed from the constants in
-`src/timing.rs`, so moving a time there moves its sound on the next build. Levels are `MUSIC`
-and `SFX` at the top of the file; the mix sits near -14 LUFS.
+nothing to license and the same source always gives the same file. It is 120 BPM in D minor,
+one chord a bar, and every scene starts on a bar. A bar of build drops into a braam and an
+impact; a four-on-the-floor kick drives a distorted bass that ducks under it; the swarm breaks
+down while the camera pulls back and drops again with a lead; the end card is the last braam.
+The interface sounds (nodes slamming in, typing, each node applying, the swarm spreading, ...)
+are placed from the constants in `src/timing.rs`, so moving a time there moves its sound on
+the next build. Levels are `MUSIC`, `DRUMS` and `SFX` at the top of the file; the mix sits
+near -11 LUFS.
+
+fframes 1.2.0's `include_media_dir!` decodes audio to mono, so the `render` command's own
+output has a mono soundtrack. `render.sh` swaps the stereo `media/soundtrack.wav` back in with
+ffmpeg.
 
 ## Fonts
 

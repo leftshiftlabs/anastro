@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the overview and renders out/anastro-overview.mp4 (60 s, 1920x1080 at 60 fps).
+# Builds the overview and renders out/anastro-overview.mp4 (40 s, 1920x1080 at 60 fps).
 set -eu
 cd "$(dirname "$0")"
 
@@ -14,4 +14,9 @@ export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:---target=$(uname -m
 
 cargo build --release
 mkdir -p out
-"${CARGO_TARGET_DIR:-target}/release/overview" render -o out/anastro-overview.mp4
+"${CARGO_TARGET_DIR:-target}/release/overview" render -o out/render.mp4
+# fframes' include_media_dir! decodes audio to mono, so put the stereo soundtrack back in.
+ffmpeg -y -loglevel error -i out/render.mp4 -i media/soundtrack.wav -map 0:v -map 1:a \
+  -c:v copy -c:a aac -b:a 256k -shortest out/anastro-overview.mp4
+rm out/render.mp4
+echo "Wrote out/anastro-overview.mp4"

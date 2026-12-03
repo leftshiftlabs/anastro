@@ -1,6 +1,6 @@
-//! A one-minute overview of Anastro, drawn with fframes: 1920x1080 at 60 fps with an
-//! original soundtrack. Nothing is a screen recording; the scenes redraw the landing page's
-//! kelp-forest look and a thread like the one on it.
+//! A 40-second overview of Anastro, drawn with fframes: 1920x1080 at 60 fps with an original
+//! soundtrack. Nothing is a screen recording; the scenes are drawn in the landing page's
+//! kelp-forest look.
 use fframes::{EncoderOptions, RenderOptions, Svgr, Video, cli, include_media_dir};
 use fframes_skia_renderer::{SkiaFFramesRenderer, SkiaPipelineConcurrencyPolicy, SkiaPipelineConfig, metal::SkiaMetalCtx};
 use std::process::ExitCode;
@@ -204,6 +204,11 @@ pub fn defs() -> Svgr<'static> {
             <pattern id="fluted" patternUnits="userSpaceOnUse" width="14" height="40">
                 <rect width="14" height="40" fill="url(#rib)" />
             </pattern>
+            <linearGradient id="scrim" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0" stop-color={KELP_0} stop-opacity="0.95" />
+                <stop offset="0.75" stop-color={KELP_0} stop-opacity="0.8" />
+                <stop offset="1" stop-color={KELP_0} stop-opacity="0" />
+            </linearGradient>
             <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
                 <feDropShadow dx="0" dy="24" stdDeviation="30" flood-color="#000" flood-opacity="0.5" />
             </filter>
@@ -250,19 +255,6 @@ pub fn section_mark(x: f32, y: f32, n: usize, of: usize, tag: &'static str) -> S
     </g>)
 }
 
-/// A rounded pill with mono text, `x` at its left edge and `y` at its middle.
-pub fn pill(x: f32, y: f32, text: String, stroke: &'static str, fill: &'static str, ink: &'static str) -> Svgr<'static> {
-    let w = mw(&text, 16.0) + 30.0;
-    fframes::svgr!(<g>
-        <rect x={x} y={y - 15.0} width={w} height="30" rx="15" fill={fill} stroke={stroke} stroke-width="1.5" />
-        <text x={x + 15.0} y={y + 5.5} font-family={MONO} font-size="16" fill={ink}>{text}</text>
-    </g>)
-}
-
-pub fn pill_w(text: &str) -> f32 {
-    mw(text, 16.0) + 30.0
-}
-
 /// A check mark in a circle, centered at (cx, cy).
 pub fn check(cx: f32, cy: f32, r: f32, color: &'static str) -> Svgr<'static> {
     let s = r / 10.0;
@@ -281,23 +273,16 @@ pub fn spinner(cx: f32, cy: f32, r: f32, t: f32, color: &'static str) -> Svgr<'s
     </g>)
 }
 
-/// An arrow pointer with its tip at (x, y).
-pub fn pointer(x: f32, y: f32, pressed: bool) -> Svgr<'static> {
-    let scale = if pressed { 1.35 } else { 1.5 };
-    fframes::svgr!(<g transform={format!("translate({x} {y}) scale({scale})")} filter="url(#soft)">
-        <path d="M0 0 V18.5 L4.6 14.1 L7.9 21.7 L11.3 20.3 L8 12.8 H14 Z" fill={KELP_0} stroke={INK} stroke-width="1.4" stroke-linejoin="round" />
-    </g>)
-}
-
 /// The left column every feature scene has: the section mark, a light display headline and
 /// a muted paragraph. `a` fades and lifts it in.
 pub fn feature_text(a: f32, n: usize, tag: &'static str, headline: &[&'static str], sub: &'static str) -> Svgr<'static> {
+    let of = 4;
     if a <= 0.0 {
         return Svgr::empty();
     }
     let x = 120.0;
     let top = 330.0;
-    let lift = (1.0 - a) * 24.0;
+    let lift = (1.0 - a) * 40.0;
     let lines: Vec<Svgr> = headline
         .iter()
         .enumerate()
@@ -312,7 +297,7 @@ pub fn feature_text(a: f32, n: usize, tag: &'static str, headline: &[&'static st
         .map(|(i, line)| fframes::svgr!(<text x={x} y={sub_top + i as f32 * 39.0} font-family={SANS} font-size="26" fill={MUTED}>{line}</text>))
         .collect();
     fframes::svgr!(<g opacity={a} transform={format!("translate(0 {lift})")}>
-        {section_mark(x, top - 20.0, n, 8, tag)}
+        {section_mark(x, top - 20.0, n, of, tag)}
         {lines}
         {sub_lines}
     </g>)
