@@ -487,7 +487,7 @@ fn thread_topbar(w: f32, title: &str, status: (&'static str, &'static str), mach
     let crumb_w = tw("anastro", 14.0, 500);
     let (label, color) = status;
     let lw = tw(label, 12.0, 500);
-    let mlabel = format!("{machines} machines");
+    let mlabel = format!("{machines} machine{}", if machines == 1 { "" } else { "s" });
     let mw_ = tw(&mlabel, 12.0, 400);
     let right = w - 16.0 - 16.0 - 12.0 - 16.0 - 12.0;
     let mx = right - mw_ - 40.0;
@@ -687,6 +687,82 @@ pub fn thread_live(w: f32, h: f32, t: f32, title: &str, prompt: &str, command: &
         {bubble}
         {para}
         {live}
+        {composer(x0 - 12.0, h - 120.0, cw + 24.0, true, 14.0, false)}
+    </g>)
+}
+
+pub const MACHINES_TITLE: &str = "billing: move to auth v2";
+pub const MACHINES_PROMPT: &str = "Migrate billing to the new auth SDK and open a PR.";
+pub const MACHINES_REPLY: &str = "The e2e suite takes 40 minutes on one machine. Starting Postgres and Redis for it, three shards to run it in parallel, and a Mac for the iOS client tests.";
+/// The machines the billing agent starts: name, environment, size.
+pub const SPAWNED: [(&str, &str, &str); 6] = [
+    ("billing-pg", "Nix flake", "2 CPU · 4 GiB"),
+    ("billing-redis", "Base image", "1 CPU · 2 GiB"),
+    ("billing-e2e-1", "Project default", "4 CPU · 8 GiB"),
+    ("billing-e2e-2", "Project default", "4 CPU · 8 GiB"),
+    ("billing-e2e-3", "Project default", "4 CPU · 8 GiB"),
+    ("billing-ios", "macOS", "4 CPU · 8 GiB"),
+];
+
+/// A subagent's thread as it creates machines of its own. `ages` is seconds since each of
+/// `SPAWNED` was created, negative before.
+pub fn thread_machines(w: f32, h: f32, t: f32, ages: [f32; 6]) -> Svgr<'static> {
+    let col = 736.0_f32.min(w - 40.0);
+    let x0 = (w - col) / 2.0 + 20.0;
+    let cw = col - 40.0;
+    let mut y = 52.0 + 24.0;
+    let (bubble, bh) = user_message(x0 + cw, y, cw, MACHINES_PROMPT, 15.0);
+    y += bh + 16.0;
+    let tools = tool_row(x0, y, "Ran 4 commands", 14.0);
+    y += 36.0;
+    let (para, ph) = paragraph(x0, y, cw, MACHINES_REPLY, 15.0);
+    y += ph + 18.0;
+    let made = ages.iter().filter(|a| **a >= 0.0).count();
+    let up = ages.iter().filter(|a| **a >= 0.7).count();
+    let group = if made > 0 {
+        let label = format!("Created {made} machine{}", if made == 1 { "" } else { "s" });
+        let lw = tw(&label, 13.0, 600);
+        fframes::svgr!(<g>
+            {icon("hexagon", x0 + 2.0, y + 2.0, 14.0, PURPLE)}
+            {sans(x0 + 24.0, y + 14.0, label, 13.0, 600, FG)}
+            {sans_o(x0 + 30.0 + lw, y + 14.0, format!("· {up} running"), 13.0, 400, FG_MUTED, 1.0)}
+        </g>)
+    } else {
+        Svgr::empty()
+    };
+    y += 28.0;
+    let rows: Vec<Svgr> = SPAWNED
+        .iter()
+        .zip(ages)
+        .enumerate()
+        .filter(|(_, (_, age))| *age >= 0.0)
+        .map(|(i, ((name, env, spec), age))| {
+            let a = ease_out(clamp01(age / 0.35));
+            let ry = y + i as f32 * 44.0;
+            let running = age >= 0.7;
+            let (label, color) = if running { ("Running", RUNNING) } else { ("Starting", AMBER) };
+            let pulse = if running { 1.0 } else { 0.55 + 0.45 * (age * 14.0).sin().abs() };
+            let flash = (1.0 - clamp01(age / 0.5)) * 0.25;
+            let detail = format!("{env} · {spec}");
+            let lw = tw(label, 12.0, 500);
+            fframes::svgr!(<g opacity={a} transform={format!("translate({} 0)", (1.0 - a) * -14.0)}>
+                <rect x={x0} y={ry} width={cw} height="38" rx="8" fill={CARD} stroke={PURPLE} stroke-opacity={0.1 + flash * 2.0} />
+                {rect(x0, ry, cw, 38.0, 8.0, PURPLE, flash)}
+                {icon("hexagon", x0 + 12.0, ry + 11.0, 16.0, PURPLE)}
+                {txt(x0 + 38.0, ry + 24.0, *name, 13.0, 400, FG, 1.0, "start", MONO)}
+                {sans_o(x0 + 50.0 + mw(name, 13.0), ry + 24.0, detail, 13.0, 400, FG_MUTED, 1.0)}
+                {dot(x0 + cw - 26.0 - lw, ry + 19.0, 3.5, color, pulse)}
+                {sans(x0 + cw - 14.0 - lw, ry + 23.5, label, 12.0, 500, color)}
+            </g>)
+        })
+        .collect();
+    fframes::svgr!(<g>
+        {thread_topbar(w, MACHINES_TITLE, ("Working", GREEN), 1 + made, t)}
+        {bubble}
+        {tools}
+        {para}
+        {group}
+        {rows}
         {composer(x0 - 12.0, h - 120.0, cw + 24.0, true, 14.0, false)}
     </g>)
 }

@@ -303,13 +303,14 @@ pub fn feature_text(lt: f32, top: f32, n: usize, tag: &'static str, headline: &[
     let size = 70.0;
     let lh = 78.0;
     let mark_a = ease_out(span(lt, -0.4, 0.6));
+    let key: u32 = headline[0].bytes().map(u32::from).sum();
     let lines: Vec<Svgr> = headline
         .iter()
         .enumerate()
         .map(|(i, line)| {
             let base = top + 72.0 + i as f32 * lh;
             let p = ease_out(span(lt, -0.25 + i as f32 * 0.14, 1.0));
-            let id = format!("hl-{n}-{i}");
+            let id = format!("hl-{n}-{key}-{i}");
             fframes::svgr!(<g>
                 <clipPath id={id.clone()}><rect x={x - 10.0} y={base - size} width="1000" height={size + 22.0} /></clipPath>
                 <g clip-path={format!("url(#{id})")}>

@@ -314,7 +314,9 @@ fn git(lt: f32) -> Svgr<'static> {
 
 // ---------------------------------------------------------------------------------------------
 // Swarm: in close on one thread as it starts subagents, then the camera pulls back until it
-// is one window among hundreds, each an agent on its own machine.
+// is one window among hundreds, each an agent on its own machine. Then it dives into one of
+// them as it starts machines of its own, and pulls back past the whole swarm as every agent
+// does the same.
 
 const GRID_C: usize = 24;
 const GRID_R: usize = 20;
@@ -323,9 +325,18 @@ const CH: f32 = 56.0;
 const GRID_Y: f32 = -20.0;
 const HOME: (usize, usize) = (12, 10);
 const CALLOUT: (usize, usize) = (18, 5);
+/// Machines each agent starts after the burst, beyond its own. The first thread starts eight
+/// and the one we dive into the six in `SPAWNED`, so the count lands on `SWARM_MACHINES`.
+const EXTRA: usize = 7;
+const HOME_EXTRA: usize = 8;
 
 fn cell_rect((c, r): (usize, usize)) -> [f32; 4] {
     [c as f32 * CW + 4.0, GRID_Y + r as f32 * CH + 4.0, CW - 8.0, CH - 8.0]
+}
+
+fn cell_centre(cell: (usize, usize)) -> (f32, f32) {
+    let [x, y, w, h] = cell_rect(cell);
+    (x + w / 2.0, y + h / 2.0)
 }
 
 /// When the cell starts: a wave out from the first thread as the camera pulls back.
@@ -336,9 +347,25 @@ fn starts_at((c, r): (usize, usize)) -> f32 {
     PULL_AT + 0.25 + d.powf(0.85) * (SWARM_DROP_AT - PULL_AT) * 1.05 + hash(r * GRID_C + c) * 0.18
 }
 
+/// When a cell's `k`th extra machine starts: a wave out from the thread we dove into.
+fn machine_at(cell: (usize, usize), k: usize) -> f32 {
+    let (x, y) = cell_centre(cell);
+    let (cx, cy) = cell_centre(CALLOUT);
+    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    BURST_AT + 0.05 + d / 2000.0 * 1.6 + hash((cell.1 * GRID_C + cell.0) * 11 + k + 9000) * 0.8 + k as f32 * 0.1
+}
+
+/// How many extra machines the cell has by `lt`, and how bright the flash of the first is.
+fn extras(cell: (usize, usize), n: usize, lt: f32) -> (usize, f32) {
+    let first = machine_at(cell, 0).min(machine_at(cell, 1));
+    let count = (0..n).filter(|k| lt >= machine_at(cell, *k)).count();
+    let flash = if lt >= first { (1.0 - span(lt, first, 0.6)).powi(2) } else { 0.0 };
+    (count, flash)
+}
+
 /// A thread window far away: chrome, sidebar, a prompt, streaming lines, a status dot and its
-/// machine.
-fn mini(i: usize, [x, y, w, h]: [f32; 4], act: f32, lt: f32) -> Svgr<'static> {
+/// machines.
+fn mini(i: usize, [x, y, w, h]: [f32; 4], act: f32, extra: usize, flash: f32, lt: f32) -> Svgr<'static> {
     let on = act > 0.0;
     let side = w * 0.2;
     let mx = x + side + 3.0;
@@ -350,17 +377,21 @@ fn mini(i: usize, [x, y, w, h]: [f32; 4], act: f32, lt: f32) -> Svgr<'static> {
         })
         .collect();
     let rows: Vec<Svgr> = (0..5).map(|j| rect(x + 2.0, y + 6.0 + j as f32 * 4.5, side * (0.5 + hash(i + j * 3) * 0.4), 1.4, 0.7, FG, 0.18)).collect();
+    let more: Vec<Svgr> = (0..extra.min(EXTRA)).map(|k| dot(x + side + 9.8 + k as f32 * 4.6, y + h - 5.0, 1.9, PURPLE, 1.0)).collect();
     let pulse = 0.6 + 0.4 * ((lt * 3.0 + hash(i) * 6.0).sin() * 0.5 + 0.5);
     let glow = if on && act < 1.0 { (1.0 - act) * 0.9 } else { 0.0 };
+    let (stroke, edge) = if glow > 0.0 { (GREEN, glow) } else if flash > 0.0 { (PURPLE, flash) } else { (WHITE, 0.0) };
     fframes::svgr!(<g opacity={if on { 1.0 } else { 0.4 }}>
-        <rect x={x} y={y} width={w} height={h} rx="3" fill={BG} stroke={if glow > 0.0 { GREEN } else { WHITE }} stroke-opacity={0.12 + glow} stroke-width={0.7 + glow} />
+        <rect x={x} y={y} width={w} height={h} rx="3" fill={BG} stroke={stroke} stroke-opacity={0.12 + edge} stroke-width={0.7 + edge} />
         {rect(x, y, w, 1.8, 0.0, "#2b2621", 1.0)}
         {rect(x, y + 1.8, side, h - 1.8, 0.0, CARD, 1.0)}
         {rows}
         {rect(x + w - 4.0 - (w - side) * 0.32, y + 7.0, (w - side) * 0.32, 5.0, 2.0, MESSAGE, 1.0)}
         {lines}
         <circle cx={x + side + 5.0} cy={y + h - 5.0} r="1.6" fill={PURPLE} fill-opacity={if on { 1.0 } else { 0.4 }} />
+        {more}
         <circle cx={x + w - 4.5} cy={y + 4.5} r="1.4" fill={if on { GREEN } else { FG_MUTED }} fill-opacity={if on { pulse } else { 0.5 }} />
+        {rect(x, y, w, h, 3.0, PURPLE, flash * 0.22)}
     </g>)
 }
 
@@ -393,27 +424,134 @@ fn neighbour_side(lt: f32) -> Side {
     }
 }
 
+/// The camera through the swarm: zoom, and the world point at the centre of the frame.
+/// Between keys the zoom moves in log space and whichever key is closer in stays put on screen
+/// while the frame moves around it, so zooms feel like moving toward or away from something.
+fn swarm_camera(lt: f32) -> (f32, f32, f32) {
+    let z0 = 1400.0 / (CW - 8.0);
+    let home = cell_centre(HOME);
+    let call = cell_centre(CALLOUT);
+    let (zo, ze) = (0.42, 0.37);
+    // Time, zoom, focus, and the easing into the next key: 0 in and out, 1 linear, 2 out.
+    let keys: [(f32, f32, f32, f32, u8); 8] = [
+        (0.0, z0, home.0, home.1 + 0.2, 0),
+        (PULL_AT, z0 * 1.05, home.0, home.1 + 0.2, 0),
+        (SWARM_DROP_AT + 0.9, 1.0, 960.0, 540.0, 0),
+        (DIVE_AT, 1.03, 960.0, 540.0, 0),
+        (DIVE_AT + 1.4, z0, call.0, call.1, 1),
+        (BURST_AT, z0 * 1.07, call.0, call.1, 2),
+        (BURST_AT + 3.4, zo, 960.0 - 300.0 / zo, 540.0, 1),
+        (SWARM_SECONDS + 1.0, ze, 960.0 - 300.0 / ze, 540.0, 1),
+    ];
+    if lt <= keys[0].0 {
+        return (keys[0].1, keys[0].2, keys[0].3);
+    }
+    let Some(i) = keys.windows(2).position(|w| lt <= w[1].0) else {
+        let k = keys[keys.len() - 1];
+        return (k.1, k.2, k.3);
+    };
+    let (a, b) = (keys[i], keys[i + 1]);
+    let p = span(lt, a.0, b.0 - a.0);
+    let e = match a.4 {
+        1 => p,
+        2 => ease_out(p),
+        _ => ease_in_out(p),
+    };
+    let z = lerp(a.1.ln(), b.1.ln(), e).exp();
+    let (wx, wy) = if a.1 >= b.1 { (a.2, a.3) } else { (b.2, b.3) };
+    let sx = lerp((wx - a.2) * a.1, (wx - b.2) * b.1, e);
+    let sy = lerp((wy - a.3) * a.1, (wy - b.3) * b.1, e);
+    (z, wx - sx / z, wy - sy / z)
+}
+
+/// A machine bursting out of the swarm: where it lands, the cell it leaves from, and when.
+struct Spark {
+    to: (f32, f32),
+    from: (f32, f32),
+    at: f32,
+    seed: usize,
+}
+
+/// The machines that burst out past the edge of the grid: the nearest points of a hex lattice
+/// around it, ragged at the edge, each launched from the closest cell, nearest first.
+fn sparks() -> &'static [Spark] {
+    static SPARKS: std::sync::OnceLock<Vec<Spark>> = std::sync::OnceLock::new();
+    SPARKS.get_or_init(|| {
+        let (gx0, gx1, gy0, gy1) = (0.0, GRID_C as f32 * CW, GRID_Y, GRID_Y + GRID_R as f32 * CH);
+        let step = 46.0;
+        let mut points: Vec<(f32, f32, f32, usize)> = Vec::new();
+        let mut seed = 0;
+        for j in -30..=54 {
+            let y = j as f32 * step * 0.866;
+            for i in -40..=80 {
+                let x = i as f32 * step + if j % 2 == 0 { 0.0 } else { step / 2.0 };
+                let dx = (gx0 - x).max(x - gx1).max(0.0);
+                let dy = (gy0 - y).max(y - gy1).max(0.0);
+                let d = (dx * dx + dy * dy).sqrt();
+                seed += 1;
+                if d < 30.0 {
+                    continue;
+                }
+                points.push((x, y, d + hash(seed) * 160.0, seed));
+            }
+        }
+        points.sort_by(|a, b| a.2.total_cmp(&b.2));
+        points.truncate(SWARM_MACHINES - SWARM_THREADS);
+        let far = points.last().map(|p| p.2).unwrap_or(1.0);
+        points
+            .into_iter()
+            .map(|(x, y, key, seed)| {
+                let c = ((x.clamp(gx0, gx1 - 1.0) - gx0) / CW) as usize;
+                let r = ((y.clamp(gy0, gy1 - 1.0) - gy0) / CH) as usize;
+                Spark { to: (x, y), from: cell_centre((c, r)), at: BURST_AT + 0.45 + (key / far).powf(1.3) * 2.6 + hash(seed + 77) * 0.3, seed }
+            })
+            .collect()
+    })
+}
+
+fn hexagon(cx: f32, cy: f32, r: f32) -> String {
+    let mut d = String::new();
+    for k in 0..6 {
+        let a = std::f32::consts::FRAC_PI_3 * k as f32 + std::f32::consts::FRAC_PI_6;
+        d.push_str(&format!("{}{:.1} {:.1}", if k == 0 { "M" } else { "L" }, cx + r * a.cos(), cy + r * a.sin()));
+    }
+    d.push('Z');
+    d
+}
+
+fn with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn swarm(lt: f32) -> Svgr<'static> {
     let [hx, hy, hw, _] = cell_rect(HOME);
-    let home_c = [hx + hw / 2.0, hy + (CH - 8.0) / 2.0];
     let wk = hw / DESK_W;
-    let z0 = 1400.0 / hw;
-    let pull = ease_in_out(span(lt, PULL_AT, SWARM_DROP_AT - PULL_AT + 0.9));
-    let z = (z0.ln() * (1.0 - pull)).exp() * (1.0 + 0.05 * ease_in_out(span(lt, -0.8, PULL_AT + 0.8)) * (1.0 - pull));
-    let fx = lerp(home_c[0], 960.0, pull);
-    let fy = lerp(home_c[1] + 0.2, 540.0, pull);
+    let (z, fx, fy) = swarm_camera(lt);
     let to_screen = |wx: f32, wy: f32| [960.0 + (wx - fx) * z, 540.0 + (wy - fy) * z];
+    let spawn_ages = SPAWN_AT.map(|at| lt - at);
+    let spawned = spawn_ages.iter().filter(|a| **a >= 0.0).count();
 
     let mut cells: Vec<Svgr> = Vec::new();
     let mut running = 1;
+    let mut machines = 1 + extras(HOME, HOME_EXTRA, lt).0;
     for r in 0..GRID_R {
         for c in 0..GRID_C {
-            if (c, r) == HOME {
+            if (c, r) == HOME || (c, r) == CALLOUT {
                 continue;
             }
             let at = starts_at((c, r));
+            let (extra, flash) = extras((c, r), EXTRA, lt);
             if lt >= at {
                 running += 1;
+                machines += 1 + extra;
             }
             let rect_ = cell_rect((c, r));
             let [sx, sy] = to_screen(rect_[0], rect_[1]);
@@ -421,10 +559,10 @@ fn swarm(lt: f32) -> Svgr<'static> {
             if sx > 1940.0 || sy > 1100.0 || sx + sw < -20.0 || sy + sh < -20.0 {
                 continue;
             }
-            let near = c.abs_diff(HOME.0) <= 1 && r.abs_diff(HOME.1) <= 1;
-            let full = if near { clamp01((z - 2.5) / 2.0) } else { 0.0 };
+            let near = |o: (usize, usize)| c.abs_diff(o.0) <= 1 && r.abs_diff(o.1) <= 1;
+            let full = if near(HOME) || near(CALLOUT) { clamp01((z - 2.5) / 2.0) } else { 0.0 };
             if full < 1.0 {
-                cells.push(fframes::svgr!(<g opacity={1.0 - full}>{mini(r * GRID_C + c, rect_, ease_out(span(lt, at, 0.45)), lt)}</g>));
+                cells.push(fframes::svgr!(<g opacity={1.0 - full}>{mini(r * GRID_C + c, rect_, ease_out(span(lt, at, 0.45)), extra, flash, lt)}</g>));
             }
             if full > 0.0 {
                 let n = (r * 3 + c) % NEIGHBOURS.len();
@@ -436,6 +574,32 @@ fn swarm(lt: f32) -> Svgr<'static> {
             }
         }
     }
+
+    // The thread we dive into, starting machines of its own.
+    let call_at = starts_at(CALLOUT);
+    if lt >= call_at {
+        running += 1;
+        machines += 1 + spawned;
+    }
+    let [cx, cy, cw, ch] = cell_rect(CALLOUT);
+    let call_full = clamp01((z - 1.5) / 1.5);
+    let mut call_machines = vec![("billing-317", RUNNING, 1.0)];
+    for ((name, _, _), age) in SPAWNED.iter().zip(spawn_ages) {
+        call_machines.push((*name, if age >= 0.7 { RUNNING } else { AMBER }, ease_out(clamp01(age / 0.35))));
+    }
+    let call_side = Side {
+        threads: vec![(MACHINES_TITLE, Status::Working, 1.0), ("Add rate limits to the public API", Status::Working, 1.0), ("Upgrade Postgres to 17", Status::Done, 1.0)],
+        active: Some(0),
+        machines: call_machines,
+        machine_count: 1 + spawned,
+        fleet: false,
+        t: lt,
+    };
+    let call_flash = spawn_ages.iter().map(|a| if *a >= 0.0 { 1.0 - span(*a, 0.0, 0.8) } else { 0.0 }).fold(0.0, f32::max);
+    let focus = fframes::svgr!(<g>
+        <g opacity={call_full}>{window("machines", cx, cy, DESK_W, DESK_H, wk, Chrome::Desktop, app(DESK_H, &call_side, thread_machines(DESK_W - SIDEBAR_W, DESK_H, lt, spawn_ages)))}</g>
+        <g opacity={1.0 - call_full}>{mini(CALLOUT.1 * GRID_C + CALLOUT.0, [cx, cy, cw, ch], ease_out(span(lt, call_at, 0.45)), spawned, call_flash, lt)}</g>
+    </g>);
 
     let side = Side {
         threads: vec![
@@ -453,24 +617,59 @@ fn swarm(lt: f32) -> Svgr<'static> {
     };
     let reveal = [ease_out(span(lt, PROMPT_AT - 0.2, 0.5)), ease_out(span(lt, PROMPT_AT + 0.4, 0.4)), ease_out(span(lt, PROMPT_AT + 0.8, 0.5))];
     let subs = SUB_AT.map(|at| ease_out(span(lt, at, 0.5)));
-    let home_full = clamp01((z - 1.5) / 1.5);
+    let home_full = clamp01((z - 1.5) / 1.5) * if lt < DIVE_AT { 1.0 } else { 0.0 };
+    let (home_extra, home_flash) = extras(HOME, HOME_EXTRA, lt);
     let home = fframes::svgr!(<g>
         <g opacity={home_full}>{window("swarm", hx, hy, DESK_W, DESK_H, wk, Chrome::Desktop, app(DESK_H, &side, thread_swarm(DESK_W - SIDEBAR_W, DESK_H, lt, reveal, subs, 0)))}</g>
-        <g opacity={1.0 - home_full}>{mini(HOME.1 * GRID_C + HOME.0, cell_rect(HOME), 1.0, lt)}</g>
+        <g opacity={1.0 - home_full}>{mini(HOME.1 * GRID_C + HOME.0, cell_rect(HOME), 1.0, home_extra, home_flash, lt)}</g>
     </g>);
 
-    // The count, the callout, and the headline once the swarm has landed.
-    let hud = ease_out(span(lt, PULL_AT + 0.3, 0.8));
-    let hud_el = fframes::svgr!(<g opacity={hud} transform={format!("translate(1500 {}) scale(1.35)", 60.0 - (1.0 - hud) * 20.0)}>
-        {rect(0.0, 0.0, 280.0, 84.0, 12.0, CARD, 0.92)}
-        {outline(0.0, 0.0, 280.0, 84.0, 12.0, WHITE, 0.1)}
-        {sans_o(16.0, 28.0, "Agents running", 12.0, 400, FG_MUTED, 1.0)}
-        {sans(16.0, 60.0, format!("{running}"), 26.0, 600, FG)}
-        {sans_o(20.0 + tw(&format!("{running}"), 26.0, 600), 60.0, "each on its own machine", 12.0, 400, FG_MUTED, 1.0)}
-    </g>);
+    // Every agent's machines bursting out past the edge of the swarm.
+    let mut burst: Vec<Svgr> = Vec::new();
+    if lt >= BURST_AT {
+        let r = (12.0 * z).max(2.5);
+        for s in sparks() {
+            if lt < s.at {
+                continue;
+            }
+            let age = lt - s.at;
+            let q = ease_out(span(age, 0.0, 0.7));
+            let [px, py] = to_screen(lerp(s.from.0, s.to.0, q), lerp(s.from.1, s.to.1, q));
+            if px < -30.0 || px > 1950.0 || py < -30.0 || py > 1110.0 {
+                continue;
+            }
+            if q < 1.0 {
+                let q0 = ease_out(span(age - 0.14, 0.0, 0.7));
+                let [tx, ty] = to_screen(lerp(s.from.0, s.to.0, q0), lerp(s.from.1, s.to.1, q0));
+                burst.push(fframes::svgr!(<line x1={tx} y1={ty} x2={px} y2={py} stroke={PURPLE} stroke-width={(r * 0.35).max(1.2)} stroke-linecap="round" stroke-opacity={0.6 * (1.0 - q)} />));
+            }
+            let twinkle = 0.55 + 0.3 * (lt * 2.2 + hash(s.seed) * 6.3).sin();
+            let flash = 1.0 - span(age, 0.5, 0.5);
+            let grow = 0.6 + 0.4 * q;
+            burst.push(fframes::svgr!(<path d={hexagon(px, py, r * grow)} fill={PURPLE} fill-opacity={lerp(twinkle, 1.0, flash)} />));
+            if flash > 0.0 && q > 0.6 {
+                burst.push(fframes::svgr!(<path d={hexagon(px, py, r * 0.55)} fill={WHITE} fill-opacity={flash * 0.8} />));
+            }
+        }
+    }
 
-    let call = ease_out(span(lt, CALLOUT_AT, 0.6));
-    let [cx, cy, cw, ch] = cell_rect(CALLOUT);
+    // The counts: agents until the dive, then machines after the burst.
+    let hud = ease_out(span(lt, PULL_AT + 0.3, 0.8)) * (1.0 - ease_in_out(span(lt, DIVE_AT - 0.2, 0.5)));
+    let hud2 = ease_out(span(lt, BURST_AT + 0.4, 0.8));
+    let card = |a: f32, label: &'static str, value: String, detail: String| {
+        let vw = tw(&value, 26.0, 600);
+        fframes::svgr!(<g opacity={a} transform={format!("translate(1500 {}) scale(1.35)", 60.0 - (1.0 - a) * 20.0)}>
+            {rect(0.0, 0.0, 280.0, 84.0, 12.0, CARD, 0.92)}
+            {outline(0.0, 0.0, 280.0, 84.0, 12.0, WHITE, 0.1)}
+            {sans_o(16.0, 28.0, label, 12.0, 400, FG_MUTED, 1.0)}
+            {sans(16.0, 60.0, value, 26.0, 600, FG)}
+            {sans_o(20.0 + vw, 60.0, detail, 12.0, 400, FG_MUTED, 1.0)}
+        </g>)
+    };
+    let hud_el = if hud > 0.0 { card(hud, "Agents running", format!("{running}"), "each on its own machine".to_string()) } else { Svgr::empty() };
+    let hud2_el = if hud2 > 0.0 { card(hud2, "Machines running", with_commas(machines), format!("for {running} agents")) } else { Svgr::empty() };
+
+    let call = ease_out(span(lt, CALLOUT_AT, 0.6)) * (1.0 - ease_in_out(span(lt, DIVE_AT - 0.1, 0.4)));
     let [csx, csy] = to_screen(cx, cy);
     let callout = if call > 0.0 {
         let px = csx - 18.0 - 380.0;
@@ -494,16 +693,36 @@ fn swarm(lt: f32) -> Svgr<'static> {
     };
 
     let landed = SWARM_DROP_AT - 0.5;
-    let scrim = ease_in_out(span(lt, landed, 1.0));
+    let gone = 1.0 - ease_in_out(span(lt, DIVE_AT - 0.2, 0.6));
+    let first = if gone > 0.0 {
+        fframes::svgr!(<g opacity={gone}>
+            <rect x="0" y="0" width="1100" height="1080" fill="url(#scrim)" opacity={ease_in_out(span(lt, landed, 1.0))} />
+            {feature_text(lt - landed - 0.45, 330.0, 3, "swarm", &["Hundreds of agents.", "One machine each."], "Fan one task out to as many agents as it needs. Each runs in its own microVM, with its own disk and network.", Some(("$ anastroctl machine list | wc -l", "480")))}
+        </g>)
+    } else {
+        Svgr::empty()
+    };
+    let landed2 = BURST_AT + 1.4;
+    let second = if lt > landed2 - 0.6 {
+        fframes::svgr!(<g>
+            <rect x="0" y="0" width="1100" height="1080" fill="url(#scrim)" opacity={ease_in_out(span(lt, landed2 - 0.5, 1.0))} />
+            {feature_text(lt - landed2, 280.0, 3, "swarm", &["One microVM each,", "then as many more", "as it needs."], "Agents start their own machines when the work calls for it: a database, shards for a slow test suite, a Mac for the iOS build.", Some(("$ anastroctl machine list | wc -l", "3840")))}
+        </g>)
+    } else {
+        Svgr::empty()
+    };
     fframes::svgr!(<g>
         <g transform={format!("translate(960 540) scale({z}) translate({} {})", -fx, -fy)}>
             {cells}
             {home}
+            {focus}
         </g>
+        {burst}
         {hud_el}
+        {hud2_el}
         {callout}
-        <rect x="0" y="0" width="1100" height="1080" fill="url(#scrim)" opacity={scrim} />
-        {feature_text(lt - landed - 0.45, 330.0, 3, "swarm", &["Hundreds of agents.", "One machine each."], "Fan one task out to as many agents as it needs. Each runs in its own microVM, with its own disk and network.", Some(("$ anastroctl machine list | wc -l", "480")))}
+        {first}
+        {second}
     </g>)
 }
 

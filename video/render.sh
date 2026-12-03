@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the overview and renders out/anastro-overview.mp4 (40 s, 1920x1080 at 60 fps).
+# Builds the overview and renders out/anastro-overview.mp4 (58 s, 1920x1080 at 60 fps).
 set -eu
 cd "$(dirname "$0")"
 

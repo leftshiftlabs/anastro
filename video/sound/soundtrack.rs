@@ -6,7 +6,8 @@
 //! and glides from chord to chord instead of retriggering; a rolling bass and a plucked
 //! arpeggio pump gently under a round kick; everything melodic goes through a ping-pong delay
 //! and one shared hall reverb. The swarm filters down, holds on the dominant and opens into the
-//! second drop with a gliding lead. Interface sounds are soft tones from the key, placed at the
+//! second drop with a gliding lead, then breaks down as the camera dives into one agent, builds
+//! as it starts machine after machine, and bursts into the third drop. Interface sounds are soft tones from the key, placed at the
 //! times in `src/timing.rs`: change a time there and its sound follows on the next build.
 use crate::timing::*;
 use std::f32::consts::{PI, TAU};
@@ -32,8 +33,8 @@ const CYCLE: [Chord; 4] = [DM, BB, FM, CM];
 const PENTA: [f32; 6] = [587.33, 698.46, 783.99, 880.00, 1046.50, 1174.66];
 
 /// One chord a bar: a dark Gm into Dm for the title's name, the cycle from the cluster on, the
-/// dominant held under the swarm's pull back, the cycle again from its drop, and A resolving
-/// to Dm for the end card.
+/// dominant held under the swarm's pull back, the cycle again from its drop, Gm and A under the
+/// dive, the cycle from the burst, and A resolving to Dm for the end card.
 fn chord(bar: usize) -> Chord {
     match bar {
         0 => GM,
@@ -41,8 +42,11 @@ fn chord(bar: usize) -> Chord {
         2 => CM,
         3..=12 => CYCLE[(bar - 3) % 4],
         13 => AM,
-        14..=19 => CYCLE[(bar - 14) % 4],
-        20 => AM,
+        14..=15 => CYCLE[bar - 14],
+        16 => GM,
+        17 => AM,
+        18..=24 => CYCLE[(bar - 18) % 4],
+        25 => AM,
         _ => DM,
     }
 }
@@ -82,9 +86,10 @@ fn coef(cutoff: f32) -> f32 {
     1.0 - (-TAU * cutoff.clamp(10.0, SRF * 0.45) / SRF).exp()
 }
 
-/// Bars with the groove: the cluster up to the swarm's pull back, and its drop to the end card.
+/// Bars with the groove: the cluster up to the swarm's pull back, its drop up to the dive, and
+/// the burst to the end card.
 fn groove(t: f32) -> bool {
-    (t >= CLUSTER_AT && t < SWARM_AT + PULL_AT) || (t >= SWARM_AT + SWARM_DROP_AT && t < END_AT)
+    (t >= CLUSTER_AT && t < SWARM_AT + PULL_AT) || (t >= SWARM_AT + SWARM_DROP_AT && t < SWARM_AT + DIVE_AT) || (t >= SWARM_AT + BURST_AT && t < END_AT)
 }
 
 struct Mix {
@@ -170,11 +175,13 @@ impl Mix {
         let cut = [
             (0.0, 220.0), (TITLE_NAME_AT, 1300.0), (CLUSTER_AT, 1700.0), (GIT_AT, 2100.0),
             (SWARM_AT + PULL_AT, 2100.0), (SWARM_AT + PULL_AT + 0.7, 520.0), (SWARM_AT + SWARM_DROP_AT, 3400.0),
-            (SWARM_AT + SWARM_DROP_AT + BAR, 2500.0), (END_AT, 2500.0), (TOTAL_SECONDS, 450.0),
+            (SWARM_AT + DIVE_AT, 2500.0), (SWARM_AT + DIVE_AT + 0.6, 600.0), (SWARM_AT + BURST_AT - 0.05, 3800.0),
+            (SWARM_AT + BURST_AT + BAR, 2600.0), (END_AT, 2500.0), (TOTAL_SECONDS, 450.0),
         ];
         let level = [
             (0.0, 0.0), (1.6, 0.85), (CLUSTER_AT, 0.55), (SWARM_AT + PULL_AT, 0.55),
             (SWARM_AT + SWARM_DROP_AT - 0.2, 0.9), (SWARM_AT + SWARM_DROP_AT + 0.5, 0.6),
+            (SWARM_AT + DIVE_AT, 0.6), (SWARM_AT + BURST_AT - 0.2, 0.95), (SWARM_AT + BURST_AT + 0.5, 0.6),
             (END_AT, 0.6), (END_AT + 1.0, 0.95), (TOTAL_SECONDS, 0.7),
         ];
         let spread = [(0.993_f32, -0.8_f32), (1.0, 0.0), (1.007, 0.8)];
@@ -211,12 +218,13 @@ impl Mix {
     }
 
     /// A sub that follows the root where the bass isn't playing: under the title, the swarm's
-    /// pull back and the end card.
+    /// pull back and dive, and the end card.
     fn sub(&mut self) {
         let level = [
             (0.0, 0.0), (TITLE_NAME_AT, 0.55), (CLUSTER_AT - 0.4, 0.45), (CLUSTER_AT, 0.0),
             (SWARM_AT + PULL_AT, 0.0), (SWARM_AT + PULL_AT + 0.3, 0.5), (SWARM_AT + SWARM_DROP_AT - 0.05, 0.6),
-            (SWARM_AT + SWARM_DROP_AT, 0.0), (END_AT - 0.05, 0.0), (END_AT, 0.6), (TOTAL_SECONDS, 0.0),
+            (SWARM_AT + SWARM_DROP_AT, 0.0), (SWARM_AT + DIVE_AT - 0.05, 0.0), (SWARM_AT + DIVE_AT + 0.3, 0.5),
+            (SWARM_AT + BURST_AT - 0.05, 0.65), (SWARM_AT + BURST_AT, 0.0), (END_AT - 0.05, 0.0), (END_AT, 0.6), (TOTAL_SECONDS, 0.0),
         ];
         let (mut f, mut phase) = (chord_at(0.0).root, 0.0_f32);
         let glide = 1.0 - (-1.0 / (0.08 * SRF)).exp();
@@ -416,9 +424,10 @@ fn score(pad: &mut Mix, bass: &mut Mix, keys: &mut Mix, drums: &mut Mix, snares:
     let arp_level = [
         (TITLE_LINE_AT, 0.0), (CLUSTER_AT, 0.4), (GIT_AT, 0.55), (SWARM_AT + PULL_AT, 0.55),
         (SWARM_AT + PULL_AT + 0.5, 0.2), (SWARM_AT + SWARM_DROP_AT - 0.1, 0.45), (SWARM_AT + SWARM_DROP_AT, 0.6),
+        (SWARM_AT + DIVE_AT - 0.1, 0.6), (SWARM_AT + DIVE_AT + 0.5, 0.25), (SWARM_AT + BURST_AT - 0.1, 0.5), (SWARM_AT + BURST_AT, 0.65),
         (ANYWHERE_AT, 0.5), (END_AT, 0.35), (END_AT + BAR, 0.0),
     ];
-    let arp_bright = [(TITLE_LINE_AT, 600.0), (GIT_AT, 2400.0), (SWARM_AT + PULL_AT, 2400.0), (SWARM_AT + PULL_AT + 0.6, 500.0), (SWARM_AT + SWARM_DROP_AT, 4200.0), (END_AT, 2000.0)];
+    let arp_bright = [(TITLE_LINE_AT, 600.0), (GIT_AT, 2400.0), (SWARM_AT + PULL_AT, 2400.0), (SWARM_AT + PULL_AT + 0.6, 500.0), (SWARM_AT + SWARM_DROP_AT, 4200.0), (SWARM_AT + DIVE_AT, 4200.0), (SWARM_AT + DIVE_AT + 0.6, 500.0), (SWARM_AT + BURST_AT, 5000.0), (END_AT, 2000.0)];
     const ARP: [usize; 16] = [0, 1, 2, 3, 2, 1, 2, 3, 0, 2, 1, 3, 2, 3, 1, 2];
 
     for bar in 0..bars {
@@ -430,6 +439,10 @@ fn score(pad: &mut Mix, bass: &mut Mix, keys: &mut Mix, drums: &mut Mix, snares:
             if g > 0.01 {
                 let oct = if i % 8 == 3 { 4.0 } else { 2.0 };
                 keys.pluck(at, c.notes[*idx] * oct, g, curve(at, &arp_bright), if i % 2 == 0 { -0.25 } else { 0.25 });
+                // An octave up and wide after the burst, as the machines pour out.
+                if at >= SWARM_AT + BURST_AT && at < ANYWHERE_AT + BAR * 2.0 && i % 2 == 1 {
+                    keys.pluck(at, c.notes[3 - *idx] * 8.0, g * 0.4, 3000.0, if i % 4 == 1 { -0.7 } else { 0.7 });
+                }
             }
         }
         if !groove(start) {
@@ -464,7 +477,23 @@ fn score(pad: &mut Mix, bass: &mut Mix, keys: &mut Mix, drums: &mut Mix, snares:
         at += if p < 0.5 { BEAT / 2.0 } else { s16 };
     }
 
-    keys.lead(SWARM_AT + SWARM_DROP_AT, END_AT);
+    // The dive: a bar with only the sub, the pad and the arp, then a soft kick on every beat
+    // and a roll that doubles twice into the burst.
+    let build = SWARM_AT + BURST_AT - BAR;
+    for beat in 0..4 {
+        let at = build + beat as f32 * BEAT;
+        kicks.push(at);
+        drums.kick(at, 0.55 + 0.1 * beat as f32);
+    }
+    let mut at = build;
+    while at < SWARM_AT + BURST_AT - 0.01 {
+        let p = (at - build) / BAR;
+        snares.snare(at, 0.12 + 0.7 * p * p);
+        at += if p < 0.5 { BEAT / 2.0 } else if p < 0.75 { s16 } else { s16 / 2.0 };
+    }
+
+    keys.lead(SWARM_AT + SWARM_DROP_AT, SWARM_AT + DIVE_AT);
+    keys.lead(SWARM_AT + BURST_AT, END_AT);
 }
 
 fn effects(ui: &mut Mix, fx: &mut Mix) {
@@ -508,6 +537,22 @@ fn effects(ui: &mut Mix, fx: &mut Mix) {
     }
     fx.swoosh(SWARM_AT + PULL_AT, SWARM_DROP_AT - PULL_AT, 0.7, 0.4, -0.4);
     ui.blip(SWARM_AT + CALLOUT_AT, PENTA[5], 0.7, 0.3);
+
+    // The dive into one agent, a rising tone for each machine it starts, the rush up into the
+    // burst, and a shower of tones as every agent's machines pour out.
+    fx.swoosh(SWARM_AT + DIVE_AT - 0.2, 1.7, 0.8, -0.2, 0.5);
+    for (i, at) in SPAWN_AT.iter().enumerate() {
+        ui.blip(SWARM_AT + at, PENTA[i], 0.9, -0.5 + 0.2 * i as f32);
+        ui.blip(SWARM_AT + at + 0.06, PENTA[i] * 2.0, 0.35, 0.5 - 0.2 * i as f32);
+    }
+    fx.swell(SWARM_AT + BURST_AT, BAR, 1.1);
+    fx.swoosh(SWARM_AT + BURST_AT, 2.4, 0.7, 0.0, 0.0);
+    for i in 0..160 {
+        let p = i as f32 / 160.0;
+        let at = SWARM_AT + BURST_AT + 0.1 + p.powf(1.4) * 3.2;
+        let f = PENTA[(i * 7) % PENTA.len()] * if i % 3 == 0 { 4.0 } else { 2.0 };
+        ui.blip(at, f, 0.16 * (1.0 - p * 0.6), -0.8 + 1.6 * ((i * 37) % 13) as f32 / 12.0);
+    }
 
     // Anywhere: each device drifts in, a notification, and the approval.
     for (i, at) in DEVICE_AT.iter().enumerate() {

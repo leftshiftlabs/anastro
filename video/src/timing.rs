@@ -12,7 +12,7 @@ pub const BAR: f32 = BEAT * 4.0;
 pub const TITLE_SECONDS: f32 = BAR * 3.0;
 pub const CLUSTER_SECONDS: f32 = BAR * 4.0;
 pub const GIT_SECONDS: f32 = BAR * 4.0;
-pub const SWARM_SECONDS: f32 = BAR * 6.0;
+pub const SWARM_SECONDS: f32 = BAR * 11.0;
 pub const ANYWHERE_SECONDS: f32 = BAR * 4.0;
 pub const END_SECONDS: f32 = BAR * 3.0;
 
@@ -63,13 +63,22 @@ pub const APPLIED_AT: [f32; 3] = [BAR * 2.0 + BEAT, BAR * 2.0 + BEAT * 2.0, BAR 
 // ---------------------------------------------------------------------------------------------
 // Swarm: one thread spawns sub-agents, the camera pulls back through the app to hundreds of
 // threads, each on its own machine, and the second drop lands as the last of them start.
+// Then it dives into one of them as it starts machines of its own, faster and faster, and on
+// the third drop pulls back past the whole swarm as every agent does the same.
 
 pub const SWARM_THREADS: usize = 480;
 pub const PROMPT_AT: f32 = BEAT;
 pub const SUB_AT: [f32; 4] = [BAR, BAR + BEAT, BAR + BEAT * 2.0, BAR + BEAT * 3.0];
 pub const PULL_AT: f32 = BAR * 2.0;
 pub const SWARM_DROP_AT: f32 = BAR * 3.0;
-pub const CALLOUT_AT: f32 = BAR * 4.0;
+pub const CALLOUT_AT: f32 = BAR * 3.0 + BEAT;
+pub const DIVE_AT: f32 = BAR * 5.0;
+pub const SPAWNS: usize = 6;
+/// Each machine the agent starts, closer and closer together.
+pub const SPAWN_AT: [f32; SPAWNS] = [BAR * 5.0 + BEAT * 3.0, BAR * 6.0, BAR * 6.0 + BEAT, BAR * 6.0 + BEAT * 1.5, BAR * 6.0 + BEAT * 2.0, BAR * 6.0 + BEAT * 2.5];
+pub const BURST_AT: f32 = BAR * 7.0;
+/// Every agent's machines, its own included: eight each.
+pub const SWARM_MACHINES: usize = SWARM_THREADS * 8;
 
 // ---------------------------------------------------------------------------------------------
 // Anywhere: the browser, the desktop app and the phone drift in, then an approval goes from
@@ -86,5 +95,5 @@ pub const END_WORD_AT: f32 = BEAT;
 pub const END_LINK_AT: f32 = BEAT * 3.0;
 pub const END_FADE: f32 = 1.6;
 
-/// The two drops: the title's name and the swarm landing.
-pub const DROPS: [f32; 2] = [TITLE_AT + TITLE_NAME_AT, SWARM_AT + SWARM_DROP_AT];
+/// The drops: the title's name, the swarm landing, and the swarm's machines bursting out.
+pub const DROPS: [f32; 3] = [TITLE_AT + TITLE_NAME_AT, SWARM_AT + SWARM_DROP_AT, SWARM_AT + BURST_AT];
