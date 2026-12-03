@@ -1,0 +1,8 @@
+/target
+/out
+frames/
+strip.png
+onion.png
+
+# Written by build.rs from sound/soundtrack.rs.
+media/soundtrack.wav
