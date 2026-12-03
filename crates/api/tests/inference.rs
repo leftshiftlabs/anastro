@@ -981,6 +981,9 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
 
+    // The stream's usage is recorded once it ends, in the background: wait
+    // for it, so the next request's row comes after it.
+    c.usage(1).await;
     let mut plain = request.clone();
     plain["stream"] = json!(false);
     let (status, _, body) = c
