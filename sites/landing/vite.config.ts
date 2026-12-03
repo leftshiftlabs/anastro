@@ -35,7 +35,7 @@ function schemas(): Plugin {
 
 export default defineConfig({
   plugins: [
-    tanstackRouter({ target: "react", autoCodeSplitting: true }),
+    tanstackRouter({ target: "react" }),
     react(),
     tailwindcss(),
     cloudflare(),
