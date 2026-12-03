@@ -147,8 +147,9 @@ The registry hosts are fixed in code, not configured:
 
 ## 3. The machine's CA
 
-- Each machine has its own CA (ECDSA P-256), made by the host agent the
-  first time the machine boots with the firewall on. It is kept in the
+- Each machine has its own CA (ECDSA P-384 with SHA-384), made by the host
+  agent the first time the machine boots with the firewall on. The proxy's
+  leaf key is P-384 too. It is kept in the
   machine's record (`Record.egress_ca`) and carried in a live move's `Hello`,
   so the target's proxy goes on with the same one.
 - The CA is **name-constrained** to the registry hosts. It can't vouch
@@ -157,12 +158,13 @@ The registry hosts are fixed in code, not configured:
   proxy reads each CA's constraints and passes those hosts through
   unchecked for that machine (logged `unchecked: the machine's CA predates
   this registry`). The host agent gives the machine a new CA the next time
-  it boots (not on a live move), and from then on it's checked.
+  it boots (not on a live move), and from then on it's checked. A P-256 CA,
+  from before CAs were P-384, is replaced at the next boot the same way.
 - A machine trusts only its own CA. Since a CA can only fool the one machine
   that trusts it, its key reaching the guest would be no worse than the root
   the guest already has.
 - **To the guest:** the host agent puts the certificate (base64 DER, about
-  600 characters) on the kernel command line as `anastro.ca=`. The guest's
+  700 characters) on the kernel command line as `anastro.ca=`. The guest's
   init (`crates/guest/src/init.rs`) writes the image's CA bundle with it
   appended to `/etc/ssl/certs/ca-certificates.crt`, replacing the link to
   the image's bundle. Without `anastro.ca` it puts the link back.

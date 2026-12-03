@@ -12,11 +12,17 @@ use anyhow::Context;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
     GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+    PKCS_ECDSA_P384_SHA384,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration, OffsetDateTime};
 
 const CN: &str = "Anastro package firewall";
+
+/// A new ECDSA P-384 key, for a CA or a leaf.
+pub fn key() -> anyhow::Result<KeyPair> {
+    Ok(KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?)
+}
 
 fn ca_params() -> CertificateParams {
     ca_params_for(crate::REGISTRY_HOSTS)
@@ -45,12 +51,15 @@ pub fn generate() -> anyhow::Result<String> {
 }
 
 fn generate_for(names: &[&str]) -> anyhow::Result<String> {
-    let key = KeyPair::generate()?;
+    generate_with(names, &key()?)
+}
+
+fn generate_with(names: &[&str], key: &KeyPair) -> anyhow::Result<String> {
     let mut p = ca_params_for(names);
     let now = OffsetDateTime::now_utc();
     p.not_before = now - Duration::days(1);
     p.not_after = now + Duration::days(3650);
-    let cert = p.self_signed(&key)?;
+    let cert = p.self_signed(key)?;
     Ok(format!("{}{}", cert.pem(), key.serialize_pem()))
 }
 
@@ -102,10 +111,14 @@ pub fn names(pem: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Whether a CA (PEM) may vouch for every registry host: one made before a
-/// registry was added can't, and is made again when its machine next boots.
+/// Whether a CA (PEM) is P-384 and may vouch for every registry host. One
+/// made before a registry was added, or before CAs were P-384, isn't, and is
+/// made again when its machine next boots.
 pub fn current(pem: &str) -> bool {
-    names(pem).is_ok_and(|n| {
+    let p384 = block(pem, "PRIVATE KEY")
+        .and_then(|k| Ok(KeyPair::from_pem(k)?))
+        .is_ok_and(|k| k.algorithm() == &PKCS_ECDSA_P384_SHA384);
+    p384 && names(pem).is_ok_and(|n| {
         crate::REGISTRY_HOSTS
             .iter()
             .all(|h| n.iter().any(|c| c == h))
@@ -172,7 +185,15 @@ mod tests {
         assert_eq!(names(&old).unwrap(), crate::REGISTRY_HOSTS[..5]);
         // It still signs for what it covers.
         let ca = Ca::from_pem(&old).unwrap();
-        assert!(ca.leaf("pypi.org", &KeyPair::generate().unwrap()).is_ok());
+        assert!(ca.leaf("pypi.org", &key().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_p256_ca_isnt_current_but_still_signs() {
+        let old = generate_with(crate::REGISTRY_HOSTS, &KeyPair::generate().unwrap()).unwrap();
+        assert!(!current(&old));
+        let ca = Ca::from_pem(&old).unwrap();
+        assert!(ca.leaf("pypi.org", &key().unwrap()).is_ok());
     }
 
     #[test]
@@ -181,7 +202,7 @@ mod tests {
         let der = certificate(&pem).unwrap();
         let other = certificate(&generate().unwrap()).unwrap();
         let ca = Ca::from_pem(&pem).unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = key().unwrap();
         let leaf = ca.leaf("registry.npmjs.org", &key).unwrap();
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -229,8 +250,8 @@ mod tests {
             )
             .is_err()
         );
-        // It fits on a kernel command line.
-        assert!(der.len() < 700, "{} bytes", der.len());
+        // It fits on a kernel command line (2048 bytes, with the rest).
+        assert!(der.len() < 800, "{} bytes", der.len());
         assert!(current(&pem));
         assert_eq!(names(&pem).unwrap(), crate::REGISTRY_HOSTS);
     }

@@ -191,7 +191,7 @@ pub async fn run(args: crate::Args) -> anyhow::Result<()> {
             seen: Mutex::default(),
             map: RwLock::default(),
         },
-        key: KeyPair::generate()?,
+        key: crate::ca::key()?,
         host,
         open: Mutex::default(),
     });
