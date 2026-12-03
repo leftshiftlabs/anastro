@@ -89,7 +89,9 @@ registries so clients fall back to TCP. See [Package firewall](/operate/package-
 ## `etcd` peer certificates
 
 HA clusters secure `etcd` peer traffic with mutual TLS using per-member certificates stored in
-`secrets.age`. Leaf certificates last a year and the CA ten; each control-plane node raises `CertExpiringSoon`
+`secrets.age`. The certificates are ECDSA P-384, and the connections use the post-quantum hybrid
+key exchange X25519MLKEM768. Clusters created before P-384 move to it with a renewal and a CA
+rotation, below. Leaf certificates last a year and the CA ten; each control-plane node raises `CertExpiringSoon`
 30 days before either ends. Renew leaf certificates before expiry:
 
 ```sh

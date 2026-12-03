@@ -67,11 +67,11 @@ fn ca() -> anyhow::Result<(String, String)> {
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "ec_paramgen_curve:secp384r1",
             "-pkeyopt",
             "ec_param_enc:named_curve",
             "-nodes",
-            "-sha256",
+            "-sha384",
             "-days",
             "3650",
             "-subj",
@@ -111,7 +111,7 @@ fn leaf(cert: &str, key: &str, node: &str, addr: &str) -> anyhow::Result<(String
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "ec_paramgen_curve:secp384r1",
             "-pkeyopt",
             "ec_param_enc:named_curve",
             "-nodes",
@@ -137,7 +137,7 @@ fn leaf(cert: &str, key: &str, node: &str, addr: &str) -> anyhow::Result<(String
             "-CAcreateserial",
             "-days",
             "365",
-            "-sha256",
+            "-sha384",
             "-extfile",
             "extensions",
             "-out",
@@ -336,6 +336,18 @@ mod tests {
                 ],
             )
             .unwrap();
+        }
+        for pem in ["ca.pem", "peer.pem"] {
+            let out = std::process::Command::new("openssl")
+                .current_dir(&d.0)
+                .args(["x509", "-noout", "-text", "-in", pem])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.contains("secp384r1") && text.contains("ecdsa-with-SHA384"),
+                "{pem}: P-384, signed with SHA-384"
+            );
         }
         use rustls::client::danger::ServerCertVerifier;
         use rustls::pki_types::{
