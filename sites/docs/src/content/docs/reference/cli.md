@@ -3128,10 +3128,12 @@ anastroctl inference account [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
-| [`list`](#anastroctl-inference-account-list) | Your orgs' accounts: status, plan, limits, last refresh. |
+| [`list`](#anastroctl-inference-account-list) | Your orgs' accounts: status, plan, usage, reset credits, last refresh. |
 | [`add`](#anastroctl-inference-account-add) | Link an account to an org. |
 | [`import`](#anastroctl-inference-account-import) | Move a Codex CLI login (~/.codex/auth.json) into an org. |
 | [`reauth`](#anastroctl-inference-account-reauth) | New credentials for an account, keeping its ID and the threads using it. |
+| [`usage`](#anastroctl-inference-account-usage) | Read the account's plan usage and reset credits from its provider now. |
+| [`reset`](#anastroctl-inference-account-reset) | Redeem one of the account's reset credits: the provider refills the limits it covers, and threads its limit paused resume. |
 | [`test`](#anastroctl-inference-account-test) | A tiny streamed request through the account. |
 | [`default`](#anastroctl-inference-account-default) | Make an account its org's default for new threads. |
 | [`set`](#anastroctl-inference-account-set) | Rename an account, or set its daily token budget (0 removes it). |
@@ -3139,7 +3141,7 @@ anastroctl inference account [OPTIONS] <COMMAND>
 
 ## anastroctl inference account list
 
-Your orgs' accounts: status, plan, limits, last refresh.
+Your orgs' accounts: status, plan, usage, reset credits, last refresh.
 
 ```sh
 anastroctl inference account list [OPTIONS]
@@ -3149,7 +3151,7 @@ anastroctl inference account list [OPTIONS]
 
 Link an account to an org.
 
-`codex` prints a link and a one-time code and waits until it's entered; `openai` and `anthropic` read an API key from stdin or a prompt.
+`codex` prints a link and a one-time code and waits until it's entered; `claude` and `antigravity` print a sign-in link and read the code their page shows; `openai` and `anthropic` read an API key from stdin or a prompt.
 
 ```sh
 anastroctl inference account add [OPTIONS] <KIND>
@@ -3157,13 +3159,14 @@ anastroctl inference account add [OPTIONS] <KIND>
 
 | Argument | Description |
 | --- | --- |
-| `<KIND>` | Possible values: - codex:       A ChatGPT plan, through the Codex backend (codex-oauth) - openai:      An OpenAI API key (openai-api-key) - anthropic:   An Anthropic API key (anthropic-api-key) - claude:      A Claude subscription through Claude Code. Paste a token from `claude setup-token` - antigravity: A Google account's Antigravity plan, through Antigravity's own agent: sign in at the Google link, then paste the code Antigravity's page shows. |
+| `<KIND>` | Possible values: - codex:       A ChatGPT plan, through the Codex backend (codex-oauth) - openai:      An OpenAI API key (openai-api-key) - anthropic:   An Anthropic API key (anthropic-api-key) - claude:      A Claude subscription through Claude Code: sign in with your Claude account, then paste the code Claude's page shows (or pass --setup-token) - antigravity: A Google account's Antigravity plan, through Antigravity's own agent: sign in at the Google link, then paste the code Antigravity's page shows. |
 
 | Option | Description |
 | --- | --- |
 | `--label <LABEL>` |  |
 | `--base-url <BASE_URL>` | Another OpenAI- or Anthropic-compatible API (https). |
 | `--budget <BUDGET>` | Tokens per UTC day. |
+| `--setup-token` | For `claude`: paste a token from `claude setup-token` instead of signing in. It can't read the plan's usage or redeem resets. |
 
 ## anastroctl inference account import
 
@@ -3189,7 +3192,7 @@ anastroctl inference account import [OPTIONS] <KIND> [PATH]
 
 New credentials for an account, keeping its ID and the threads using it.
 
-A new device code, or a new API key from stdin or a prompt.
+A new device code or sign-in, or a new API key from stdin or a prompt.
 
 ```sh
 anastroctl inference account reauth [OPTIONS] <ID>
@@ -3198,6 +3201,38 @@ anastroctl inference account reauth [OPTIONS] <ID>
 | Argument | Description |
 | --- | --- |
 | `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--setup-token` | For a Claude account: paste a token from `claude setup-token` instead of signing in. |
+
+## anastroctl inference account usage
+
+Read the account's plan usage and reset credits from its provider now.
+
+```sh
+anastroctl inference account usage [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl inference account reset
+
+Redeem one of the account's reset credits: the provider refills the limits it covers, and threads its limit paused resume.
+
+```sh
+anastroctl inference account reset [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--credit <CREDIT>` | Which reset (an ID from `account list`); default: the provider's next. |
 
 ## anastroctl inference account test
 
@@ -4121,6 +4156,7 @@ anastroctl cluster bundle [OPTIONS] <COMMAND>
 | [`renew-etcd`](#anastroctl-cluster-bundle-renew-etcd) | Renew etcd peer certificates under the cluster CA. Unseal each node afterwards. |
 | [`etcd-ca`](#anastroctl-cluster-bundle-etcd-ca) | Roll the etcd CA in stages; unseal every node between stages. |
 | [`rotate-garage`](#anastroctl-cluster-bundle-rotate-garage) | Rotate every Garage credential and advance its anti-replay generation. |
+| [`rewrap`](#anastroctl-cluster-bundle-rewrap) | Re-encrypt the bundle to [secrets] recipients as they are now. |
 | [`set`](#anastroctl-cluster-bundle-set) | Set a secret, from stdin or a prompt. |
 | [`list`](#anastroctl-cluster-bundle-list) | Secret paths in the bundle. Never values. |
 | [`delete`](#anastroctl-cluster-bundle-delete) | Remove a secret. |
@@ -4164,6 +4200,16 @@ Commit the bundle, then unseal all storage nodes promptly. Garage S3 keys overla
 
 ```sh
 anastroctl cluster bundle rotate-garage [OPTIONS]
+```
+
+## anastroctl cluster bundle rewrap
+
+Re-encrypt the bundle to [secrets] recipients as they are now.
+
+After replacing a recipient, e.g. a classical one with its post-quantum successor from `cluster key age`. The old ciphertext stays in the repo's history: rotate the cluster's keys afterwards.
+
+```sh
+anastroctl cluster bundle rewrap [OPTIONS]
 ```
 
 ## anastroctl cluster bundle set

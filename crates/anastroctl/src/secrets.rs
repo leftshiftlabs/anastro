@@ -27,38 +27,91 @@ pub const BUNDLE: &str = "secrets.age";
 /// Secret values by path.
 pub type Bundle = BTreeMap<String, String>;
 
-/// An age identity: created by `secret identity`, never by other commands.
-pub fn identity(path: &Path) -> anyhow::Result<age::x25519::Identity> {
+/// An operator's age identity file: a post-quantum key (`AGE-SECRET-KEY-PQ-1…`,
+/// hybrid ML-KEM-768 + X25519), a classical X25519 key (`AGE-SECRET-KEY-1…`),
+/// or both, while a bundle encrypted to the classical one is still around.
+pub struct Identity {
+    keys: Vec<Box<dyn age::Identity>>,
+    /// The post-quantum key's recipient.
+    pq: Option<String>,
+}
+
+impl Identity {
+    fn parse(path: &Path, text: &str) -> anyhow::Result<Self> {
+        let mut id = Identity {
+            keys: Vec::new(),
+            pq: None,
+        };
+        let bad = |e: &dyn std::fmt::Display| anyhow::anyhow!("{}: {e}", path.display());
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("AGE-SECRET-KEY-PQ-") {
+                let key = age::pq::Identity::from_str(line).map_err(|e| bad(&e))?;
+                id.pq.get_or_insert_with(|| key.to_public().to_string());
+                id.keys.push(Box::new(key));
+            } else if line.starts_with("AGE-SECRET-KEY-") {
+                id.keys.push(Box::new(
+                    age::x25519::Identity::from_str(line).map_err(|e| bad(&e))?,
+                ));
+            }
+        }
+        anyhow::ensure!(
+            !id.keys.is_empty(),
+            "{}: no AGE-SECRET-KEY line",
+            path.display()
+        );
+        Ok(id)
+    }
+
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, age::DecryptError> {
+        let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(ciphertext))?;
+        let mut reader = decryptor.decrypt(self.keys.iter().map(|k| k.as_ref()))?;
+        let mut plain = Vec::new();
+        reader.read_to_end(&mut plain)?;
+        Ok(plain)
+    }
+}
+
+/// An age identity: created by `cluster key age`, never by other commands.
+pub fn identity(path: &Path) -> anyhow::Result<Identity> {
     let text = std::fs::read_to_string(path).with_context(|| {
         format!(
             "reading {}; create an identity with `anastroctl cluster key age` and list its recipient in [secrets] recipients",
             path.display()
         )
     })?;
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("AGE-SECRET-KEY-"))
-        .with_context(|| format!("{}: no AGE-SECRET-KEY line", path.display()))?;
-    age::x25519::Identity::from_str(line).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    Identity::parse(path, &text)
 }
 
-/// Print the identity's recipient, creating the identity if needed.
+/// Print the identity's post-quantum recipient, creating the identity if
+/// needed. An identity with only a classical key gets a post-quantum one
+/// beside it; the classical key stays, to read bundles encrypted to it.
 pub fn identity_recipient(path: &Path) -> anyhow::Result<String> {
-    if !path.exists() {
-        let id = age::x25519::Identity::generate();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        writeln!(f, "# public key: {}", id.to_public())?;
-        writeln!(f, "{}", id.to_string().expose_secret())?;
+    let fresh = !path.exists();
+    if !fresh && let Some(pq) = identity(path)?.pq {
+        return Ok(pq);
     }
-    Ok(identity(path)?.to_public().to_string())
+    if fresh && let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let id = age::pq::Identity::generate();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create_new(fresh)
+        .mode(0o600)
+        .open(path)?;
+    if !fresh {
+        eprintln!(
+            "added a post-quantum key to {}; replace this identity's classical recipient in [secrets] recipients with the one below, then run `anastroctl cluster bundle rewrap`",
+            path.display()
+        );
+    }
+    writeln!(
+        f,
+        "# post-quantum (ML-KEM-768 + X25519) public key: {}",
+        id.to_public()
+    )?;
+    writeln!(f, "{}", id.to_string().expose_secret())?;
+    Ok(id.to_public().to_string())
 }
 
 fn bundle_path(repo: &Repo) -> PathBuf {
@@ -66,18 +119,18 @@ fn bundle_path(repo: &Repo) -> PathBuf {
 }
 
 /// The bundle's contents; empty when there is no bundle yet.
-pub fn load(repo: &Repo, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
+pub fn load(repo: &Repo, id: &Identity) -> anyhow::Result<Bundle> {
     load_file(&bundle_path(repo), id)
 }
 
 /// A bundle at `path`; empty when there is none.
-pub fn load_file(path: &Path, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
+pub fn load_file(path: &Path, id: &Identity) -> anyhow::Result<Bundle> {
     let ciphertext = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Bundle::new()),
         Err(e) => return Err(e).context(format!("reading {}", path.display())),
     };
-    let plain = age::decrypt(id, &ciphertext).map_err(|e| {
+    let plain = id.decrypt(&ciphertext).map_err(|e| {
         anyhow::anyhow!(
             "decrypting {}: {e} (is this identity one of [secrets] recipients?)",
             path.display()
@@ -86,25 +139,59 @@ pub fn load_file(path: &Path, id: &age::x25519::Identity) -> anyhow::Result<Bund
     serde_json::from_slice(&plain).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Encrypt the bundle to the repo's `[secrets] recipients`.
-pub fn save(repo: &Repo, bundle: &Bundle) -> anyhow::Result<()> {
-    let recipients: Vec<age::x25519::Recipient> = repo
-        .cluster_config()?
-        .secrets
-        .recipients
-        .iter()
-        .map(|r| {
-            age::x25519::Recipient::from_str(r)
-                .map_err(|e| anyhow::anyhow!("[secrets] recipients: {r:?}: {e}"))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    if recipients.is_empty() {
+/// The recipients to encrypt to: all post-quantum, or all classical, as age
+/// can't mix the two in one file.
+fn recipients(list: &[String]) -> anyhow::Result<Vec<Box<dyn age::Recipient>>> {
+    if list.is_empty() {
         bail!(
             "anastro.toml lists no [secrets] recipients; add yours (`anastroctl cluster key age`)"
         );
     }
-    let encryptor =
-        age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))?;
+    let classical: Vec<&String> = list.iter().filter(|r| !r.starts_with("age1pq1")).collect();
+    if !classical.is_empty() && classical.len() < list.len() {
+        bail!(
+            "[secrets] recipients mixes post-quantum and classical recipients, which age can't encrypt to together; replace each classical one ({}) with its identity's post-quantum recipient (`anastroctl cluster key age`)",
+            classical
+                .iter()
+                .map(|r| format!("{}…", &r[..r.len().min(16)]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let bad =
+        |r: &str, e: &dyn std::fmt::Display| anyhow::anyhow!("[secrets] recipients: {r:?}: {e}");
+    list.iter()
+        .map(|r| -> anyhow::Result<Box<dyn age::Recipient>> {
+            Ok(if r.starts_with("age1pq1") {
+                Box::new(age::pq::Recipient::from_str(r).map_err(|e| bad(r, &e))?)
+            } else {
+                // Kept for existing bundles; `save` warns about them.
+                #[allow(deprecated)]
+                Box::new(age::x25519::Recipient::from_str(r).map_err(|e| bad(r, &e))?)
+            })
+        })
+        .collect()
+}
+
+/// Encrypt the bundle to the repo's `[secrets] recipients`.
+pub fn save(repo: &Repo, bundle: &Bundle) -> anyhow::Result<()> {
+    let list = repo.cluster_config()?.secrets.recipients;
+    let out = encrypt(&list, bundle)?;
+    if !list[0].starts_with("age1pq1") {
+        eprintln!(
+            "warning: {BUNDLE} is encrypted to classical X25519 recipients only, which a future quantum computer could decrypt from the git history; give each operator a post-quantum recipient (`anastroctl cluster key age`), list those instead, and rotate the cluster's keys (§8.2)"
+        );
+    }
+    let path = bundle_path(repo);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn encrypt(list: &[String], bundle: &Bundle) -> anyhow::Result<Vec<u8>> {
+    let recipients = recipients(list)?;
+    let encryptor = age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref()))?;
     let mut out = Vec::new();
     let mut writer = encryptor.wrap_output(age::armor::ArmoredWriter::wrap_output(
         &mut out,
@@ -112,11 +199,7 @@ pub fn save(repo: &Repo, bundle: &Bundle) -> anyhow::Result<()> {
     )?)?;
     writer.write_all(&serde_json::to_vec_pretty(bundle)?)?;
     writer.finish()?.finish()?;
-    let path = bundle_path(repo);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    Ok(out)
 }
 
 /// The value from stdin, or a prompt without echo.
@@ -396,6 +479,74 @@ pub async fn unseal_with_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bundle() -> Bundle {
+        Bundle::from([("secrets/kek".to_owned(), "k".to_owned())])
+    }
+
+    #[test]
+    fn new_identities_are_post_quantum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("age.key");
+        let recipient = identity_recipient(&path).unwrap();
+        assert!(recipient.starts_with("age1pq1"), "{recipient}");
+        assert_eq!(identity_recipient(&path).unwrap(), recipient, "kept");
+
+        let file = dir.path().join(BUNDLE);
+        std::fs::write(
+            &file,
+            encrypt(std::slice::from_ref(&recipient), &bundle()).unwrap(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let header = age::armor::ArmoredReader::new(text.as_bytes());
+        let decryptor = age::Decryptor::new_buffered(header).unwrap();
+        assert_eq!(
+            decryptor.has_recipient_stanza_tag("mlkem768x25519"),
+            Some(true)
+        );
+        assert_eq!(
+            load_file(&file, &identity(&path).unwrap()).unwrap(),
+            bundle()
+        );
+    }
+
+    #[test]
+    fn a_classical_identity_gains_a_post_quantum_key_and_reads_old_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("age.key");
+        #[allow(deprecated)]
+        let classical = age::x25519::Identity::generate();
+        std::fs::write(
+            &path,
+            format!("{}\n", classical.to_string().expose_secret()),
+        )
+        .unwrap();
+        let file = dir.path().join(BUNDLE);
+        let old = classical.to_public().to_string();
+        std::fs::write(
+            &file,
+            encrypt(std::slice::from_ref(&old), &bundle()).unwrap(),
+        )
+        .unwrap();
+
+        let pq = identity_recipient(&path).unwrap();
+        assert!(pq.starts_with("age1pq1"), "{pq}");
+        let id = identity(&path).unwrap();
+        assert_eq!(load_file(&file, &id).unwrap(), bundle(), "the old bundle");
+        std::fs::write(
+            &file,
+            encrypt(std::slice::from_ref(&pq), &bundle()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_file(&file, &id).unwrap(), bundle(), "rewrapped");
+
+        let mixed = recipients(&[pq, old]).err().unwrap().to_string();
+        assert!(
+            mixed.contains("mixes post-quantum and classical"),
+            "{mixed}"
+        );
+    }
 
     #[test]
     fn init_makes_a_recovery_key_that_signs() {

@@ -20,8 +20,13 @@ ASCII-armored ciphertext, it's safe to commit to git.
 
 ```toml
 [secrets]
-recipients = ["age1…", "age1…"]   # everyone authorized to decrypt the bundle
+recipients = ["age1pq1…", "age1pq1…"]   # everyone authorized to decrypt the bundle
 ```
+
+Recipients are post-quantum: `age1pq1…`, age's hybrid of ML-KEM-768 and X25519, which is what
+`cluster key age` creates. Older classical recipients (`age1…`) still work, but every write warns
+about them: a bundle committed to git can be recorded today and decrypted once quantum computers
+can. age can't encrypt one file to both kinds, so list only one kind.
 
 ```sh
 anastroctl cluster key age                                # print your recipient (creates age.key)
@@ -30,6 +35,7 @@ anastroctl cluster bundle set backup/encryption_key       # hidden prompt or std
 openssl rand -hex 32 | anastroctl cluster bundle set backup/encryption_key
 anastroctl cluster bundle list                            # paths only, never values
 anastroctl cluster bundle delete old/thing
+anastroctl cluster bundle rewrap                          # re-encrypt to the current recipients
 ```
 
 Config files reference secrets as `"secret:<path>"`.
@@ -37,8 +43,18 @@ Config files reference secrets as `"secret:<path>"`.
 `cluster bundle init` generates every internal key that isn't already present: Postgres passwords
 (`postgres/*`), workspace keys (`dwfs/root_key`, `dwfs/lease_signing_key`), inference and
 integration keys, the admin recovery key (`auth/recovery_key`), and the secret store's KEK
-(`secrets/kek`). Any `init`, `set`, or `delete` re-encrypts the bundle to the current `recipients`
-list, so newly added recipients take effect on the next edit.
+(`secrets/kek`). Any `init`, `set`, `delete` or `rewrap` re-encrypts the bundle to the current
+`recipients` list, so newly added recipients take effect on the next edit.
+
+### Moving to post-quantum recipients
+
+1. Each operator runs `anastroctl cluster key age`. On an identity with only a classical key, it
+   adds a post-quantum key to the same file and prints its `age1pq1…` recipient. The classical key
+   stays, so the current bundle still opens.
+2. Replace every classical recipient in `[secrets] recipients` with its post-quantum one, run
+   `anastroctl cluster bundle rewrap`, and commit.
+3. The old ciphertext is still in git history. Rotate what it held: `cluster bundle rekey` for
+   each key it lists, `cluster bundle rotate-garage`, and `cluster bundle etcd-ca`.
 
 :::danger[Back up `secrets.age` and your age keys]
 You need `secrets.age` and at least one matching age private key to restore from backups. It also

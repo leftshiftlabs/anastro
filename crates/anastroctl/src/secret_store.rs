@@ -280,7 +280,7 @@ pub async fn rekey(
     operator: &Session,
     device: &Session,
     repo: &Repo,
-    identity: &age::x25519::Identity,
+    identity: &secrets::Identity,
     which: Rotation,
 ) -> anyhow::Result<()> {
     let (key, previous, endpoint) = which.paths();

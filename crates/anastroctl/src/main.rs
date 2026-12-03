@@ -952,6 +952,12 @@ enum BundleCmd {
     /// keys overlap for at most five minutes; RPC rotation can briefly pause
     /// replicated writes until a quorum has the new secret.
     RotateGarage,
+    /// Re-encrypt the bundle to [secrets] recipients as they are now.
+    ///
+    /// After replacing a recipient, e.g. a classical one with its post-quantum
+    /// successor from `cluster key age`. The old ciphertext stays in the
+    /// repo's history: rotate the cluster's keys afterwards (§8.2).
+    Rewrap,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
     /// Secret paths in the bundle. Never values.
@@ -1758,6 +1764,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                         println!("rotated {path}");
                     }
                 }
+                BundleCmd::Rewrap => {}
                 BundleCmd::Set { path } => {
                     secrets::check_path(&path)?;
                     let value = secrets::read_value(&path)?;
