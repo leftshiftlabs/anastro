@@ -224,12 +224,13 @@ async fn upgrade(
         )
     })?;
     let config = state.config.config().unwrap_or_default();
-    let trusted = config.cluster.operator_keys;
+    let trusted = &config.cluster.operator_keys;
     let secure_boot_certificate = read_image_trust("ANASTRO_SECURE_BOOT_CERTIFICATE")?;
     let pcr_public_key = read_image_trust("ANASTRO_PCR_PUBLIC_KEY")?;
     let architecture = expected_architecture().map_err(internal)?;
     let trust = ReleaseTrust {
-        operator_keys: &trusted,
+        operator_keys: trusted,
+        ml_dsa: config.cluster.ml_dsa(),
         secure_boot_certificate: &secure_boot_certificate,
         pcr_public_key: &pcr_public_key,
         architecture,
@@ -2027,6 +2028,7 @@ impl Drop for DiskReservation {
 /// hashes, and signed-image policy before publishing any staged file.
 struct ReleaseTrust<'a> {
     operator_keys: &'a [String],
+    ml_dsa: anastro_config::MlDsaPolicy<'a>,
     secure_boot_certificate: &'a [u8],
     pcr_public_key: &'a [u8],
     architecture: &'a str,
@@ -2099,8 +2101,10 @@ fn admit_manifest(
     }
     verify_signature(
         trust.operator_keys,
+        trust.ml_dsa,
         &signature.signer,
         &signature.signature,
+        signature.pq.as_ref(),
         &manifest_message(manifest.as_bytes()),
         "release manifest",
     )?;
@@ -2241,8 +2245,10 @@ async fn fetch_bounded(
             };
             verify_signature(
                 trust.operator_keys,
+                trust.ml_dsa,
                 &sig.signer,
                 &sig.signature,
+                sig.pq.as_ref(),
                 &release_message(&sums),
                 "release's SHA256SUMS",
             )?;
@@ -5007,6 +5013,7 @@ mod download_tests {
         limits.total_timeout = Duration::from_millis(30);
         let trust = ReleaseTrust {
             operator_keys: &[],
+            ml_dsa: Default::default(),
             secure_boot_certificate: b"",
             pcr_public_key: b"",
             architecture: "x86_64",
@@ -5197,6 +5204,7 @@ mod download_tests {
         }
         let key = SecretKey::generate();
         let signature = ReleaseSignature {
+            pq: None,
             signer: key.public().to_string(),
             signature: data_encoding::HEXLOWER
                 .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
@@ -5277,6 +5285,7 @@ mod download_tests {
         let operator_keys = [signer];
         let trust = ReleaseTrust {
             operator_keys: &operator_keys,
+            ml_dsa: Default::default(),
             secure_boot_certificate: include_bytes!("../../../../nix/dev/secureboot/public/db.crt"),
             pcr_public_key: include_bytes!(
                 "../../../../nix/dev/secureboot/public/tpm2-pcr-public-key.pem"
@@ -5420,6 +5429,7 @@ mod download_tests {
         files.remove("SHA256SUMS.sig");
         let stranger = SecretKey::generate();
         let signature = ReleaseSignature {
+            pq: None,
             signer: stranger.public().to_string(),
             signature: data_encoding::HEXLOWER.encode(
                 &stranger
@@ -5516,6 +5526,7 @@ mod download_tests {
 
     fn operator_signature(key: &SecretKey, message: &[u8]) -> ReleaseSignature {
         ReleaseSignature {
+            pq: None,
             signer: key.public().to_string(),
             signature: data_encoding::HEXLOWER.encode(&key.sign(message).to_bytes()),
         }
@@ -5614,6 +5625,7 @@ mod download_tests {
     fn manifest_trust(operator_keys: &[String]) -> ReleaseTrust<'_> {
         ReleaseTrust {
             operator_keys,
+            ml_dsa: Default::default(),
             secure_boot_certificate: include_bytes!("../../../../nix/dev/secureboot/public/db.crt"),
             pcr_public_key: include_bytes!(
                 "../../../../nix/dev/secureboot/public/tpm2-pcr-public-key.pem"
@@ -6067,6 +6079,7 @@ mod download_tests {
         sums.push_str(&format!("{}  anastro_7.efi\n", "0".repeat(64)));
         let key = SecretKey::generate();
         let signature = ReleaseSignature {
+            pq: None,
             signer: key.public().to_string(),
             signature: data_encoding::HEXLOWER
                 .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
@@ -6111,6 +6124,7 @@ mod download_tests {
         }
         let key = SecretKey::generate();
         let signature = ReleaseSignature {
+            pq: None,
             signer: key.public().to_string(),
             signature: data_encoding::HEXLOWER
                 .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
@@ -6156,6 +6170,7 @@ mod download_tests {
         }
         let key = SecretKey::generate();
         let signature = ReleaseSignature {
+            pq: None,
             signer: key.public().to_string(),
             signature: data_encoding::HEXLOWER
                 .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),

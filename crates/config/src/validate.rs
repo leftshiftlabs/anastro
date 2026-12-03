@@ -91,6 +91,37 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             }
         }
     }
+    let signers = || {
+        cfg.cluster
+            .operator_keys
+            .iter()
+            .chain(&cfg.cluster.deploy_keys)
+    };
+    for (key, pin) in &cfg.cluster.ml_dsa_keys {
+        let path = format!("cluster.ml_dsa_keys.{key}");
+        if !signers().any(|k| k.eq_ignore_ascii_case(key)) {
+            err(&path, "not an operator or deploy key".into());
+        } else if pin.parse::<anastro_pqsig::Fingerprint>().is_err() {
+            err(
+                &path,
+                format!(
+                    "{pin:?} is not an ML-DSA key fingerprint (64 hex characters, as `anastroctl cluster key operator --ml-dsa` prints it)"
+                ),
+            );
+        }
+    }
+    if cfg.cluster.signatures == crate::Signatures::Hybrid {
+        for key in signers() {
+            if cfg.cluster.ml_dsa().pin(key).is_none() {
+                err(
+                    "cluster.ml_dsa_keys",
+                    format!(
+                        "{key} has no ML-DSA key, and cluster.signatures is hybrid; add the fingerprint `anastroctl cluster key operator --ml-dsa` prints"
+                    ),
+                );
+            }
+        }
+    }
     if let Some(key) = cfg.cluster.deploy_keys.iter().find(|k| {
         cfg.cluster
             .plan_keys

@@ -234,6 +234,7 @@ mod tests {
         let local = SecretKey::generate();
         let outsider = SecretKey::generate().public();
         let unpinned = anastro_api_types::SignedConfig {
+            pq: None,
             config: String::new(),
             issued_at: 1,
             signer: String::new(),
@@ -268,6 +269,7 @@ mod tests {
             },
         );
         let mut signed = anastro_api_types::SignedConfig {
+            pq: None,
             config: String::new(),
             issued_at: 1,
             signer: String::new(),

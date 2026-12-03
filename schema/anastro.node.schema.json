@@ -313,9 +313,35 @@
             "type": "string"
           },
           "default": []
+        },
+        "ml_dsa_keys": {
+          "description": "The ML-DSA-65 key of each operator and deploy key that has one, by its\nfingerprint (`anastroctl cluster key operator --ml-dsa`), keyed by the\nEd25519 key it goes with. A key listed here signs hybrid (§4.4): nodes\ntake its configs and releases only with both signatures.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "signatures": {
+          "description": "`hybrid`: every signature anastro checks needs its ML-DSA-65 half as\nwell as its Ed25519 one (§4.4): every operator and deploy key must be\nin `ml_dsa_keys`, and the cluster's own tokens and leases are signed\nboth ways. Turn it on once every node runs a release that has it.",
+          "$ref": "#/$defs/Signatures"
         }
       },
       "additionalProperties": false
+    },
+    "Signatures": {
+      "description": "[`Cluster::signatures`].",
+      "oneOf": [
+        {
+          "description": "Ed25519; ML-DSA too for keys in `ml_dsa_keys`.",
+          "type": "string",
+          "const": "ed25519"
+        },
+        {
+          "description": "Ed25519 and ML-DSA-65, both required.",
+          "type": "string",
+          "const": "hybrid"
+        }
+      ]
     },
     "Cloudflare": {
       "description": "Cloudflare Tunnel (§11.5): a locally managed tunnel whose ingress\n`machined` renders, so it carries only the hooks hostname and each\ncontrol-plane node's relay hostname, never the API or the UI.",

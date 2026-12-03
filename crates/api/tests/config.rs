@@ -30,6 +30,7 @@ fn config(keys: &[&SecretKey], node: &str, extra: &str) -> String {
 
 fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
     SignedConfig {
+        pq: None,
         signature: data_encoding::HEXLOWER.encode(
             &key.sign(&signed_message(issued_at, &Default::default(), &config))
                 .to_bytes(),
@@ -40,6 +41,28 @@ fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
         endpoints: Default::default(),
         wellknown: None,
     }
+}
+
+/// [`sign`], with the ML-DSA half `key` derives (§4.4), or `pq_by`'s.
+fn sign_hybrid(key: &SecretKey, pq_by: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
+    let mut signed = sign(key, config, issued_at);
+    let pq = anastro_pqsig::PqKey::from_ed25519_seed(&pq_by.to_bytes());
+    let message = signed_message(issued_at, &Default::default(), &signed.config);
+    signed.pq = Some(anastro_api_types::PqSignature {
+        key: pq.public().to_base64(),
+        signature: anastro_pqsig::encode_signature(&pq.sign(&message)),
+    });
+    signed
+}
+
+fn ml_dsa_pin(key: &SecretKey) -> String {
+    format!(
+        "[cluster.ml_dsa_keys]\n{} = \"{}\"\n",
+        key.public(),
+        anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes())
+            .public()
+            .fingerprint()
+    )
 }
 
 struct Node {
@@ -196,6 +219,46 @@ async fn only_trusted_signatures_apply() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["issued_at"], 12);
     assert_eq!(body["signer"], k2.public().to_string());
+    std::fs::remove_file(&n.path).ok();
+}
+
+#[tokio::test]
+async fn a_pinned_key_must_sign_with_ml_dsa_too() {
+    let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+    let pinned = |extra: &str| config(&[&k1], "cp1", &format!("{}{extra}", ml_dsa_pin(&k1)));
+    let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert!(
+        store.adopt(sign(&k1, pinned(""), 0)).is_err(),
+        "adopting checks it too"
+    );
+    store.adopt(sign_hybrid(&k1, &k1, pinned(""), 0)).unwrap();
+    let n = node_at(path, store);
+    let put = |s: SignedConfig| {
+        let app = n.app.clone();
+        let admin = n.admin;
+        async move { call(&app, Method::PUT, "/v1/config", admin, Some(&s)).await }
+    };
+    let next = pinned("[cloudflare]\nhooks_hostname = \"a.example\"");
+
+    let (status, body) = put(sign(&k1, next.clone(), 10)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body.to_string().contains("only its Ed25519 signature"),
+        "{body}"
+    );
+    let (status, body) = put(sign_hybrid(&k1, &k2, next.clone(), 10)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "another key's ML-DSA half: {body}"
+    );
+    let mut bent = sign_hybrid(&k1, &k1, next.clone(), 10);
+    bent.issued_at = 11;
+    assert_eq!(put(bent).await.0, StatusCode::FORBIDDEN);
+
+    let (status, body) = put(sign_hybrid(&k1, &k1, next, 10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     std::fs::remove_file(&n.path).ok();
 }
 
@@ -419,6 +482,7 @@ async fn the_well_known_document_is_an_operators_and_never_goes_back() {
     let n = node(&k, cfg(""));
     let wk = |by: &SecretKey, at: i64| {
         let document = serde_json::to_string(&anastro_api_types::WellKnown {
+            ml_dsa_keys: Default::default(),
             cluster_id: "c_1".into(),
             cluster_name: "t".into(),
             nodes: Vec::new(),
@@ -429,6 +493,7 @@ async fn the_well_known_document_is_an_operators_and_never_goes_back() {
         .unwrap();
         let signature = by.sign(&anastro_config::apply::wellknown_message(at, &document));
         anastro_api_types::SignedWellKnown {
+            pq: None,
             document,
             issued_at: at,
             signer: by.public().to_string(),

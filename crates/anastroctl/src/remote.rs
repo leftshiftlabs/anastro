@@ -38,6 +38,10 @@ pub struct Context {
     /// document this client takes (§11.5).
     #[serde(default)]
     pub operator_keys: Vec<String>,
+    /// Their ML-DSA key fingerprints, from the last well-known document: a
+    /// key listed here must sign the next one with ML-DSA too.
+    #[serde(default)]
+    pub ml_dsa_keys: std::collections::BTreeMap<String, String>,
     /// The cluster's ID, once a well-known document named it.
     pub cluster_id: Option<String>,
     /// The tunnel's hooks hostname, where the well-known document is.

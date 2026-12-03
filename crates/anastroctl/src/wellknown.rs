@@ -6,19 +6,22 @@
 //! took. A document lists the cluster's current operator keys, so a client
 //! follows a rotation the way nodes do: the new list arrives signed by an old key.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anastro_api_types::{SignedWellKnown, WellKnown};
+use anastro_api_types::{PqSignature, SignedWellKnown, WellKnown};
 use anastro_iroh_transport::{EndpointId, Signature};
 use anyhow::{Context as _, bail, ensure};
 
 /// `signed`, if one of `trusted` signed it, for `cluster_id` (when known),
-/// and no older than `last`.
+/// and no older than `last`. A signer with a pinned ML-DSA key (`ml_dsa`, the
+/// last document's `ml_dsa_keys`) must sign with it too.
 pub fn verify(
     signed: &SignedWellKnown,
     trusted: &[String],
+    ml_dsa: &BTreeMap<String, String>,
     cluster_id: Option<&str>,
     last: Option<i64>,
 ) -> anyhow::Result<WellKnown> {
@@ -36,13 +39,25 @@ pub fn verify(
         .and_then(|b| <[u8; Signature::LENGTH]>::try_from(b).ok())
         .map(|b| Signature::from_bytes(&b))
         .context("the document's signature: expected 64 bytes, hex")?;
-    key.verify(
-        &anastro_config::apply::wellknown_message(signed.issued_at, &signed.document),
-        &signature,
-    )
-    .map_err(|_| anyhow::anyhow!("the well-known document's signature doesn't match"))?;
+    let message = anastro_config::apply::wellknown_message(signed.issued_at, &signed.document);
+    key.verify(&message, &signature)
+        .map_err(|_| anyhow::anyhow!("the well-known document's signature doesn't match"))?;
     let doc: WellKnown =
         serde_json::from_str(&signed.document).context("the well-known document")?;
+    // The pins this client has, then the document's own: a key it says signs
+    // with ML-DSA must have here.
+    for keys in [ml_dsa, &doc.ml_dsa_keys] {
+        anastro_config::MlDsaPolicy {
+            keys: Some(keys),
+            required: false,
+        }
+        .check(
+            &signed.signer,
+            signed.pq.as_ref().map(PqSignature::parts),
+            &message,
+        )
+        .map_err(|e| anyhow::anyhow!("the well-known document: {e}"))?;
+    }
     ensure!(
         doc.issued_at == signed.issued_at,
         "the well-known document's time doesn't match its signature's"
@@ -165,6 +180,15 @@ pub fn write_context(file: &Path, context: &str, doc: &WellKnown) -> anyhow::Res
         keys.push(k.as_str());
     }
     ctx["operator_keys"] = toml_edit::value(keys);
+    if doc.ml_dsa_keys.is_empty() {
+        ctx.remove("ml_dsa_keys");
+    } else {
+        let mut pins = toml_edit::InlineTable::new();
+        for (k, v) in &doc.ml_dsa_keys {
+            pins.insert(k, v.as_str().into());
+        }
+        ctx["ml_dsa_keys"] = toml_edit::value(pins);
+    }
     ctx["cluster_id"] = toml_edit::value(doc.cluster_id.as_str());
     if let Some(h) = &doc.hooks_hostname {
         ctx["hooks"] = toml_edit::value(h.as_str());
@@ -224,6 +248,7 @@ pub async fn refresh(file: &Path, context: &crate::remote::Context) -> anyhow::R
     let doc = verify(
         &signed,
         &context.operator_keys,
+        &context.ml_dsa_keys,
         context.cluster_id.as_deref(),
         context.wellknown_issued_at,
     )?;
@@ -242,6 +267,7 @@ mod tests {
 
     fn signed(key: &SecretKey, issued_at: i64, keys: &[String]) -> SignedWellKnown {
         let doc = WellKnown {
+            ml_dsa_keys: Default::default(),
             cluster_id: "c_1".into(),
             cluster_name: "prod".into(),
             nodes: vec![WellKnownNode {
@@ -258,6 +284,7 @@ mod tests {
             issued_at, &document,
         ));
         SignedWellKnown {
+            pq: None,
             document,
             issued_at,
             signer: key.public().to_string(),
@@ -269,31 +296,82 @@ mod tests {
     fn documents_verify_only_from_pinned_keys_and_never_go_back() {
         let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
         let pinned = vec![k1.public().to_string()];
+        let none = BTreeMap::new();
         let s = signed(&k1, 100, &pinned);
         assert_eq!(
-            verify(&s, &pinned, Some("c_1"), Some(100))
+            verify(&s, &pinned, &none, Some("c_1"), Some(100))
                 .unwrap()
                 .issued_at,
             100
         );
         // Another key, another cluster, an older document: refused.
-        assert!(verify(&signed(&k2, 200, &pinned), &pinned, None, None).is_err());
-        assert!(verify(&s, &pinned, Some("c_2"), None).is_err());
-        assert!(verify(&s, &pinned, None, Some(101)).is_err());
+        assert!(verify(&signed(&k2, 200, &pinned), &pinned, &none, None, None).is_err());
+        assert!(verify(&s, &pinned, &none, Some("c_2"), None).is_err());
+        assert!(verify(&s, &pinned, &none, None, Some(101)).is_err());
         // A tampered document, or one whose time isn't the signed one.
         let mut t = s.clone();
         t.document = t.document.replace("relay-1", "relay-9");
-        assert!(verify(&t, &pinned, None, None).is_err());
+        assert!(verify(&t, &pinned, &none, None, None).is_err());
         let mut t = s.clone();
         t.issued_at = 101;
-        assert!(verify(&t, &pinned, None, None).is_err());
+        assert!(verify(&t, &pinned, &none, None, None).is_err());
         // A rotation: k1 signs a document listing k2, which a client then
         // trusts for the next one.
         let both = vec![k1.public().to_string(), k2.public().to_string()];
-        let rotated = verify(&signed(&k1, 300, &both), &pinned, None, Some(100)).unwrap();
+        let rotated = verify(&signed(&k1, 300, &both), &pinned, &none, None, Some(100)).unwrap();
         let next = signed(&k2, 400, &[k2.public().to_string()]);
-        assert!(verify(&next, &pinned, None, Some(300)).is_err());
-        assert!(verify(&next, &rotated.operator_keys, None, Some(300)).is_ok());
+        assert!(verify(&next, &pinned, &none, None, Some(300)).is_err());
+        assert!(verify(&next, &rotated.operator_keys, &none, None, Some(300)).is_ok());
+    }
+
+    fn pq_sign(key: &SecretKey, message: &[u8]) -> PqSignature {
+        let pq = anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes());
+        PqSignature {
+            key: pq.public().to_base64(),
+            signature: anastro_pqsig::encode_signature(&pq.sign(message)),
+        }
+    }
+
+    #[test]
+    fn a_pinned_ml_dsa_key_must_sign_the_next_document() {
+        let k = SecretKey::generate();
+        let pinned = vec![k.public().to_string()];
+        let pins = BTreeMap::from([(
+            k.public().to_string(),
+            anastro_pqsig::PqKey::from_ed25519_seed(&k.to_bytes())
+                .public()
+                .fingerprint()
+                .to_string(),
+        )]);
+        let classical = signed(&k, 100, &pinned);
+        assert!(verify(&classical, &pinned, &BTreeMap::new(), None, None).is_ok());
+        let err = verify(&classical, &pinned, &pins, None, None).unwrap_err();
+        assert!(err.to_string().contains("ML-DSA"), "{err}");
+        let mut hybrid = classical.clone();
+        hybrid.pq = Some(pq_sign(
+            &k,
+            &anastro_config::apply::wellknown_message(100, &hybrid.document),
+        ));
+        assert!(verify(&hybrid, &pinned, &pins, None, None).is_ok());
+        // Another key's ML-DSA half doesn't pass for the pinned one.
+        let other = SecretKey::generate();
+        hybrid.pq = Some(pq_sign(
+            &other,
+            &anastro_config::apply::wellknown_message(100, &hybrid.document),
+        ));
+        assert!(verify(&hybrid, &pinned, &pins, None, None).is_err());
+        // A document that lists its own signer's ML-DSA key needs its half.
+        let mut doc: WellKnown = serde_json::from_str(&classical.document).unwrap();
+        doc.ml_dsa_keys = pins.clone();
+        let document = serde_json::to_string(&doc).unwrap();
+        let message = anastro_config::apply::wellknown_message(100, &document);
+        let stripped = SignedWellKnown {
+            pq: None,
+            signature: data_encoding::HEXLOWER.encode(&k.sign(&message).to_bytes()),
+            document,
+            ..classical
+        };
+        assert!(verify(&stripped, &pinned, &BTreeMap::new(), None, None).is_err());
     }
 
     #[test]

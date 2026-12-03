@@ -13,6 +13,7 @@ name = "anastroctl_lib"
 yrs.workspace = true
 age = { version = "0.13", features = ["armor"] }
 anastro-api-types.workspace = true
+anastro-pqsig.workspace = true
 anastro-agent-proto.workspace = true
 anastro-dwfsd.workspace = true
 anastro-dwfs-engine.workspace = true

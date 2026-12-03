@@ -4102,6 +4102,10 @@ The key is created if there isn't one.
 anastroctl cluster key operator [OPTIONS]
 ```
 
+| Option | Description |
+| --- | --- |
+| `--ml-dsa` | Print its cluster.ml\_dsa\_keys entry instead: the fingerprint of the ML-DSA-65 key derived from it, which signs beside it. |
+
 ## anastroctl cluster key age
 
 Print this age identity's recipient, for [secrets] recipients.
@@ -4126,6 +4130,7 @@ anastroctl cluster key deploy [OPTIONS]
 | --- | --- |
 | `--file <FILE>` | Where the key is (default: deploy.key next to the client file). |
 | `--secret` | Print the key itself, as hex, for CI's secret store (ANASTRO\_DEPLOY\_KEY). |
+| `--ml-dsa` | Print its cluster.ml\_dsa\_keys entry instead. |
 
 ## anastroctl cluster key plan
 

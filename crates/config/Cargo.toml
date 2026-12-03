@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-pqsig.workspace = true
 authenticode.workspace = true
 base64.workspace = true
 cms = "0.2"

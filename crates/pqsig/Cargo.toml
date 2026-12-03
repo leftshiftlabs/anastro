@@ -1,0 +1,13 @@
+[package]
+name = "anastro-pqsig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1.19"
+data-encoding = "2"
+
+[lints]
+workspace = true

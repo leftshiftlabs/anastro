@@ -220,6 +220,7 @@ mod tests {
 
     fn signed(issued_at: i64, endpoints: &[(&str, String)]) -> SignedConfig {
         SignedConfig {
+            pq: None,
             issued_at,
             endpoints: endpoints
                 .iter()

@@ -15,6 +15,9 @@ pub struct Init<'a> {
     pub node: String,
     pub cidr: Option<String>,
     pub operator_public: String,
+    /// The operator key's ML-DSA-65 fingerprint: a new cluster takes hybrid
+    /// signatures only (§4.4).
+    pub operator_ml_dsa: String,
     pub recipient: String,
 }
 
@@ -52,6 +55,19 @@ pub fn write(init: Init) -> anyhow::Result<()> {
         &["cluster", "operator_keys"],
         array([&init.operator_public]),
     );
+    let table = cluster["cluster"]
+        .as_table_mut()
+        .expect("the example has [cluster]");
+    let mut pins = toml_edit::InlineTable::new();
+    pins.insert(&init.operator_public, init.operator_ml_dsa.as_str().into());
+    table.insert("ml_dsa_keys", toml_edit::value(pins));
+    table.insert("signatures", toml_edit::value("hybrid"));
+    if let Some(mut key) = table.key_mut("ml_dsa_keys") {
+        key.leaf_decor_mut().set_prefix(
+            "# Each operator key's ML-DSA-65 half, which signs beside it:\n\
+             # `anastroctl cluster key operator --ml-dsa`.\n",
+        );
+    }
     set(
         &mut cluster,
         &["secrets", "recipients"],
@@ -111,6 +127,7 @@ mod tests {
             node: "n1".into(),
             cidr: Some("10.1.2.0/24".into()),
             operator_public: "op-key".into(),
+            operator_ml_dsa: "ab".repeat(32),
             recipient: "age1xyz".into(),
         })
         .unwrap();
@@ -122,6 +139,11 @@ mod tests {
         assert!(doc["cluster"]["id"].as_str().unwrap().starts_with("c_"));
         assert_eq!(doc["cluster"]["control_plane"][0].as_str(), Some("n1"));
         assert_eq!(doc["cluster"]["operator_keys"][0].as_str(), Some("op-key"));
+        assert_eq!(
+            doc["cluster"]["ml_dsa_keys"]["op-key"].as_str(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert_eq!(doc["cluster"]["signatures"].as_str(), Some("hybrid"));
         assert_eq!(doc["secrets"]["recipients"][0].as_str(), Some("age1xyz"));
         assert_eq!(
             doc["network"]["private"]["cidr"].as_str(),
@@ -144,6 +166,7 @@ mod tests {
             node: "n1".into(),
             cidr: None,
             operator_public: "op-key".into(),
+            operator_ml_dsa: "ab".repeat(32),
             recipient: "age1xyz".into(),
         });
         assert!(again.unwrap_err().to_string().contains("exists already"));

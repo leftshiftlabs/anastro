@@ -900,7 +900,12 @@ enum KeyCmd {
     /// Print the operator key's public half, for cluster.operator_keys.
     ///
     /// The key is created if there isn't one.
-    Operator,
+    Operator {
+        /// Print its cluster.ml_dsa_keys entry instead: the fingerprint of
+        /// the ML-DSA-65 key derived from it, which signs beside it (§4.4).
+        #[arg(long)]
+        ml_dsa: bool,
+    },
     /// Print this age identity's recipient, for [secrets] recipients.
     ///
     /// The identity is created if there isn't one.
@@ -917,6 +922,9 @@ enum KeyCmd {
         /// (ANASTRO_DEPLOY_KEY).
         #[arg(long)]
         secret: bool,
+        /// Print its cluster.ml_dsa_keys entry instead (§4.4).
+        #[arg(long, conflicts_with = "secret")]
+        ml_dsa: bool,
     },
     /// Print a plan key's public half, for cluster.plan_keys (§4.4).
     ///
@@ -1452,14 +1460,14 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             cidr,
         } => {
             let dir = path.unwrap_or_else(|| ctx.dir.clone());
+            let operator = config::load_or_create_operator_key(&ctx.operator_key)?;
             init::write(init::Init {
                 dir: &dir,
                 name,
                 node: node.clone(),
                 cidr,
-                operator_public: config::load_or_create_operator_key(&ctx.operator_key)?
-                    .public()
-                    .to_string(),
+                operator_public: operator.public().to_string(),
+                operator_ml_dsa: config::ml_dsa_fingerprint(&operator),
                 recipient: secrets::identity_recipient(&ctx.identity)?,
             })?;
             let repo = Repo::load(&dir)?;
@@ -1694,18 +1702,28 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
         }
         ClusterCmd::Key { cmd } => {
             match cmd {
-                KeyCmd::Operator => println!(
-                    "{}",
-                    config::load_or_create_operator_key(&ctx.operator_key)?.public()
-                ),
+                KeyCmd::Operator { ml_dsa } => {
+                    let key = config::load_or_create_operator_key(&ctx.operator_key)?;
+                    if ml_dsa {
+                        println!("{}", config::ml_dsa_entry(&key));
+                    } else {
+                        println!("{}", key.public());
+                    }
+                }
                 KeyCmd::Age => println!("{}", secrets::identity_recipient(&ctx.identity)?),
-                KeyCmd::Deploy { file, secret } => config::ci_key_command(
+                KeyCmd::Deploy {
+                    file,
+                    secret,
+                    ml_dsa,
+                } => config::ci_key_command(
                     &file.unwrap_or_else(|| ctx.client_file.with_file_name("deploy.key")),
                     secret,
+                    ml_dsa,
                 )?,
                 KeyCmd::Plan { file, secret } => config::ci_key_command(
                     &file.unwrap_or_else(|| ctx.client_file.with_file_name("plan.key")),
                     secret,
+                    false,
                 )?,
             }
             Ok(ExitCode::SUCCESS)

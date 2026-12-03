@@ -44,6 +44,57 @@ pub fn insecure_operator_key(key: &str) -> bool {
 }
 
 pub use types::*;
+
+/// Checks the ML-DSA-65 half of an operator or deploy key's hybrid signature
+/// (§4.4), as the cluster's `ml_dsa_keys` and `signatures` say.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MlDsaPolicy<'a> {
+    pub keys: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// Every signer must have an ML-DSA key.
+    pub required: bool,
+}
+
+impl MlDsaPolicy<'_> {
+    /// `signer`'s pinned ML-DSA key, if it has one.
+    pub fn pin(&self, signer: &str) -> Option<&str> {
+        self.keys?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(signer))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// That `pq` (the ML-DSA public key and signature, base64url) is
+    /// `signer`'s valid ML-DSA half over `message`, when `signer` has a pinned
+    /// key; without one, that the cluster doesn't require it.
+    pub fn check(
+        &self,
+        signer: &str,
+        pq: Option<(&str, &str)>,
+        message: &[u8],
+    ) -> Result<(), String> {
+        let Some(pin) = self.pin(signer) else {
+            return if self.required {
+                Err(format!(
+                    "{signer} has no ML-DSA key in cluster.ml_dsa_keys, and cluster.signatures is hybrid"
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let pin: anastro_pqsig::Fingerprint = pin
+            .parse()
+            .map_err(|_| format!("cluster.ml_dsa_keys: {signer}'s fingerprint is malformed"))?;
+        let (key, sig) = pq.ok_or_else(|| {
+            format!(
+                "{signer} signs with ML-DSA too (cluster.ml_dsa_keys), and this has only its Ed25519 signature; sign it with a newer anastroctl"
+            )
+        })?;
+        let key = anastro_pqsig::PqPublic::from_base64(key).map_err(|e| e.to_string())?;
+        let sig = anastro_pqsig::decode_signature(sig).map_err(|e| e.to_string())?;
+        key.verify_pinned(&pin, message, &sig)
+            .map_err(|_| "the ML-DSA signature doesn't match, or isn't by the pinned key".into())
+    }
+}
 pub use validate::{Issue, validate, validate_nodes};
 
 #[derive(Debug, thiserror::Error)]

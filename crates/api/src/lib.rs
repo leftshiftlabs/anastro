@@ -313,6 +313,7 @@ mod tests {
 
     fn stored_config(key: &str) -> Vec<u8> {
         serde_json::to_vec(&SignedConfig {
+            pq: None,
             config: format!(
                 "[cluster]\nname = \"test\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{key}\"]\n"
             ),

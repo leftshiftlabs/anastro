@@ -224,7 +224,13 @@ pub async fn add_by_hostname(
             }
         }
     }
-    let doc = wellknown::verify(&signed, std::slice::from_ref(&signed.signer), None, None)?;
+    let doc = wellknown::verify(
+        &signed,
+        std::slice::from_ref(&signed.signer),
+        &Default::default(),
+        None,
+        None,
+    )?;
     anyhow::ensure!(
         doc.operator_keys
             .iter()

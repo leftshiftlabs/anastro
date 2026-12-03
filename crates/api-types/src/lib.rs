@@ -350,6 +350,26 @@ pub struct ReleaseSignature {
     pub signer: String,
     /// Ed25519 over `anastro-release/1\n<SHA256SUMS>`, hex.
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqSignature>,
+}
+
+/// The ML-DSA-65 half of a hybrid signature (§4.4), over the same message as
+/// the Ed25519 signature beside it. Required from a key in
+/// `cluster.ml_dsa_keys`; nodes from before it ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PqSignature {
+    /// The signer's ML-DSA-65 public key, base64url; `cluster.ml_dsa_keys`
+    /// pins its fingerprint.
+    pub key: String,
+    /// Base64url.
+    pub signature: String,
+}
+
+impl PqSignature {
+    pub fn parts(&self) -> (&str, &str) {
+        (&self.key, &self.signature)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -611,6 +631,8 @@ pub struct SignedConfig {
     /// hooks hostname (§11.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wellknown: Option<SignedWellKnown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqSignature>,
 }
 
 /// What clients may learn about a cluster without being enrolled (§11.5):
@@ -625,6 +647,10 @@ pub struct WellKnown {
     /// `cluster.operator_keys`: a client following a key rotation trusts
     /// the next document signed by any of them.
     pub operator_keys: Vec<String>,
+    /// `cluster.ml_dsa_keys` for the operator keys: a client requires the
+    /// ML-DSA half from a key listed here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ml_dsa_keys: BTreeMap<String, String>,
     /// Seconds since the epoch. Clients refuse a document older than the
     /// last one they took.
     pub issued_at: i64,
@@ -647,6 +673,8 @@ pub struct SignedWellKnown {
     pub signer: String,
     /// Hex.
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqSignature>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

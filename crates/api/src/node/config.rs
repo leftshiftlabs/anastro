@@ -183,7 +183,7 @@ impl ConfigStore {
             ));
         }
         let config = parse(&signed, None)?;
-        verify(&config.cluster.operator_keys, &signed)?;
+        verify(&config.cluster, &signed)?;
         let name = config
             .node
             .as_ref()
@@ -518,13 +518,15 @@ fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Check
     if deploy {
         verify_signature(
             &active.config.cluster.deploy_keys,
+            active.config.cluster.ml_dsa(),
             &signed.signer,
             &signed.signature,
+            signed.pq.as_ref(),
             &signed_message(signed.issued_at, &signed.endpoints, &signed.config),
             "config",
         )?;
     } else {
-        verify(&active.config.cluster.operator_keys, signed)?;
+        verify(&active.config.cluster, signed)?;
     }
     pinned(signed, node, store.endpoint.get().map(String::as_str))?;
     if signed.issued_at < active.signed.issued_at {
@@ -581,23 +583,28 @@ fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Check
     })
 }
 
-/// `signed` carries a valid signature by one of `trusted`.
-fn verify(trusted: &[String], signed: &SignedConfig) -> Result<(), ApiError> {
+/// `signed` carries a valid signature by one of `cluster`'s operator keys.
+fn verify(cluster: &anastro_config::Cluster, signed: &SignedConfig) -> Result<(), ApiError> {
     verify_signature(
-        trusted,
+        &cluster.operator_keys,
+        cluster.ml_dsa(),
         &signed.signer,
         &signed.signature,
+        signed.pq.as_ref(),
         &signed_message(signed.issued_at, &signed.endpoints, &signed.config),
         "config",
     )
 }
 
-/// `signature` (hex) over `message`, the signed `what`, by `signer`, one of
-/// `trusted`.
+/// `signature` (Ed25519, hex) over `message`, the signed `what`, by
+/// `signer`, one of `trusted`; and `pq`, its ML-DSA half, as `ml_dsa` says
+/// (§4.4).
 pub(super) fn verify_signature(
     trusted: &[String],
+    ml_dsa: anastro_config::MlDsaPolicy<'_>,
     signer: &str,
     signature: &str,
+    pq: Option<&anastro_api_types::PqSignature>,
     message: &[u8],
     what: &str,
 ) -> Result<(), ApiError> {
@@ -637,7 +644,10 @@ pub(super) fn verify_signature(
             StatusCode::FORBIDDEN,
             format!("the signature doesn't match the {what}"),
         )
-    })
+    })?;
+    ml_dsa
+        .check(signer, pq.map(|p| p.parts()), message)
+        .map_err(|e| ApiError::new(StatusCode::FORBIDDEN, format!("the {what}: {e}")))
 }
 
 /// A valid config for `node` (any node when `None`).
@@ -674,8 +684,10 @@ fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> 
 fn wellknown(config: &Config, wk: &anastro_api_types::SignedWellKnown) -> Result<(), ApiError> {
     verify_signature(
         &config.cluster.operator_keys,
+        config.cluster.ml_dsa(),
         &wk.signer,
         &wk.signature,
+        wk.pq.as_ref(),
         &anastro_config::apply::wellknown_message(wk.issued_at, &wk.document),
         "well-known document",
     )?;
@@ -719,7 +731,7 @@ fn pinned(signed: &SignedConfig, node: &str, own: Option<&str>) -> Result<(), Ap
 /// Verify a config another node shows (§8.4): signed by one of this node's
 /// operator keys, for a node of this cluster. Returns it parsed.
 pub(super) fn peer_config(own: &Config, signed: &SignedConfig) -> Result<Config, ApiError> {
-    verify(&own.cluster.operator_keys, signed)?;
+    verify(&own.cluster, signed)?;
     let cfg = parse(signed, None)?;
     if cfg.cluster.id != own.cluster.id {
         return Err(ApiError::new(
@@ -1201,6 +1213,7 @@ mod tests {
         .unwrap();
         let signed = |by: &SecretKey, cluster: &str, at: i64| {
             let document = serde_json::to_string(&anastro_api_types::WellKnown {
+                ml_dsa_keys: Default::default(),
                 cluster_id: cluster.into(),
                 cluster_name: "prod".into(),
                 nodes: Vec::new(),
@@ -1211,6 +1224,7 @@ mod tests {
             .unwrap();
             let signature = by.sign(&anastro_config::apply::wellknown_message(at, &document));
             anastro_api_types::SignedWellKnown {
+                pq: None,
                 document,
                 issued_at: at,
                 signer: by.public().to_string(),
@@ -1226,6 +1240,7 @@ mod tests {
     #[test]
     fn a_pinned_config_is_for_its_endpoint_only() {
         let mut signed = SignedConfig {
+            pq: None,
             config: String::new(),
             issued_at: 0,
             signer: String::new(),

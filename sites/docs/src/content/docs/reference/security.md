@@ -52,6 +52,12 @@ Nodes only accept configs and OS releases signed by an Ed25519 **operator key** 
 
 - Every config is signed for one specific node, pinned to its iroh endpoint ID, and timestamped so
   older configs cannot be replayed.
+- An operator or deploy key listed in `cluster.ml_dsa_keys` signs **hybrid**: an ML-DSA-65
+  signature (FIPS 204, from a key derived from the same seed) beside the Ed25519 one, and nodes
+  and clients refuse its configs, releases and well-known documents without both. New clusters
+  start with `cluster.signatures = "hybrid"`, which requires it of every key; an existing cluster
+  adds `ml_dsa_keys` (`anastroctl cluster key operator --ml-dsa`), then turns it on once every node
+  is upgraded.
 - `anastroctl cluster release sign <dir>` independently verifies the UKI's architecture,
   Authenticode signature, `db.crt`, `.pcrsig`, canonical format-3 generation metadata, and all
   manifest hashes before writing `SHA256SUMS.sig`. Nodes repeat every check against their baked-in

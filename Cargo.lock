@@ -166,6 +166,7 @@ dependencies = [
  "anastro-iroh-transport",
  "anastro-keyd",
  "anastro-objstore",
+ "anastro-pqsig",
  "anastro-scheduler",
  "anastro-secretd",
  "anyhow",
@@ -225,6 +226,7 @@ name = "anastro-config"
 version = "0.0.3"
 dependencies = [
  "anastro-iroh-transport",
+ "anastro-pqsig",
  "authenticode",
  "base64 0.22.1",
  "cms",
@@ -697,6 +699,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-pqsig"
+version = "0.0.3"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+]
+
+[[package]]
 name = "anastro-scheduler"
 version = "0.0.3"
 dependencies = [
@@ -765,6 +775,7 @@ dependencies = [
  "anastro-dwfsd",
  "anastro-fakehost",
  "anastro-iroh-transport",
+ "anastro-pqsig",
  "anastro-scheduler",
  "anyhow",
  "async-trait",

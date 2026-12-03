@@ -145,6 +145,45 @@ pub struct Cluster {
     /// plans on pull requests (§4.4). They can't sign anything.
     #[serde(default)]
     pub plan_keys: Vec<String>,
+    /// The ML-DSA-65 key of each operator and deploy key that has one, by its
+    /// fingerprint (`anastroctl cluster key operator --ml-dsa`), keyed by the
+    /// Ed25519 key it goes with. A key listed here signs hybrid (§4.4): nodes
+    /// take its configs and releases only with both signatures.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ml_dsa_keys: BTreeMap<String, String>,
+    /// `hybrid`: every signature anastro checks needs its ML-DSA-65 half as
+    /// well as its Ed25519 one (§4.4): every operator and deploy key must be
+    /// in `ml_dsa_keys`, and the cluster's own tokens and leases are signed
+    /// both ways. Turn it on once every node runs a release that has it.
+    #[serde(default, skip_serializing_if = "Signatures::is_ed25519")]
+    pub signatures: Signatures,
+}
+
+/// [`Cluster::signatures`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Signatures {
+    /// Ed25519; ML-DSA too for keys in `ml_dsa_keys`.
+    #[default]
+    Ed25519,
+    /// Ed25519 and ML-DSA-65, both required.
+    Hybrid,
+}
+
+impl Signatures {
+    pub fn is_ed25519(&self) -> bool {
+        *self == Signatures::Ed25519
+    }
+}
+
+impl Cluster {
+    /// How signatures by this cluster's operator and deploy keys are checked.
+    pub fn ml_dsa(&self) -> crate::MlDsaPolicy<'_> {
+        crate::MlDsaPolicy {
+            keys: Some(&self.ml_dsa_keys),
+            required: self.signatures == Signatures::Hybrid,
+        }
+    }
 }
 
 /// Cloudflare Tunnel (§11.5): a locally managed tunnel whose ingress

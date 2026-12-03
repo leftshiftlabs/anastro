@@ -31,6 +31,8 @@ The cluster file. Only `[cluster]` is required.
 | `operator_keys` | array of string | `[]` | Public keys (hex, as `anastroctl cluster key operator` prints them) whose signatures nodes accept on new configs. Checked against the config a node runs, so a config can rotate them. |
 | `deploy_keys` | array of string | `[]` | Public keys CI applies configs with: nodes accept a config one signs only if it changes nothing outside the built-in deploy allowlist (`apply::deploy_may_change`). They can't change these lists. |
 | `plan_keys` | array of string | `[]` | Public keys that may read nodes' running configs and status, for plans on pull requests. They can't sign anything. |
+| `ml_dsa_keys` | table of string |  | The ML-DSA-65 key of each operator and deploy key that has one, by its fingerprint (`anastroctl cluster key operator --ml-dsa`), keyed by the Ed25519 key it goes with. A key listed here signs hybrid: nodes take its configs and releases only with both signatures. |
+| `signatures` | string |  | `hybrid`: every signature anastro checks needs its ML-DSA-65 half as well as its Ed25519 one: every operator and deploy key must be in `ml_dsa_keys`, and the cluster's own tokens and leases are signed both ways. Turn it on once every node runs a release that has it. One of `"ed25519"`, `"hybrid"`. `"ed25519"`: Ed25519; ML-DSA too for keys in `ml_dsa_keys`. `"hybrid"`: Ed25519 and ML-DSA-65, both required. |
 
 ## [cloudflare]
 
@@ -369,7 +371,7 @@ Credentials.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `unseal` | array of string | `[]` | Each one of `"tpm2"`, `"quorum"`, `"manual"`. Not used yet. |
+| `unseal` | array of string | `[]` | How a node gets its secrets back after a reboot; none named means all of them. Each one of `"tpm2"`, `"quorum"`, `"manual"`. `"tpm2"`: The node keeps its secrets on `/var`, sealed to its TPM. `"quorum"`: The node asks its control-plane peers for them. `"manual"`: The operator sends them (`anastroctl cluster unseal`), which always works. Not used yet. |
 | `recipients` | array of string | `[]` |  |
 | `store` | boolean | `true` | The cluster secret store: each control-plane node with the KEK (`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it. |
 

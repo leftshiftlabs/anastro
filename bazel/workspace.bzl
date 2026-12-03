@@ -55,7 +55,8 @@ CRATES = {
             "//crates/dwfs-engine:anastro_dwfs_engine",
             "//crates/dwfs-frontends:anastro_dwfs_frontends",
             "//crates/dwfsd:anastro_dwfsd",
-            "//crates/iroh-transport:anastro_iroh_transport"
+            "//crates/iroh-transport:anastro_iroh_transport",
+            "//crates/pqsig:anastro_pqsig"
         ],
         "dev_deps": [
             "//crates/api:anastro_api",
@@ -128,6 +129,7 @@ CRATES = {
             "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/keyd:anastro_keyd",
             "//crates/objstore:anastro_objstore",
+            "//crates/pqsig:anastro_pqsig",
             "//crates/secretd:anastro_secretd"
         ],
         "dev_deps": [
@@ -193,7 +195,9 @@ CRATES = {
         "bins": {},
         "build_script": None,
         "declared_features": [],
-        "deps": [],
+        "deps": [
+            "//crates/pqsig:anastro_pqsig"
+        ],
         "dev_deps": [
             "//crates/iroh-transport:anastro_iroh_transport"
         ],
@@ -599,6 +603,22 @@ CRATES = {
         "tests": {
             "objstore": "tests/objstore.rs"
         },
+        "version": "0.0.3"
+    },
+    "crates/pqsig": {
+        "bins": {},
+        "build_script": None,
+        "declared_features": [],
+        "deps": [],
+        "dev_deps": [],
+        "edition": "2024",
+        "examples": {},
+        "features": [],
+        "lib": "anastro_pqsig",
+        "lib_root": "src/lib.rs",
+        "license": "AGPL-3.0-or-later",
+        "name": "anastro-pqsig",
+        "tests": {},
         "version": "0.0.3"
     },
     "crates/scheduler": {

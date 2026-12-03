@@ -134,6 +134,7 @@ mod tests {
 
     fn signed(endpoints: &[(&str, &str)]) -> SignedConfig {
         SignedConfig {
+            pq: None,
             config: String::new(),
             issued_at: 0,
             signer: String::new(),

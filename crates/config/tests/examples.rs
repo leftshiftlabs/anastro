@@ -62,6 +62,87 @@ fn a_generated_operator_key_is_valid() {
 }
 
 #[test]
+fn ml_dsa_keys_pin_signers_and_hybrid_needs_every_one() {
+    let op = SecretKey::generate();
+    let ci = SecretKey::generate();
+    let ml = |k: &SecretKey| {
+        anastro_pqsig::PqKey::from_ed25519_seed(&k.to_bytes())
+            .public()
+            .fingerprint()
+            .to_string()
+    };
+    let cfg = |pins: &str, hybrid: bool| -> Config {
+        toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\noperator_keys = [\"{}\"]\ndeploy_keys = [\"{}\"]\n{}[cluster.ml_dsa_keys]\n{pins}",
+            op.public(),
+            ci.public(),
+            if hybrid { "signatures = \"hybrid\"\n" } else { "" },
+        ))
+        .unwrap()
+    };
+    let both = format!(
+        "{} = \"{}\"\n{} = \"{}\"\n",
+        op.public(),
+        ml(&op),
+        ci.public(),
+        ml(&ci)
+    );
+    assert!(validate(&cfg(&both, true)).is_empty());
+    let one = format!("{} = \"{}\"\n", op.public(), ml(&op));
+    assert!(validate(&cfg(&one, false)).is_empty(), "pins are optional");
+    let issues = validate(&cfg(&one, true));
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].message.contains(&ci.public().to_string()));
+
+    let stranger = SecretKey::generate().public();
+    let issues = validate(&cfg(&format!("{stranger} = \"{}\"\n", ml(&op)), false));
+    assert!(issues[0].message.contains("not an operator or deploy key"));
+    let issues = validate(&cfg(&format!("{} = \"abc\"\n", op.public()), false));
+    assert!(issues[0].message.contains("fingerprint"));
+}
+
+#[test]
+fn ml_dsa_policy_needs_the_pinned_keys_signature() {
+    let op = SecretKey::generate();
+    let pq = anastro_pqsig::PqKey::from_ed25519_seed(&op.to_bytes());
+    let signer = op.public().to_string();
+    let pins = std::collections::BTreeMap::from([(
+        signer.to_uppercase(),
+        pq.public().fingerprint().to_string(),
+    )]);
+    let policy = anastro_config::MlDsaPolicy {
+        keys: Some(&pins),
+        required: false,
+    };
+    let key = pq.public().to_base64();
+    let sig = anastro_pqsig::encode_signature(&pq.sign(b"m"));
+    policy.check(&signer, Some((&key, &sig)), b"m").unwrap();
+    assert!(policy.check(&signer, Some((&key, &sig)), b"n").is_err());
+    let missing = policy.check(&signer, None, b"m").unwrap_err();
+    assert!(missing.contains("only its Ed25519 signature"), "{missing}");
+    let other = anastro_pqsig::PqKey::from_ed25519_seed(&[3; 32]);
+    let other_sig = anastro_pqsig::encode_signature(&other.sign(b"m"));
+    assert!(
+        policy
+            .check(
+                &signer,
+                Some((&other.public().to_base64(), &other_sig)),
+                b"m"
+            )
+            .is_err(),
+        "another key's valid signature"
+    );
+
+    let unpinned = SecretKey::generate().public().to_string();
+    policy.check(&unpinned, None, b"m").unwrap();
+    let required = anastro_config::MlDsaPolicy {
+        required: true,
+        ..policy
+    };
+    assert!(required.check(&unpinned, None, b"m").is_err());
+}
+
+#[test]
 fn literal_secret_is_rejected() {
     let toml = r#"
         [cluster]

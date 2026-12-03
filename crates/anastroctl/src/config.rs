@@ -75,10 +75,12 @@ fn ci_key_from(
 /// Make a deploy or plan key at `path` if there isn't one, and print its
 /// public half for `cluster.<field>`, or with `secret` the key itself as hex
 /// (`ANASTRO_DEPLOY_KEY`, `ANASTRO_PLAN_KEY`).
-pub fn ci_key_command(path: &Path, secret: bool) -> anyhow::Result<()> {
+pub fn ci_key_command(path: &Path, secret: bool, ml_dsa: bool) -> anyhow::Result<()> {
     let key = anastro_iroh_transport::load_or_create_key(path)?;
     if secret {
         println!("{}", data_encoding::HEXLOWER.encode(&key.to_bytes()));
+    } else if ml_dsa {
+        println!("{}", ml_dsa_entry(&key));
     } else {
         println!("{}", key.public());
     }
@@ -434,9 +436,11 @@ where
     secure_boot_certificate.ensure_current()?;
     pcr_public_key.ensure_current()?;
 
+    let message = release_message(&sums);
     let sig = ReleaseSignature {
         signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()),
+        pq: Some(pq_sign(key, &message)),
     };
     let out = dir.join("SHA256SUMS.sig");
     release_dir.ensure_snapshot_current(&sums_input, artifacts.values())?;
@@ -1583,6 +1587,19 @@ pub fn wellknown(
         nodes,
         hooks_hostname: cluster.cloudflare.hooks_hostname.clone(),
         operator_keys: cluster.cluster.operator_keys.clone(),
+        ml_dsa_keys: cluster
+            .cluster
+            .ml_dsa_keys
+            .iter()
+            .filter(|(k, _)| {
+                cluster
+                    .cluster
+                    .operator_keys
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(k))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         issued_at,
     };
     Ok(Some(sign_wellknown(key, &doc)?))
@@ -1593,16 +1610,37 @@ pub fn sign_wellknown(
     doc: &anastro_api_types::WellKnown,
 ) -> anyhow::Result<anastro_api_types::SignedWellKnown> {
     let document = serde_json::to_string(doc)?;
-    let signature = key.sign(&anastro_config::apply::wellknown_message(
-        doc.issued_at,
-        &document,
-    ));
+    let message = anastro_config::apply::wellknown_message(doc.issued_at, &document);
     Ok(anastro_api_types::SignedWellKnown {
-        document,
         issued_at: doc.issued_at,
         signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()),
+        pq: Some(pq_sign(key, &message)),
+        document,
     })
+}
+
+/// The ML-DSA-65 half of `key`'s hybrid signature over `message` (§4.4),
+/// with the ML-DSA key derived from `key`'s seed.
+pub fn pq_sign(key: &SecretKey, message: &[u8]) -> anastro_api_types::PqSignature {
+    let pq = anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes());
+    anastro_api_types::PqSignature {
+        key: pq.public().to_base64(),
+        signature: anastro_pqsig::encode_signature(&pq.sign(message)),
+    }
+}
+
+/// `key`'s line in `[cluster.ml_dsa_keys]`.
+pub fn ml_dsa_entry(key: &SecretKey) -> String {
+    format!("\"{}\" = \"{}\"", key.public(), ml_dsa_fingerprint(key))
+}
+
+/// `key`'s ML-DSA-65 fingerprint, for `cluster.ml_dsa_keys`.
+pub fn ml_dsa_fingerprint(key: &SecretKey) -> String {
+    anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes())
+        .public()
+        .fingerprint()
+        .to_string()
 }
 
 fn sign(
@@ -1611,12 +1649,13 @@ fn sign(
     issued_at: i64,
     endpoints: BTreeMap<String, String>,
 ) -> SignedConfig {
-    let signature = key.sign(&signed_message(issued_at, &endpoints, &config));
+    let message = signed_message(issued_at, &endpoints, &config);
     SignedConfig {
         config,
         issued_at,
         signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()),
+        pq: Some(pq_sign(key, &message)),
         endpoints,
         wellknown: None,
     }
@@ -1986,10 +2025,11 @@ fn takes_release(
 
 /// An operator key's signature over a project release's manifest.
 fn manifest_signature(key: &SecretKey, manifest: &[u8]) -> ReleaseSignature {
+    let message = manifest_message(manifest);
     ReleaseSignature {
         signer: key.public().to_string(),
-        signature: data_encoding::HEXLOWER
-            .encode(&key.sign(&manifest_message(manifest)).to_bytes()),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()),
+        pq: Some(pq_sign(key, &message)),
     }
 }
 

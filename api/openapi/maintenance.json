@@ -252,6 +252,24 @@
           }
         }
       },
+      "PqSignature": {
+        "type": "object",
+        "description": "The ML-DSA-65 half of a hybrid signature (§4.4), over the same message as\nthe Ed25519 signature beside it. Required from a key in\n`cluster.ml_dsa_keys`; nodes from before it ignore it.",
+        "required": [
+          "key",
+          "signature"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The signer's ML-DSA-65 public key, base64url; `cluster.ml_dsa_keys`\npins its fingerprint."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64url."
+          }
+        }
+      },
       "Problem": {
         "type": "object",
         "description": "RFC 9457 problem details.",
@@ -314,6 +332,16 @@
             "format": "int64",
             "description": "When it was signed, in seconds since the epoch. A node refuses configs\nissued before the one it runs."
           },
+          "pq": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqSignature"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "signature": {
             "type": "string",
             "description": "Ed25519 over `anastro-config/1\\n<issued_at>\\n<config>`, hex; with\n`endpoints`, over `anastro-config/2\\n<issued_at>\\n<name>=<id>\\n…\\n\\n<config>`."
@@ -351,6 +379,16 @@
           "issued_at": {
             "type": "integer",
             "format": "int64"
+          },
+          "pq": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqSignature"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "signature": {
             "type": "string",
