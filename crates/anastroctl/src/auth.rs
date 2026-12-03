@@ -272,7 +272,8 @@ pub async fn operator_recover(
             name: name.unwrap_or_else(hostname),
         },
     })?;
-    let signature = key.sign(&[RECOVERY_CONTEXT, &claims].concat());
+    let message = [RECOVERY_CONTEXT, &claims].concat();
+    let signature = key.sign(&message);
     let b64 = |b: &[u8]| data_encoding::BASE64URL_NOPAD.encode(b);
     let session = Session::reach(ctx.nodes, key.clone()).await?;
     let recovered: anyhow::Result<OperatorRecovered> = session
@@ -283,6 +284,7 @@ pub async fn operator_recover(
             Some(&json!(OperatorRecovery {
                 claims: b64(&claims),
                 signature: b64(&signature.to_bytes()),
+                pq: Some(crate::config::pq_sign(key, &message)),
             })),
         )
         .await;

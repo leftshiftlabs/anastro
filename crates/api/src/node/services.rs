@@ -850,6 +850,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     // §18.9: [auth], and the recovery key's public half when the node has it.
     let mut auth = crate::auth::settings::AuthFile::from_config(cfg);
     auth.recovery_key = secret(anastro_config::RECOVERY_PUBLIC_KEY).ok();
+    auth.recovery_ml_dsa_key = secret(anastro_config::RECOVERY_ML_DSA_KEY).ok();
     // §18.3: the same key, which machined's endpoint and the relay admit, so
     // `anastroctl cluster recover` reaches apid as it.
     files.push(File {

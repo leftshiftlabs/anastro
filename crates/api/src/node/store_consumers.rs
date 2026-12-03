@@ -221,6 +221,7 @@ fn bootstrap(path: &str) -> bool {
             SECRETS_PREVIOUS_KEK,
             RECOVERY_KEY,
             RECOVERY_PUBLIC_KEY,
+            RECOVERY_ML_DSA_KEY,
         ]
         .contains(&path)
 }

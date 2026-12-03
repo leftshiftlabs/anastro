@@ -28085,6 +28085,17 @@
             "type": "string",
             "description": "JSON, base64url: `{\"user\": <name or ID, or null for the first admin>,\n\"nonce\": <UUID>, \"issued_at\": <unix seconds>, \"device\": {\"endpoint_id\",\n\"name\"}}`."
           },
+          "pq": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqSignature",
+                "description": "The ML-DSA-65 half over the same message, by the key derived from\n`auth/recovery_key` (§4.4). Required once nodes hold\n`auth/recovery_ml_dsa_key`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "signature": {
             "type": "string",
             "description": "Ed25519 over `anastro-recovery/2\\n` and the decoded claims, by\n`auth/recovery_key`, base64url."
@@ -28282,6 +28293,24 @@
             ],
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PqSignature": {
+        "type": "object",
+        "description": "The ML-DSA-65 half of a hybrid signature (§4.4), over the same message as\nthe Ed25519 signature beside it. Required from a key in\n`cluster.ml_dsa_keys`; nodes from before it ignore it.",
+        "required": [
+          "key",
+          "signature"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The signer's ML-DSA-65 public key, base64url; `cluster.ml_dsa_keys`\npins its fingerprint."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64url."
           }
         }
       },

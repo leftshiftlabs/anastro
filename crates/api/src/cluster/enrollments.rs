@@ -336,6 +336,20 @@ async fn operator_recovery(
         &anastro_iroh_transport::Signature::from_bytes(&signature),
     )
     .map_err(|_| refused("that request isn't signed by this cluster's auth/recovery_key"))?;
+    if let Some(pin) = state.auth.recovery_ml_dsa_key {
+        let (pq_key, pq_sig) = req.pq.as_ref().map(|p| p.parts()).ok_or_else(|| {
+            refused(
+                "this cluster's recovery key signs with ML-DSA too, and this request has only its Ed25519 signature: recover with a newer anastroctl",
+            )
+        })?;
+        let pq_key = anastro_pqsig::PqPublic::from_base64(pq_key)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "pq.key isn't an ML-DSA-65 key"))?;
+        let pq_sig = anastro_pqsig::decode_signature(pq_sig)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "pq.signature isn't base64url"))?;
+        pq_key.verify_pinned(&pin, &signed, &pq_sig).map_err(|_| {
+            refused("that request's ML-DSA signature isn't by this cluster's recovery key")
+        })?;
+    }
     let claims: RecoveryClaims = serde_json::from_slice(&claims)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("claims: {e}")))?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();

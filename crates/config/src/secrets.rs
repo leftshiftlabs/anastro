@@ -67,6 +67,10 @@ pub const SECRETS_PREVIOUS_KEK: &str = "secrets/kek_previous";
 /// half, hex, as `auth/recovery_public_key`, derived when it's sent.
 pub const RECOVERY_KEY: &str = "auth/recovery_key";
 pub const RECOVERY_PUBLIC_KEY: &str = "auth/recovery_public_key";
+/// The fingerprint of the ML-DSA-65 key derived from `auth/recovery_key`
+/// (§4.4), hex, derived when it's sent like its public half: `apid` then
+/// takes a recovery request only with that key's signature too.
+pub const RECOVERY_ML_DSA_KEY: &str = "auth/recovery_ml_dsa_key";
 
 /// A `garage` workspaces store's secrets (§12.5), each `storage/<store>/<name>`:
 /// the gateway key every credential is derived from (control-plane and
@@ -169,6 +173,7 @@ pub fn wanted_secrets(cfg: &Config) -> BTreeSet<String> {
         paths.insert(DWFS_PREVIOUS_ROOT_KEY.to_owned());
     }
     paths.insert(RECOVERY_PUBLIC_KEY.to_owned());
+    paths.insert(RECOVERY_ML_DSA_KEY.to_owned());
     paths.insert(INTEGRATIONS_KEK.to_owned());
     paths.insert(INTEGRATIONS_PREVIOUS_KEK.to_owned());
     if cfg.integrations.onepassword.enabled {

@@ -18,9 +18,9 @@ pub use secrets::{
     GARAGE_GATEWAY_KEY, GARAGE_KEY_OVERLAP_SECS, GARAGE_PREVIOUS_GATEWAY_KEY,
     GARAGE_PREVIOUS_GATEWAY_UNTIL, GARAGE_STORAGE_ONLY, INFERENCE, INFERENCE_KEK,
     INFERENCE_PREVIOUS_KEK, INTEGRATIONS_KEK, INTEGRATIONS_PREVIOUS_KEK, ONEPASSWORD_KEK,
-    ONEPASSWORD_PREVIOUS_KEK, POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, SECRETS_KEK,
-    SECRETS_PREVIOUS_KEK, garage_store, optional_secrets, postgres_ha, required_secrets,
-    valid_secret_path, wanted_secrets,
+    ONEPASSWORD_PREVIOUS_KEK, POSTGRES_HA, RECOVERY_KEY, RECOVERY_ML_DSA_KEY, RECOVERY_PUBLIC_KEY,
+    SECRETS_KEK, SECRETS_PREVIOUS_KEK, garage_store, optional_secrets, postgres_ha,
+    required_secrets, valid_secret_path, wanted_secrets,
 };
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.

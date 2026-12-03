@@ -14,8 +14,8 @@ use anastro_config::{
     DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, GARAGE_CREDENTIAL_GENERATION, GARAGE_GATEWAY_KEY,
     GARAGE_KEY_OVERLAP_SECS, GARAGE_PREVIOUS_GATEWAY_KEY, GARAGE_PREVIOUS_GATEWAY_UNTIL,
     GARAGE_STORAGE_ONLY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY,
-    RECOVERY_PUBLIC_KEY, Repo, SECRETS_KEK, optional_secrets, required_secrets, valid_secret_path,
-    wanted_secrets,
+    RECOVERY_ML_DSA_KEY, RECOVERY_PUBLIC_KEY, Repo, SECRETS_KEK, optional_secrets,
+    required_secrets, valid_secret_path, wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -389,12 +389,22 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         );
     }
     let wanted = wanted_secrets(&repo.node_config(node)?);
-    let recovery = match bundle.get(RECOVERY_KEY) {
-        Some(seed) if wanted.contains(RECOVERY_PUBLIC_KEY) => Some((
-            RECOVERY_PUBLIC_KEY.to_owned(),
-            data_encoding::HEXLOWER.encode(recovery_key(seed)?.public().as_bytes()),
-        )),
-        _ => None,
+    let recovery: Vec<(String, String)> = match bundle.get(RECOVERY_KEY) {
+        Some(seed) if wanted.contains(RECOVERY_PUBLIC_KEY) => {
+            let key = recovery_key(seed)?;
+            let mut derived = vec![(
+                RECOVERY_PUBLIC_KEY.to_owned(),
+                data_encoding::HEXLOWER.encode(key.public().as_bytes()),
+            )];
+            if wanted.contains(RECOVERY_ML_DSA_KEY) {
+                derived.push((
+                    RECOVERY_ML_DSA_KEY.to_owned(),
+                    crate::config::ml_dsa_fingerprint(&key),
+                ));
+            }
+            derived
+        }
+        _ => Vec::new(),
     };
     let optional = optional_secrets(&cfg);
     let values: BTreeMap<String, String> = required

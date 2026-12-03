@@ -44,6 +44,10 @@ pub struct AuthFile {
     /// and signs with (§18.3).
     #[serde(default)]
     pub recovery_key: Option<String>,
+    /// `auth/recovery_ml_dsa_key`: the fingerprint of the ML-DSA-65 key
+    /// that signs recovery requests beside it (§4.4).
+    #[serde(default)]
+    pub recovery_ml_dsa_key: Option<String>,
 }
 
 impl AuthFile {
@@ -51,6 +55,7 @@ impl AuthFile {
         Self {
             api_key_max_secs: cfg.auth.api_key_max_ttl().as_secs(),
             recovery_key: None,
+            recovery_ml_dsa_key: None,
         }
     }
 }
@@ -61,6 +66,9 @@ pub struct AuthSettings {
     pub api_key_max: Duration,
     /// The public half of `auth/recovery_key` (§18.3).
     pub recovery_key: Option<anastro_iroh_transport::EndpointId>,
+    /// Its ML-DSA-65 key's fingerprint: a recovery request needs that key's
+    /// signature too.
+    pub recovery_ml_dsa_key: Option<anastro_pqsig::Fingerprint>,
 }
 
 /// `[auth] api_key_max_ttl`'s default.
@@ -71,6 +79,7 @@ impl Default for AuthSettings {
         Self {
             api_key_max: API_KEY_MAX,
             recovery_key: None,
+            recovery_ml_dsa_key: None,
         }
     }
 }
@@ -90,6 +99,10 @@ impl AuthSettings {
                     .ok()?;
                 anastro_iroh_transport::EndpointId::from_bytes(&bytes).ok()
             }),
+            recovery_ml_dsa_key: file
+                .recovery_ml_dsa_key
+                .as_deref()
+                .and_then(|k| k.trim().parse().ok()),
         }
     }
 

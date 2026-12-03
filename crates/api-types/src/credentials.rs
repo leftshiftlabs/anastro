@@ -100,6 +100,11 @@ pub struct OperatorRecovery {
     /// Ed25519 over `anastro-recovery/2\n` and the decoded claims, by
     /// `auth/recovery_key`, base64url.
     pub signature: String,
+    /// The ML-DSA-65 half over the same message, by the key derived from
+    /// `auth/recovery_key` (§4.4). Required once nodes hold
+    /// `auth/recovery_ml_dsa_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<crate::PqSignature>,
 }
 
 /// What [`OperatorRecovery`]'s signature covers, before the claims.

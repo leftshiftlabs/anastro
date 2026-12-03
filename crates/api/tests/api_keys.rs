@@ -568,6 +568,65 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
     assert_eq!(events, 1);
 }
 
+/// `request` with the ML-DSA half by the key derived from `key`, or `by`'s.
+fn with_ml_dsa(mut request: Value, by: &SecretKey) -> Value {
+    let claims = B64
+        .decode(request["claims"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let pq = anastro_pqsig::PqKey::from_ed25519_seed(&by.to_bytes());
+    request["pq"] = json!({
+        "key": pq.public().to_base64(),
+        "signature": anastro_pqsig::encode_signature(&pq.sign(&[RECOVERY_CONTEXT, &claims].concat())),
+    });
+    request
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_pinned_recovery_key_signs_with_ml_dsa_too(pool: PgPool) {
+    anastro_db::auth::bootstrap_admin(
+        &Db::from(pool.clone()),
+        "admin",
+        &SecretKey::generate().public().to_string(),
+    )
+    .await
+    .unwrap();
+    let key = SecretKey::generate();
+    let api = Api::new(
+        pool.clone(),
+        AuthSettings {
+            recovery_key: Some(key.public()),
+            recovery_ml_dsa_key: Some(
+                anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes())
+                    .public()
+                    .fingerprint(),
+            ),
+            ..Default::default()
+        },
+    );
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let laptop = SecretKey::generate().public();
+    let post = |body: Value| api.post(As::Device(key.public()), "/v1/auth/recovery", body);
+
+    // Ed25519 alone, or with another key's ML-DSA half: refused.
+    let (status, body) = post(recovery(&key, None, Uuid::new_v4(), now, laptop)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.to_string().contains("ML-DSA"), "{body}");
+    let other = SecretKey::generate();
+    let (status, body) = post(with_ml_dsa(
+        recovery(&key, None, Uuid::new_v4(), now, laptop),
+        &other,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // Both halves, by the recovery key: recovered.
+    let (status, body) = post(with_ml_dsa(
+        recovery(&key, None, Uuid::new_v4(), now, laptop),
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
 /// Browsers have no sign-in of their own (§18.2): a cookie, even one shaped
 /// like the old web session's, identifies nobody, and the sign-in endpoints
 /// are gone.

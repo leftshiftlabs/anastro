@@ -8099,6 +8099,7 @@ export interface components {
              *     "name"}}`.
              */
             claims: string;
+            pq?: components["schemas"]["PqSignature"] | null;
             /**
              * @description Ed25519 over `anastro-recovery/2\n` and the decoded claims, by
              *     `auth/recovery_key`, base64url.
@@ -8186,6 +8187,20 @@ export interface components {
             tables_ready: number;
             /** Format: int32 */
             to?: number | null;
+        };
+        /**
+         * @description The ML-DSA-65 half of a hybrid signature (§4.4), over the same message as
+         *     the Ed25519 signature beside it. Required from a key in
+         *     `cluster.ml_dsa_keys`; nodes from before it ignore it.
+         */
+        PqSignature: {
+            /**
+             * @description The signer's ML-DSA-65 public key, base64url; `cluster.ml_dsa_keys`
+             *     pins its fingerprint.
+             */
+            key: string;
+            /** @description Base64url. */
+            signature: string;
         };
         /** @description `POST /v1/orgs/{org}/mcp-servers/probe`. */
         ProbeMcpServer: {
