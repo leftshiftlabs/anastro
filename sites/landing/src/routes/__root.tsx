@@ -4,7 +4,7 @@ import { Mark, Swatches } from "../components/kelp";
 
 export const Route = createRootRoute({
   component: Root,
-  head: () => ({ meta: [{ title: "Anastro — Own your agent software factory" }] }),
+  head: () => ({ meta: [{ title: "Anastro — The cluster OS for your coding agents" }] }),
   notFoundComponent: NotFound,
 });
 
