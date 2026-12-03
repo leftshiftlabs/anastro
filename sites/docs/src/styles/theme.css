@@ -1,63 +1,73 @@
 @import "@anastro/brand/tokens.css";
 
 /* Starlight's dark theme is :root, its light theme [data-theme="light"].
-   Accent is verdigris (agents); tips and notes use spore lilac (machines). */
+   The landing's kelp forest palette: accent is lit kelp (agents); tips and notes use
+   sea teal (machines). */
 :root {
   --sl-font: var(--an-font);
   --sl-font-mono: var(--an-mono);
 
-  --sl-color-accent-low: #163a30;
-  --sl-color-accent: #52bb9c;
-  --sl-color-accent-high: #b9ecd9;
+  --sl-color-accent-low: #262a17;
+  --sl-color-accent: #c9c38a;
+  --sl-color-accent-high: #ece6b8;
 
-  --sl-color-white: #f5efe4;
-  --sl-color-gray-1: #ede6da;
-  --sl-color-gray-2: #cfc6b6;
-  --sl-color-gray-3: #a49a8a;
-  --sl-color-gray-4: #6e6556;
-  --sl-color-gray-5: #3a3229;
-  --sl-color-gray-6: #241f19;
-  --sl-color-black: #1b1712;
+  --sl-color-white: #f7f1d9;
+  --sl-color-gray-1: #ebe3c3;
+  --sl-color-gray-2: #c4c6ad;
+  --sl-color-gray-3: #93a08f;
+  --sl-color-gray-4: #5f7068;
+  --sl-color-gray-5: #1f3530;
+  --sl-color-gray-6: #0c1a16;
+  --sl-color-black: #08130f;
 
-  --sl-color-purple-low: #2e2545;
-  --sl-color-purple: #b59de8;
-  --sl-color-purple-high: #e3d8fa;
+  --sl-color-purple-low: #12302b;
+  --sl-color-purple: #6fb3a6;
+  --sl-color-purple-high: #c6e7df;
 }
 
 :root[data-theme="light"] {
-  --sl-color-accent-low: #d3efe5;
-  --sl-color-accent: #1d7f64;
-  --sl-color-accent-high: #0f4637;
+  --sl-color-accent-low: #ebe5c6;
+  --sl-color-accent: #57541c;
+  --sl-color-accent-high: #33321a;
 
-  --sl-color-white: #1b1712;
-  --sl-color-gray-1: #2a241d;
-  --sl-color-gray-2: #3f382e;
-  --sl-color-gray-3: #5f574b;
-  --sl-color-gray-4: #8d8577;
-  --sl-color-gray-5: #d6d1c7;
-  --sl-color-gray-6: #e5e2db;
-  --sl-color-gray-7: #f4f2ee;
-  --sl-color-black: #fbfaf8;
+  --sl-color-white: #08130f;
+  --sl-color-gray-1: #0e1f1a;
+  --sl-color-gray-2: #2a3a33;
+  --sl-color-gray-3: #4f5d55;
+  --sl-color-gray-4: #7d877c;
+  --sl-color-gray-5: #d9d2b4;
+  --sl-color-gray-6: #ebe5c6;
+  --sl-color-gray-7: #faf8ee;
+  --sl-color-black: #f4f0e0;
 
-  --sl-color-purple-low: #e9e2f8;
-  --sl-color-purple: #6d50b8;
-  --sl-color-purple-high: #3e2a75;
+  --sl-color-purple-low: #d7ebe5;
+  --sl-color-purple: #2d6b60;
+  --sl-color-purple-high: #173d36;
 }
 
+/* Display type as on the landing: light weight, tight tracking. */
 .site-title {
   color: var(--sl-color-white);
   font-family: var(--an-display);
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-weight: 300;
+  letter-spacing: -0.035em;
 }
 
-.sl-markdown-content :is(h1, h2, h3),
-h1#_top {
+h1#_top,
+.sl-markdown-content :is(h1, h2) {
   font-family: var(--an-display);
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-weight: 300;
+  letter-spacing: -0.035em;
+  line-height: 1.1;
+  text-wrap: balance;
 }
 
-.sl-markdown-content :is(h4, h5, h6) {
+.sl-markdown-content :is(h3, h4, h5, h6) {
   font-family: var(--an-font);
+  font-weight: 600;
+}
+
+::selection {
+  background: var(--an-agent);
+  color: var(--an-on-agent);
 }

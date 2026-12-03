@@ -1,36 +1,49 @@
 /* Anastro's palette and type, shared by the docs and the landing page.
-   Mycelium: the network underground. Verdigris is agents, spore lilac is machines,
-   and mycelium white is where they join. Dark is the home theme. */
+   Kelp forest: deep water at the top, sunlit sand at the bottom. Lit kelp is agents,
+   sea teal is machines, and sand is where they join. Dark is the home theme. */
 
-@import "@fontsource-variable/syne";
 @import "@fontsource-variable/hanken-grotesk";
 @import "@fontsource-variable/jetbrains-mono";
 
 :root {
-  --an-bg: #1b1712;       /* humus */
-  --an-panel: #241f19;    /* loam */
-  --an-raised: #2e2820;
-  --an-ink: #ede6da;      /* mycelium */
-  --an-muted: #a49a8a;
-  --an-rule: #3a3229;
-  --an-agent: #52bb9c;    /* verdigris */
-  --an-machine: #b59de8;  /* spore lilac */
-  --an-on-agent: #0f2a22;
+  --kelp-0: #08130f;
+  --kelp-25: #15332f;
+  --kelp-50: #51664d;
+  --kelp-75: #a5a36e;
+  --kelp-100: #e3d7a4;
+  --gradient-kelp-forest: linear-gradient(
+    180deg,
+    var(--kelp-0) 0%,
+    var(--kelp-25) 25%,
+    var(--kelp-50) 50%,
+    var(--kelp-75) 75%,
+    var(--kelp-100) 100%
+  );
 
-  --an-display: "Syne Variable", "Syne", system-ui, sans-serif;
+  --an-bg: var(--kelp-0);  /* deep water */
+  --an-panel: #0c1a16;
+  --an-raised: #12251f;
+  --an-ink: #ebe3c3;       /* sand */
+  --an-muted: #93a08f;
+  --an-rule: #1f3530;
+  --an-agent: #c9c38a;     /* kelp, lit */
+  --an-machine: #6fb3a6;   /* sea teal */
+  --an-on-agent: var(--kelp-0);
+
+  --an-display: "Hanken Grotesk Variable", "Hanken Grotesk", system-ui, sans-serif;
   --an-font: "Hanken Grotesk Variable", "Hanken Grotesk", system-ui, sans-serif;
   --an-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
 }
 
-/* The light theme, for the docs' theme switch. */
+/* The light theme, for the docs' theme switch: the sand end of the gradient. */
 :root[data-theme="light"] {
-  --an-bg: #efeeea;
-  --an-panel: #fbfaf8;
-  --an-raised: #e5e2db;
-  --an-ink: #1b1712;
-  --an-muted: #5f574b;
-  --an-rule: #d6d1c7;
-  --an-agent: #1d7f64;
-  --an-machine: #6d50b8;
-  --an-on-agent: #ffffff;
+  --an-bg: #f4f0e0;
+  --an-panel: #faf8ee;
+  --an-raised: #ebe5c6;
+  --an-ink: #0e1f1a;
+  --an-muted: #4f5d55;
+  --an-rule: #d9d2b4;
+  --an-agent: #57541c;
+  --an-machine: #2d6b60;
+  --an-on-agent: #f4f0e0;
 }

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke-linecap="round">
-  <!-- For dark surfaces. The A's left leg is an agent's hypha, its right leg a machine's,
-       and the crossbar is where they fuse. -->
-  <path d="M11 42C13.5 30 17 17 21.5 7" stroke="#52bb9c" stroke-width="4.6"/>
-  <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#b59de8" stroke-width="4.6"/>
-  <path d="M15.6 28C20 25 28 25 32.4 28" stroke="#ede6da" stroke-width="5.2"/>
+  <!-- For dark surfaces. The A's left leg is an agent, its right leg a machine,
+       and the crossbar is where they join. -->
+  <path d="M11 42C13.5 30 17 17 21.5 7" stroke="#c9c38a" stroke-width="4.6"/>
+  <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#6fb3a6" stroke-width="4.6"/>
+  <path d="M15.6 28C20 25 28 25 32.4 28" stroke="#ebe3c3" stroke-width="5.2"/>
 </svg>

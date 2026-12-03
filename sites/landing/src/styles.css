@@ -23,33 +23,6 @@
 
 :root {
   color-scheme: dark;
-
-  /* Kelp forest: the landing's palette. Deep water at the top of the gradient, sunlit
-     sand at the bottom. Verdigris and lilac from the brand give way to sea teal and kelp. */
-  --kelp-0: #08130f;
-  --kelp-25: #15332f;
-  --kelp-50: #51664d;
-  --kelp-75: #a5a36e;
-  --kelp-100: #e3d7a4;
-  --gradient-kelp-forest: linear-gradient(
-    180deg,
-    var(--kelp-0) 0%,
-    var(--kelp-25) 25%,
-    var(--kelp-50) 50%,
-    var(--kelp-75) 75%,
-    var(--kelp-100) 100%
-  );
-
-  --an-bg: var(--kelp-0);
-  --an-panel: #0c1a16;
-  --an-raised: #12251f;
-  --an-ink: #ebe3c3;
-  --an-muted: #93a08f;
-  --an-rule: #1f3530;
-  --an-agent: #c9c38a;     /* kelp, lit */
-  --an-machine: #6fb3a6;   /* sea teal */
-  --an-on-agent: var(--kelp-0);
-  --an-display: var(--an-font);
 }
 
 html {
