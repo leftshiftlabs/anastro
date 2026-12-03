@@ -291,6 +291,9 @@ pub(crate) struct Gate {
     /// Its deploy and plan keys (§4.4).
     pub deployers: Option<watch::Receiver<EndpointSet>>,
     pub planners: Option<watch::Receiver<EndpointSet>>,
+    /// The ML-DSA keys pinned for operator and deploy keys, whose sessions
+    /// must prove them (§4.4). None where those keys aren't admitted.
+    pub ml_dsa: Option<watch::Receiver<Arc<anastro_config::MlDsaPins>>>,
     /// `[auth]`: the recovery key's endpoint (§18.3).
     pub settings: Arc<settings::AuthSettings>,
 }
@@ -360,10 +363,21 @@ async fn authorize(
         })
         .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
+    let session = SessionProof {
+        binding: req
+            .extensions()
+            .get::<anastro_iroh_transport::Binding>()
+            .copied(),
+        proof: req
+            .headers()
+            .get(anastro_iroh_transport::PROOF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    };
     let principal = if req.extensions().get::<AgentsSocket>().is_some() {
         Principal::Agents
     } else {
-        identify(gate, bearer, peer).await?
+        identify(gate, bearer, peer, &session).await?
     };
     // What proved who is calling, as Cedar sees it (§18.5). A model calling
     // tools through `/mcp` is not its device, though the device's key proves
@@ -539,6 +553,41 @@ pub const PLAN_OPERATIONS: &[&str] = &[
     "health",
 ];
 
+/// What a request carries to prove its iroh session with ML-DSA-65 (§4.4):
+/// the connection's binding, and the caller's proof of it.
+struct SessionProof {
+    binding: Option<anastro_iroh_transport::Binding>,
+    proof: Option<String>,
+}
+
+impl SessionProof {
+    /// That operator or deploy key `id` proved this session with its pinned
+    /// ML-DSA key, when the cluster pins one or requires them. Its Ed25519
+    /// key alone, which a quantum computer could derive from the public
+    /// half, isn't enough then.
+    fn check(&self, gate: &Gate, id: &EndpointId) -> Result<(), ApiError> {
+        let Some(pins) = &gate.ml_dsa else {
+            return Ok(());
+        };
+        let pins = pins.borrow().clone();
+        let message = self.binding.map(|b| b.message());
+        let proof = self
+            .proof
+            .as_deref()
+            .and_then(anastro_iroh_transport::proof_parts)
+            .filter(|_| message.is_some());
+        pins.policy()
+            .check(&id.to_string(), proof, message.as_deref().unwrap_or_default())
+            .map_err(|e| {
+                tracing::info!(key = %id.fmt_short(), error = %e, "denied a session without its ML-DSA proof");
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    format!("this session's ML-DSA proof: {e}"),
+                )
+            })
+    }
+}
+
 /// Who is calling: a thread's bearer token if there is one, else the iroh
 /// peer (a device, a node, an API key, ...). Other bearer tokens (the
 /// inference gateway's, §17.4) are left to the operation that takes them.
@@ -546,6 +595,7 @@ async fn identify(
     gate: &Gate,
     bearer: Option<String>,
     peer: Option<EndpointId>,
+    session: &SessionProof,
 ) -> Result<Principal, ApiError> {
     if let (Some(token), Identities::Db(db)) = (
         bearer
@@ -577,12 +627,18 @@ async fn identify(
         set.as_ref().is_some_and(|keys| keys.borrow().contains(id))
     };
     Ok(match (peer, &gate.identities) {
-        (Some(id), _) if held(&gate.operators, &id) => Principal::Operator {
-            key: id.to_string(),
-        },
-        (Some(id), _) if held(&gate.deployers, &id) => Principal::Deploy {
-            key: id.to_string(),
-        },
+        (Some(id), _) if held(&gate.operators, &id) => {
+            session.check(gate, &id)?;
+            Principal::Operator {
+                key: id.to_string(),
+            }
+        }
+        (Some(id), _) if held(&gate.deployers, &id) => {
+            session.check(gate, &id)?;
+            Principal::Deploy {
+                key: id.to_string(),
+            }
+        }
         (Some(id), _) if held(&gate.planners, &id) => Principal::Plan {
             key: id.to_string(),
         },

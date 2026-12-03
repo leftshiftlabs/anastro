@@ -113,6 +113,7 @@ pub fn app(state: AppState) -> Router {
         operators: None,
         deployers: None,
         planners: None,
+        ml_dsa: None,
         settings: Default::default(),
     };
     router

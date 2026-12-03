@@ -581,6 +581,7 @@ dependencies = [
 name = "anastro-iroh-transport"
 version = "0.0.3"
 dependencies = [
+ "anastro-pqsig",
  "anyhow",
  "axum",
  "bytes",

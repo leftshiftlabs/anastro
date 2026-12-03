@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anastro_iroh_transport::Method;
 use anastro_iroh_transport::{
     API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, OBJECTS_ALPN, Options,
     Peer, Relay, RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve,
@@ -249,6 +250,83 @@ async fn revoking_a_peer_closes_its_live_connection() {
     }
     assert!(closed, "revoked peer kept its connection");
     router.shutdown().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A proving client's ML-DSA proof verifies against the binding the server
+/// derives for the same connection, served here and forwarded alike; a
+/// non-proving client sends none (§4.4).
+#[tokio::test]
+async fn session_proofs_verify_against_the_connections_binding() {
+    async fn check(
+        binding: Option<Extension<anastro_iroh_transport::Binding>>,
+        headers: axum::http::HeaderMap,
+    ) -> String {
+        let Some(Extension(binding)) = binding else {
+            return "no binding".into();
+        };
+        let Some(proof) = headers
+            .get(anastro_iroh_transport::PROOF_HEADER)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return "no proof".into();
+        };
+        let (public, sig) = anastro_iroh_transport::proof_parts(proof).unwrap();
+        let public = anastro_pqsig::PqPublic::from_base64(public).unwrap();
+        let sig = anastro_pqsig::decode_signature(sig).unwrap();
+        match public.verify(&binding.message(), &sig) {
+            Ok(()) => public.fingerprint().to_string(),
+            Err(_) => "bad".into(),
+        }
+    }
+    let proved = || Router::new().route("/proof", get(check));
+    let dir = tempdir();
+    let socket = dir.join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let forwarded = tokio::spawn(serve_forwarded(listener, proved()));
+    let server = bind(SecretKey::generate(), &local()).await.unwrap();
+    let addr = direct(&server);
+    let router = serve(
+        server,
+        vec![
+            (NODE_ALPN, Handler::Router(proved())),
+            (API_ALPN, Handler::Forward(socket)),
+        ],
+        None,
+    );
+
+    let key = SecretKey::generate();
+    let fingerprint = anastro_pqsig::PqKey::from_ed25519_seed(&key.to_bytes())
+        .public()
+        .fingerprint()
+        .to_string();
+    let ep = bind(key.clone(), &local()).await.unwrap();
+    for alpn in [NODE_ALPN, API_ALPN] {
+        let plain = Client::connect(&ep, addr.clone(), alpn).await.unwrap();
+        assert_eq!(
+            plain.get("/proof").await.unwrap().body(),
+            "no proof".as_bytes()
+        );
+        let proving = plain.clone().proving(&key).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                proving.get("/proof").await.unwrap().body(),
+                fingerprint.as_bytes()
+            );
+        }
+        // Another connection's binding differs, so its proof won't verify here.
+        let other = Client::connect(&ep, addr.clone(), alpn).await.unwrap();
+        let mut req = anastro_iroh_transport::build(Method::GET, "/proof", None).unwrap();
+        req.headers_mut().insert(
+            anastro_iroh_transport::PROOF_HEADER,
+            anastro_iroh_transport::prove(&key, &anastro_iroh_transport::Binding([0; 32]))
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(other.send(req).await.unwrap().body(), "bad".as_bytes());
+    }
+    router.shutdown().await.unwrap();
+    forwarded.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
 

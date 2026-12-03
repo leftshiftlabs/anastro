@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-pqsig.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes = "1.12.1"

@@ -14,6 +14,7 @@ mod enrolled;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod key_file;
 mod relay;
+mod session;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -52,6 +53,7 @@ pub use hyper::{Method, StatusCode, header};
 pub use iroh::protocol::Router as ProtocolRouter;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature, TransportAddr};
 pub use relay::{Relay, Vouch};
+pub use session::{Binding, PROOF_HEADER, proof_parts, prove};
 
 /// QUIC close code for peers that aren't (or are no longer) enrolled.
 const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
@@ -369,6 +371,7 @@ struct Http {
 impl ProtocolHandler for Http {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = Peer(conn.remote_id());
+        let binding = Binding::of(&conn);
         tracing::debug!(peer = %peer.0.fmt_short(), "iroh connection");
         let revoked = revoked(self.enrolled.clone(), peer.0);
         tokio::pin!(revoked);
@@ -387,7 +390,14 @@ impl ProtocolHandler for Http {
             let stream = tokio::io::join(recv, send);
             match &self.handler {
                 Handler::Router(router) => {
-                    tokio::spawn(serve_http(stream, peer, router.clone()));
+                    tokio::spawn(serve_http_inner(
+                        stream,
+                        Some(peer),
+                        binding,
+                        router.clone(),
+                        None,
+                        None,
+                    ));
                 }
                 Handler::Admitted(router, admission) => {
                     let Some(permit) = admission.permit() else {
@@ -402,6 +412,7 @@ impl ProtocolHandler for Http {
                         serve_http_inner(
                             stream,
                             Some(peer),
+                            binding,
                             router,
                             Some(&admission),
                             Some(permit),
@@ -413,7 +424,7 @@ impl ProtocolHandler for Http {
                 Handler::Forward(socket) => {
                     let socket = socket.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = forward(stream, peer, &socket).await {
+                        if let Err(e) = forward(stream, peer, binding, &socket).await {
                             tracing::warn!(socket = %socket.display(), error = %e, "forwarding iroh stream");
                         }
                     });
@@ -427,7 +438,7 @@ impl ProtocolHandler for Http {
                     }
                     let socket = socket.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = forward(stream, peer, &socket).await {
+                        if let Err(e) = forward(stream, peer, binding, &socket).await {
                             tracing::warn!(socket = %socket.display(), error = %e, "forwarding iroh stream");
                         }
                     });
@@ -444,12 +455,13 @@ pub async fn serve_http<S>(io: S, peer: Peer, router: axum::Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_http_inner(io, Some(peer), router, None, None).await;
+    serve_http_inner(io, Some(peer), None, router, None, None).await;
 }
 
 async fn serve_http_inner<S>(
     io: S,
     peer: Option<Peer>,
+    binding: Option<Binding>,
     router: axum::Router,
     admission: Option<&HttpAdmission>,
     connection: Option<OwnedSemaphorePermit>,
@@ -459,6 +471,9 @@ async fn serve_http_inner<S>(
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         if let Some(peer) = peer {
             req.extensions_mut().insert(peer);
+        }
+        if let Some(binding) = binding {
+            req.extensions_mut().insert(binding);
         }
         router.clone().oneshot(req)
     });
@@ -481,12 +496,21 @@ async fn serve_http_inner<S>(
 }
 
 #[cfg(unix)]
-async fn forward<S>(mut stream: S, peer: Peer, socket: &Path) -> std::io::Result<()>
+async fn forward<S>(
+    mut stream: S,
+    peer: Peer,
+    binding: Option<Binding>,
+    socket: &Path,
+) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut local = UnixStream::connect(socket).await?;
-    local.write_all(format!("{}\n", peer.0).as_bytes()).await?;
+    let line = match binding {
+        Some(b) => format!("{} {}\n", peer.0, b.to_hex()),
+        None => format!("{}\n", peer.0),
+    };
+    local.write_all(line.as_bytes()).await?;
     tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
     Ok(())
 }
@@ -507,7 +531,9 @@ pub async fn serve_forwarded(listener: UnixListener, router: axum::Router) {
         let router = router.clone();
         tokio::spawn(async move {
             match read_peer(&mut stream).await {
-                Ok(peer) => serve_http(stream, peer, router).await,
+                Ok((peer, binding)) => {
+                    serve_http_inner(stream, Some(peer), binding, router, None, None).await
+                }
                 Err(e) => tracing::warn!(error = %e, "forwarded stream without a peer"),
             }
         });
@@ -537,8 +563,11 @@ pub async fn serve_forwarded_admitted(
         let router = router.clone();
         let admission = admission.clone();
         tokio::spawn(async move {
-            let peer = match tokio::time::timeout(admission.header_timeout, read_peer(&mut stream))
-                .await
+            let (peer, binding) = match tokio::time::timeout(
+                admission.header_timeout,
+                read_peer(&mut stream),
+            )
+            .await
             {
                 Ok(Ok(peer)) => peer,
                 Ok(Err(e)) => {
@@ -557,6 +586,7 @@ pub async fn serve_forwarded_admitted(
             serve_http_inner(
                 stream,
                 Some(peer),
+                binding,
                 router,
                 Some(&admission),
                 Some(connection),
@@ -588,7 +618,15 @@ pub async fn serve_tcp_admitted(
         let router = router.clone();
         let admission = admission.clone();
         tokio::spawn(async move {
-            serve_http_inner(stream, None, router, Some(&admission), Some(connection)).await;
+            serve_http_inner(
+                stream,
+                None,
+                None,
+                router,
+                Some(&admission),
+                Some(connection),
+            )
+            .await;
         });
     }
 }
@@ -699,7 +737,7 @@ where
         let check = check.clone();
         tokio::spawn(async move {
             let result = async {
-                let peer = read_peer(&mut stream).await?;
+                let (peer, binding) = read_peer(&mut stream).await?;
                 let head = read_http_head(&mut stream).await?;
                 if !check(&head) {
                     stream
@@ -713,7 +751,7 @@ where
                     prefix: std::io::Cursor::new(head),
                     io: stream,
                 };
-                serve_http_once(io, peer, router).await;
+                serve_http_once(io, peer, binding, router).await;
                 Ok(())
             }
             .await;
@@ -752,7 +790,7 @@ pub async fn serve_forwarded_admitted_checked<F>(
         let check = check.clone();
         tokio::spawn(async move {
             let result = tokio::time::timeout(admission.header_timeout, async {
-                let peer = read_peer(&mut stream).await?;
+                let (peer, binding) = read_peer(&mut stream).await?;
                 anyhow::ensure!((admission.admit_peer)(peer), "objects peer is not admitted");
                 let head = read_http_head(&mut stream).await?;
                 if !check(&head) {
@@ -767,7 +805,8 @@ pub async fn serve_forwarded_admitted_checked<F>(
                     prefix: std::io::Cursor::new(head),
                     io: stream,
                 };
-                serve_http_once_admitted(io, peer, router, &admission, connection).await;
+                serve_http_once_admitted(io, peer, binding, router, &admission, connection)
+                    .await;
                 Ok(())
             })
             .await;
@@ -840,12 +879,15 @@ async fn read_http_head(stream: &mut UnixStream) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-async fn serve_http_once<S>(io: S, peer: Peer, router: axum::Router)
+async fn serve_http_once<S>(io: S, peer: Peer, binding: Option<Binding>, router: axum::Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(peer);
+        if let Some(binding) = binding {
+            req.extensions_mut().insert(binding);
+        }
         router.clone().oneshot(req)
     });
     if let Err(e) = hyper::server::conn::http1::Builder::new()
@@ -861,6 +903,7 @@ where
 async fn serve_http_once_admitted<S>(
     io: S,
     peer: Peer,
+    binding: Option<Binding>,
     router: axum::Router,
     admission: &HttpAdmission,
     connection: OwnedSemaphorePermit,
@@ -869,6 +912,9 @@ async fn serve_http_once_admitted<S>(
 {
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(peer);
+        if let Some(binding) = binding {
+            req.extensions_mut().insert(binding);
+        }
         router.clone().oneshot(req)
     });
     let _connection = connection;
@@ -882,20 +928,28 @@ async fn serve_http_once_admitted<S>(
     }
 }
 
-/// The `<endpoint id>\n` line in front of a forwarded stream. Read a byte at a
-/// time so nothing after it is consumed.
+/// The `<endpoint id>[ <binding>]\n` line in front of a forwarded stream.
+/// Read a byte at a time so nothing after it is consumed.
 #[cfg(unix)]
-async fn read_peer(stream: &mut UnixStream) -> anyhow::Result<Peer> {
-    let mut line = Vec::with_capacity(64);
+async fn read_peer(stream: &mut UnixStream) -> anyhow::Result<(Peer, Option<Binding>)> {
+    let mut line = Vec::with_capacity(160);
     loop {
         let byte = stream.read_u8().await?;
         if byte == b'\n' {
             break;
         }
         line.push(byte);
-        anyhow::ensure!(line.len() <= 128, "peer line too long");
+        anyhow::ensure!(line.len() <= 192, "peer line too long");
     }
-    Ok(Peer(std::str::from_utf8(&line)?.parse()?))
+    let line = std::str::from_utf8(&line)?;
+    let (id, binding) = match line.split_once(' ') {
+        Some((id, b)) => (
+            id,
+            Some(Binding::from_hex(b).context("the forwarded binding")?),
+        ),
+        None => (line, None),
+    };
+    Ok((Peer(id.parse()?), binding))
 }
 
 /// Resolves once `id` is no longer enrolled; never without an enrollment list.
@@ -918,6 +972,8 @@ async fn revoked(enrolled: Option<Enrolled>, id: EndpointId) {
 #[derive(Debug, Clone)]
 pub struct Client {
     conn: Connection,
+    /// Sent with every request: see [`Client::proving`].
+    proof: Option<hyper::header::HeaderValue>,
 }
 
 impl Client {
@@ -931,7 +987,16 @@ impl Client {
             .connect(addr, alpn)
             .await
             .with_context(|| format!("connecting to {}", id.fmt_short()))?;
-        Ok(Self { conn })
+        Ok(Self { conn, proof: None })
+    }
+
+    /// Prove the session with `key`'s ML-DSA-65 half on every request: what a
+    /// cluster that pins `key`'s ML-DSA key requires of operator and deploy
+    /// keys (§4.4). `key` must be the endpoint's own.
+    pub fn proving(mut self, key: &SecretKey) -> anyhow::Result<Self> {
+        let binding = Binding::of(&self.conn).context("exporting the session's keying material")?;
+        self.proof = Some(prove(key, &binding).parse()?);
+        Ok(self)
     }
 
     /// Send a request on a fresh stream and collect the response body.
@@ -952,8 +1017,11 @@ impl Client {
     /// `hyper::upgrade::on`.
     pub async fn send_streaming(
         &self,
-        req: hyper::Request<Full<Bytes>>,
+        mut req: hyper::Request<Full<Bytes>>,
     ) -> anyhow::Result<hyper::Response<Incoming>> {
+        if let Some(proof) = &self.proof {
+            req.headers_mut().insert(PROOF_HEADER, proof.clone());
+        }
         let (send, recv) = self.conn.open_bi().await?;
         send_over(tokio::io::join(recv, send), req).await
     }
@@ -1043,6 +1111,7 @@ mod admission_tests {
                 serve_http_inner(
                     server,
                     None,
+                    None,
                     axum::Router::new().route("/", get(|| async { "ok" })),
                     Some(&admission),
                     Some(permit),
@@ -1126,7 +1195,7 @@ mod admission_tests {
                 }),
             );
             let task = tokio::spawn(async move {
-                serve_http_inner(server, None, app, Some(&admission), Some(permit)).await;
+                serve_http_inner(server, None, None, app, Some(&admission), Some(permit)).await;
             });
             let mut client = client;
             client

@@ -393,9 +393,15 @@ impl Session {
         if let Some(relay) = &node.relay {
             addr = addr.with_relay_url(relay.clone());
         }
-        tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(&self.endpoint, addr, alpn))
-            .await
-            .with_context(|| format!("{}: timed out connecting", node.name))?
+        let client =
+            tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(&self.endpoint, addr, alpn))
+                .await
+                .with_context(|| format!("{}: timed out connecting", node.name))??;
+        // An operator or deploy key proves the session with ML-DSA too (§4.4).
+        if self.as_operator {
+            return client.proving(self.endpoint.secret_key());
+        }
+        Ok(client)
     }
 
     pub fn context(&self) -> &Context {

@@ -611,7 +611,9 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
     let api = Api(app(
         AppState {
             db: Some(pool.into()),
-            operators: Some(anastro_api::follow_operator_keys(path)),
+            operators: Some(anastro_api::follow_operator_keys(path.clone())),
+            // No ML-DSA pins: the Ed25519 key alone is enough.
+            ml_dsa: Some(anastro_api::follow_ml_dsa(path)),
             ..Default::default()
         },
         ServeOptions { ui_dir: None },
@@ -636,6 +638,81 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
     assert_eq!(
         api.get("/v1/hosts", Some(key())).await.0,
         StatusCode::UNAUTHORIZED
+    );
+}
+
+/// An operator key with a pinned ML-DSA key must prove its session with it
+/// too: a proof of this connection's binding, by the pinned key (§4.4).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn pinned_operator_keys_prove_their_sessions_with_ml_dsa(pool: PgPool) {
+    use anastro_iroh_transport::{Binding, PROOF_HEADER, prove};
+    let secret = SecretKey::generate();
+    let operator = secret.public();
+    let pin = anastro_pqsig::PqKey::from_ed25519_seed(&secret.to_bytes())
+        .public()
+        .fingerprint();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let signed = anastro_api_types::SignedConfig {
+        pq: None,
+        config: format!(
+            "[cluster]\nname = \"c\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{operator}\"]\nml_dsa_keys = {{ \"{operator}\" = \"{pin}\" }}\nsignatures = \"hybrid\"\n"
+        ),
+        issued_at: 0,
+        signer: operator.to_string(),
+        signature: String::new(),
+        endpoints: Default::default(),
+        wellknown: None,
+    };
+    std::fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
+    let api = app(
+        AppState {
+            db: Some(pool.into()),
+            operators: Some(anastro_api::follow_operator_keys(path.clone())),
+            ml_dsa: Some(anastro_api::follow_ml_dsa(path)),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    );
+    let binding = Binding([1; 32]);
+    let hosts = |binding: Option<Binding>, proof: Option<String>| {
+        let api = api.clone();
+        async move {
+            let mut req = Request::get("/v1/hosts").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(Peer(operator));
+            if let Some(b) = binding {
+                req.extensions_mut().insert(b);
+            }
+            if let Some(p) = proof {
+                req.headers_mut().insert(PROOF_HEADER, p.parse().unwrap());
+            }
+            api.oneshot(req).await.unwrap().status()
+        }
+    };
+    assert_eq!(hosts(None, None).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        hosts(Some(binding), None).await,
+        StatusCode::UNAUTHORIZED,
+        "the Ed25519 key alone"
+    );
+    assert_eq!(
+        hosts(Some(binding), Some(prove(&secret, &binding))).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hosts(Some(binding), Some(prove(&secret, &Binding([2; 32])))).await,
+        StatusCode::UNAUTHORIZED,
+        "another connection's proof"
+    );
+    assert_eq!(
+        hosts(Some(binding), Some(prove(&SecretKey::generate(), &binding))).await,
+        StatusCode::UNAUTHORIZED,
+        "another key's ML-DSA"
+    );
+    assert_eq!(
+        hosts(None, Some(prove(&secret, &binding))).await,
+        StatusCode::UNAUTHORIZED,
+        "a request with no connection to bind to"
     );
 }
 

@@ -79,6 +79,8 @@ pub struct AppState {
     pub operators: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
     /// Its `cluster.deploy_keys`, admitted to the same operations (§4.4).
     pub deployers: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
+    /// Its ML-DSA pins, which those keys' sessions must prove (§4.4).
+    pub ml_dsa: Option<tokio::sync::watch::Receiver<Arc<anastro_config::MlDsaPins>>>,
     /// The operator's APNs key, for phones' notifications (§15.7); None
     /// without `[push.apns]`.
     pub push: Option<Arc<push::Apns>>,
@@ -100,17 +102,41 @@ pub fn follow_deploy_keys(
     follow_config_keys(path, |c| &c.cluster.deploy_keys)
 }
 
+/// The same for its ML-DSA pins (§4.4), which those keys' sessions prove.
+pub fn follow_ml_dsa(
+    path: PathBuf,
+) -> tokio::sync::watch::Receiver<Arc<anastro_config::MlDsaPins>> {
+    follow_config(path, |c| Arc::new(c.cluster.ml_dsa_pins()))
+}
+
 fn follow_config_keys(
     path: PathBuf,
     which: fn(&anastro_config::Config) -> &Vec<String>,
 ) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
-    let (tx, rx) = tokio::sync::watch::channel(read_config_keys(&path, which).unwrap_or_default());
+    follow_config(path, move |c| {
+        Arc::new(
+            which(c)
+                .iter()
+                .filter(|key| !anastro_config::insecure_operator_key(key))
+                .filter_map(|key| key.parse().ok())
+                .collect(),
+        )
+    })
+}
+
+fn follow_config<T, F>(path: PathBuf, which: F) -> tokio::sync::watch::Receiver<T>
+where
+    T: Default + Send + Sync + 'static,
+    F: Fn(&anastro_config::Config) -> T + Send + 'static,
+{
+    let (tx, rx) =
+        tokio::sync::watch::channel(read_config(&path).map(|c| which(&c)).unwrap_or_default());
     tokio::spawn(async move {
         let mut last = None;
         while !tx.is_closed() {
             let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if stamp != last {
-                match read_config_keys(&path, which) {
+                match read_config(&path).map(|c| which(&c)) {
                     Ok(keys) => {
                         tx.send_replace(keys);
                         last = stamp;
@@ -133,10 +159,7 @@ fn operator_reload_interval() -> std::time::Duration {
     return std::time::Duration::from_secs(2);
 }
 
-fn read_config_keys(
-    path: &std::path::Path,
-    which: fn(&anastro_config::Config) -> &Vec<String>,
-) -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
+fn read_config(path: &std::path::Path) -> anyhow::Result<anastro_config::Config> {
     let signed: anastro_api_types::SignedConfig =
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let config: anastro_config::Config = anastro_config::from_stored(&signed.config)?;
@@ -151,13 +174,7 @@ fn read_config_keys(
                 .join("; ")
         );
     }
-    Ok(Arc::new(
-        which(&config)
-            .iter()
-            .filter(|key| !anastro_config::insecure_operator_key(key))
-            .filter_map(|key| key.parse().ok())
-            .collect(),
-    ))
+    Ok(config)
 }
 
 pub struct ServeOptions {
@@ -179,6 +196,7 @@ pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router 
         operators: Some(state.config.operators()),
         deployers: Some(state.config.deployers()),
         planners: Some(state.config.planners()),
+        ml_dsa: Some(state.config.ml_dsa()),
         settings: Default::default(),
     };
     router
@@ -198,6 +216,7 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
         operators: None,
         deployers: None,
         planners: None,
+        ml_dsa: None,
         settings: Default::default(),
     };
     router
@@ -234,6 +253,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
         operators: state.operators.clone(),
         deployers: state.deployers.clone(),
         planners: None,
+        ml_dsa: state.ml_dsa.clone(),
         settings: state.auth.clone(),
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));

@@ -184,6 +184,14 @@ impl Cluster {
             required: self.signatures == Signatures::Hybrid,
         }
     }
+
+    /// [`Cluster::ml_dsa`], owned.
+    pub fn ml_dsa_pins(&self) -> crate::MlDsaPins {
+        crate::MlDsaPins {
+            keys: self.ml_dsa_keys.clone(),
+            required: self.signatures == Signatures::Hybrid,
+        }
+    }
 }
 
 /// Cloudflare Tunnel (§11.5): a locally managed tunnel whose ingress

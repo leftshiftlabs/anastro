@@ -64,7 +64,11 @@ Nodes only accept configs and OS releases signed by an Ed25519 **operator key** 
   trust anchors before writing the spare slot. Private-key storage and release signing are
   supported on Linux and macOS only (other platforms fail closed).
 - Operator keys are admins of the node API (`--as-operator`) without needing Postgres, and are
-  limited to listing and draining hosts on the cluster API.
+  limited to listing and draining hosts on the cluster API. Since an operator key's public half
+  is published, a key in `cluster.ml_dsa_keys` must also prove each iroh connection with its
+  ML-DSA-65 key: `anastroctl` signs a value only that connection's TLS session has, and nodes
+  refuse the key's requests without it. Under `hybrid` that applies to every operator and deploy
+  key.
 - Project releases are built from a `v*` tag by `.github/workflows/release.yml` and signed with the
   project's db and PCR keys, which only that workflow's `release` environment holds and which run
   only once a maintainer approves. Each asset carries a build provenance attestation

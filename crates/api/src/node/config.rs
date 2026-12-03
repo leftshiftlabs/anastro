@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api_types::{
@@ -38,6 +39,9 @@ pub struct ConfigStore {
     /// for applying within the deploy allowlist, and for reading.
     deployers: watch::Sender<EndpointSet>,
     planners: watch::Sender<EndpointSet>,
+    /// Its `cluster.ml_dsa_keys` and `cluster.signatures`: what operator and
+    /// deploy keys' sessions must prove (§4.4).
+    ml_dsa: watch::Sender<Arc<anastro_config::MlDsaPins>>,
     /// This node's endpoint ID: a config pinned to another is refused.
     endpoint: std::sync::OnceLock<String>,
 }
@@ -119,6 +123,13 @@ impl ConfigStore {
             operators: sets(|c| &c.cluster.operator_keys),
             deployers: sets(|c| &c.cluster.deploy_keys),
             planners: sets(|c| &c.cluster.plan_keys),
+            ml_dsa: watch::channel(Arc::new(
+                active
+                    .as_ref()
+                    .map(|a| a.config.cluster.ml_dsa_pins())
+                    .unwrap_or_default(),
+            ))
+            .0,
             path,
             active: std::sync::Mutex::new(active),
             applying: Mutex::new(()),
@@ -135,6 +146,14 @@ impl ConfigStore {
         self.deployers
             .send_replace(keys(|c| &c.cluster.deploy_keys));
         self.planners.send_replace(keys(|c| &c.cluster.plan_keys));
+        self.ml_dsa.send_replace(Arc::new(
+            cfg.map(|c| c.cluster.ml_dsa_pins()).unwrap_or_default(),
+        ));
+    }
+
+    /// The running config's ML-DSA pins, following every apply (§4.4).
+    pub fn ml_dsa(&self) -> watch::Receiver<Arc<anastro_config::MlDsaPins>> {
+        self.ml_dsa.subscribe()
     }
 
     /// The running config's deploy keys, following every apply (§4.4).

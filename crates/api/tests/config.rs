@@ -259,6 +259,12 @@ async fn a_pinned_key_must_sign_with_ml_dsa_too() {
 
     let (status, body) = put(sign_hybrid(&k1, &k1, next, 10)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Its sessions too: the operator key alone, with no ML-DSA proof, isn't
+    // let in.
+    let (status, body) = call(&n.app, Method::GET, "/v1/config", k1.public(), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.to_string().contains("ML-DSA proof"), "{body}");
     std::fs::remove_file(&n.path).ok();
 }
 

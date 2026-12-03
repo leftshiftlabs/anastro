@@ -95,6 +95,22 @@ impl MlDsaPolicy<'_> {
             .map_err(|_| "the ML-DSA signature doesn't match, or isn't by the pinned key".into())
     }
 }
+
+/// An owned [`MlDsaPolicy`]: what a node follows of its running config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MlDsaPins {
+    pub keys: std::collections::BTreeMap<String, String>,
+    pub required: bool,
+}
+
+impl MlDsaPins {
+    pub fn policy(&self) -> MlDsaPolicy<'_> {
+        MlDsaPolicy {
+            keys: Some(&self.keys),
+            required: self.required,
+        }
+    }
+}
 pub use validate::{Issue, validate, validate_nodes};
 
 #[derive(Debug, thiserror::Error)]

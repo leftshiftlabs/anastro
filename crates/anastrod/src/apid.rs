@@ -453,6 +453,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .node_config
             .clone()
             .map(anastro_api::follow_deploy_keys),
+        ml_dsa: args.node_config.clone().map(anastro_api::follow_ml_dsa),
         // The filesystem is on wherever machined gives apid the lease key.
         workspaces: args.dwfs_lease_key_file.is_some(),
         steer_grace: args.steer_grace,

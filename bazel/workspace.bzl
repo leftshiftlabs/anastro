@@ -517,7 +517,9 @@ CRATES = {
         "bins": {},
         "build_script": None,
         "declared_features": [],
-        "deps": [],
+        "deps": [
+            "//crates/pqsig:anastro_pqsig"
+        ],
         "dev_deps": [],
         "edition": "2024",
         "examples": {},
