@@ -110,13 +110,13 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             );
         }
     }
-    if cfg.cluster.signatures == crate::Signatures::Hybrid {
+    if cfg.cluster.hybrid() {
         for key in signers() {
             if cfg.cluster.ml_dsa().pin(key).is_none() {
                 err(
                     "cluster.ml_dsa_keys",
                     format!(
-                        "{key} has no ML-DSA key, and cluster.signatures is hybrid; add the fingerprint `anastroctl cluster key operator --ml-dsa` prints"
+                        "{key} has no ML-DSA key, and cluster.signatures is hybrid; add the fingerprint `anastroctl cluster key operator --ml-dsa` (or `key deploy --ml-dsa`) prints, or set cluster.signatures = \"ed25519\""
                     ),
                 );
             }

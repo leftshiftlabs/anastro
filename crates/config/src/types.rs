@@ -151,11 +151,12 @@ pub struct Cluster {
     /// take its configs and releases only with both signatures.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ml_dsa_keys: BTreeMap<String, String>,
-    /// `hybrid`: every signature anastro checks needs its ML-DSA-65 half as
-    /// well as its Ed25519 one (§4.4): every operator and deploy key must be
-    /// in `ml_dsa_keys`, and the cluster's own tokens and leases are signed
-    /// both ways. Turn it on once every node runs a release that has it.
-    #[serde(default, skip_serializing_if = "Signatures::is_ed25519")]
+    /// `hybrid` (the default): once `ml_dsa_keys` pins any key, every
+    /// operator and deploy key must be pinned there, and their signatures and
+    /// sessions need the ML-DSA-65 half as well as the Ed25519 one (§4.4). A
+    /// cluster with no pins yet stays Ed25519 until a config adds them.
+    /// `ed25519` lets some keys go unpinned.
+    #[serde(default, skip_serializing_if = "Signatures::is_hybrid")]
     pub signatures: Signatures,
 }
 
@@ -164,15 +165,16 @@ pub struct Cluster {
 #[serde(rename_all = "snake_case")]
 pub enum Signatures {
     /// Ed25519; ML-DSA too for keys in `ml_dsa_keys`.
-    #[default]
     Ed25519,
-    /// Ed25519 and ML-DSA-65, both required.
+    /// Ed25519 and ML-DSA-65, both required of every operator and deploy
+    /// key once any is pinned.
+    #[default]
     Hybrid,
 }
 
 impl Signatures {
-    pub fn is_ed25519(&self) -> bool {
-        *self == Signatures::Ed25519
+    pub fn is_hybrid(&self) -> bool {
+        *self == Signatures::Hybrid
     }
 }
 
@@ -181,15 +183,23 @@ impl Cluster {
     pub fn ml_dsa(&self) -> crate::MlDsaPolicy<'_> {
         crate::MlDsaPolicy {
             keys: Some(&self.ml_dsa_keys),
-            required: self.signatures == Signatures::Hybrid,
+            required: self.hybrid(),
         }
+    }
+
+    /// Whether every operator and deploy key must sign with ML-DSA too:
+    /// `signatures = "hybrid"` and at least one key pinned. Without a pin, a
+    /// cluster from before `ml_dsa_keys` could never apply the config that
+    /// adds them.
+    pub fn hybrid(&self) -> bool {
+        self.signatures == Signatures::Hybrid && !self.ml_dsa_keys.is_empty()
     }
 
     /// [`Cluster::ml_dsa`], owned.
     pub fn ml_dsa_pins(&self) -> crate::MlDsaPins {
         crate::MlDsaPins {
             keys: self.ml_dsa_keys.clone(),
-            required: self.signatures == Signatures::Hybrid,
+            required: self.hybrid(),
         }
     }
 }

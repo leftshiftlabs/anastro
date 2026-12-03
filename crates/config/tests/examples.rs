@@ -76,10 +76,15 @@ fn ml_dsa_keys_pin_signers_and_hybrid_needs_every_one() {
             "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\noperator_keys = [\"{}\"]\ndeploy_keys = [\"{}\"]\n{}[cluster.ml_dsa_keys]\n{pins}",
             op.public(),
             ci.public(),
-            if hybrid { "signatures = \"hybrid\"\n" } else { "" },
+            if hybrid { "" } else { "signatures = \"ed25519\"\n" },
         ))
         .unwrap()
     };
+    // Hybrid by default, but only once a key is pinned: a cluster from before
+    // pins has to be able to add them.
+    let unpinned = cfg("", true);
+    assert!(!unpinned.cluster.hybrid());
+    assert!(validate(&unpinned).is_empty());
     let both = format!(
         "{} = \"{}\"\n{} = \"{}\"\n",
         op.public(),
@@ -89,7 +94,10 @@ fn ml_dsa_keys_pin_signers_and_hybrid_needs_every_one() {
     );
     assert!(validate(&cfg(&both, true)).is_empty());
     let one = format!("{} = \"{}\"\n", op.public(), ml(&op));
-    assert!(validate(&cfg(&one, false)).is_empty(), "pins are optional");
+    assert!(
+        validate(&cfg(&one, false)).is_empty(),
+        "pins are optional under ed25519"
+    );
     let issues = validate(&cfg(&one, true));
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].message.contains(&ci.public().to_string()));

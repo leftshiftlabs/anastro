@@ -656,7 +656,7 @@ async fn pinned_operator_keys_prove_their_sessions_with_ml_dsa(pool: PgPool) {
     let signed = anastro_api_types::SignedConfig {
         pq: None,
         config: format!(
-            "[cluster]\nname = \"c\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{operator}\"]\nml_dsa_keys = {{ \"{operator}\" = \"{pin}\" }}\nsignatures = \"hybrid\"\n"
+            "[cluster]\nname = \"c\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{operator}\"]\nml_dsa_keys = {{ \"{operator}\" = \"{pin}\" }}\n"
         ),
         issued_at: 0,
         signer: operator.to_string(),

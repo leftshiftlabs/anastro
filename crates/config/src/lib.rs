@@ -75,7 +75,7 @@ impl MlDsaPolicy<'_> {
         let Some(pin) = self.pin(signer) else {
             return if self.required {
                 Err(format!(
-                    "{signer} has no ML-DSA key in cluster.ml_dsa_keys, and cluster.signatures is hybrid"
+                    "{signer} has no ML-DSA key in cluster.ml_dsa_keys, and the cluster requires one (cluster.signatures is hybrid)"
                 ))
             } else {
                 Ok(())
