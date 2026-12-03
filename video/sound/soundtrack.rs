@@ -2,39 +2,89 @@
 //! third-party audio, so there is nothing to license, and the same source always gives the
 //! same file. `build.rs` runs this and writes `media/soundtrack.wav`.
 //!
-//! 120 BPM in D minor: Dm, Bb, Gm, A, one chord a bar. A bar of build (drone, ticking hats,
-//! a snare roll and a riser) drops into a braam and an impact. From the cluster on, a
-//! four-on-the-floor kick drives a distorted bass that ducks under it, with claps and hats.
-//! The swarm breaks down while the camera pulls back, builds again, and drops a second time
-//! with a lead. The end card is the last braam. Interface sounds sit on top at the times in
-//! `src/timing.rs`: change a time there and its sound follows on the next build.
+//! 120 BPM in D minor, written to flow rather than hit: a wide pad runs under the whole video
+//! and glides from chord to chord instead of retriggering; a rolling bass and a plucked
+//! arpeggio pump gently under a round kick; everything melodic goes through a ping-pong delay
+//! and one shared hall reverb. The swarm filters down, holds on the dominant and opens into the
+//! second drop with a gliding lead. Interface sounds are soft tones from the key, placed at the
+//! times in `src/timing.rs`: change a time there and its sound follows on the next build.
 use crate::timing::*;
 use std::f32::consts::{PI, TAU};
 
 const SR: usize = 48_000;
+const SRF: f32 = SR as f32;
 
-// Levels.
-const MUSIC: f32 = 1.0;
-const DRUMS: f32 = 1.0;
-const SFX: f32 = 0.8;
+#[derive(Clone, Copy)]
+struct Chord {
+    root: f32,
+    notes: [f32; 4],
+}
 
-/// One chord a bar: the bass root and the chord for braams, stabs and the lead.
-const PROG: [(f32, [f32; 4]); 4] = [
-    (73.42, [146.83, 174.61, 220.00, 293.66]), // Dm
-    (58.27, [116.54, 146.83, 174.61, 233.08]), // Bb
-    (49.00, [98.00, 116.54, 146.83, 196.00]),  // Gm
-    (55.00, [110.00, 138.59, 164.81, 220.00]), // A
-];
-/// The bass line: an octave multiple of the root on each sixteenth (0 rests).
-const RIFF: [f32; 16] = [1.0, 0.0, 1.0, 1.0, 2.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 2.0, 1.0];
-/// The lead after the second drop: chord-tone indexes and octaves on sixteenths.
-const LEAD: [(usize, f32); 16] = [
-    (3, 2.0), (2, 2.0), (1, 2.0), (3, 2.0), (2, 2.0), (1, 2.0), (3, 2.0), (0, 4.0),
-    (3, 2.0), (2, 2.0), (1, 2.0), (3, 2.0), (0, 4.0), (3, 2.0), (2, 2.0), (1, 2.0),
-];
+const DM: Chord = Chord { root: 73.42, notes: [146.83, 174.61, 220.00, 293.66] };
+const BB: Chord = Chord { root: 58.27, notes: [146.83, 174.61, 233.08, 293.66] };
+const FM: Chord = Chord { root: 87.31, notes: [130.81, 174.61, 220.00, 261.63] };
+const CM: Chord = Chord { root: 65.41, notes: [130.81, 164.81, 196.00, 261.63] };
+const GM: Chord = Chord { root: 49.00, notes: [146.83, 196.00, 233.08, 293.66] };
+const AM: Chord = Chord { root: 55.00, notes: [138.59, 164.81, 220.00, 277.18] };
+const CYCLE: [Chord; 4] = [DM, BB, FM, CM];
+
+/// D minor pentatonic, two octaves up, for interface tones.
+const PENTA: [f32; 6] = [587.33, 698.46, 783.99, 880.00, 1046.50, 1174.66];
+
+/// One chord a bar: a dark Gm into Dm for the title's name, the cycle from the cluster on, the
+/// dominant held under the swarm's pull back, the cycle again from its drop, and A resolving
+/// to Dm for the end card.
+fn chord(bar: usize) -> Chord {
+    match bar {
+        0 => GM,
+        1 => DM,
+        2 => CM,
+        3..=12 => CYCLE[(bar - 3) % 4],
+        13 => AM,
+        14..=19 => CYCLE[(bar - 14) % 4],
+        20 => AM,
+        _ => DM,
+    }
+}
+
+fn chord_at(t: f32) -> Chord {
+    chord((t / BAR).floor().max(0.0) as usize)
+}
+
+/// The lead after the swarm's drop, per chord: (frequency, start beat, beats).
+fn melody(c: Chord) -> &'static [(f32, f32, f32)] {
+    const A4: f32 = 440.0;
+    match c.root {
+        r if r == DM.root => &[(A4, 0.0, 1.5), (587.33, 1.5, 0.5), (523.25, 2.0, 1.0), (A4, 3.0, 1.0)],
+        r if r == BB.root => &[(466.16, 0.0, 2.0), (A4, 2.0, 1.0), (349.23, 3.0, 1.0)],
+        r if r == FM.root => &[(A4, 0.0, 1.5), (523.25, 1.5, 0.5), (A4, 2.0, 1.0), (392.0, 3.0, 1.0)],
+        r if r == CM.root => &[(392.0, 0.0, 2.0), (329.63, 2.0, 1.0), (392.0, 3.0, 1.0)],
+        _ => &[(329.63, 0.0, 2.0), (554.37, 2.0, 2.0)],
+    }
+}
+
+/// Smoothly eased keyframes (time, value): holds outside them.
+fn curve(t: f32, keys: &[(f32, f32)]) -> f32 {
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    for w in keys.windows(2) {
+        if t <= w[1].0 {
+            let p = ((t - w[0].0) / (w[1].0 - w[0].0)).clamp(0.0, 1.0);
+            let s = p * p * (3.0 - 2.0 * p);
+            return w[0].1 + (w[1].1 - w[0].1) * s;
+        }
+    }
+    keys[keys.len() - 1].1
+}
 
 fn coef(cutoff: f32) -> f32 {
-    1.0 - (-TAU * cutoff.min(SR as f32 * 0.45) / SR as f32).exp()
+    1.0 - (-TAU * cutoff.clamp(10.0, SRF * 0.45) / SRF).exp()
+}
+
+/// Bars with the groove: the cluster up to the swarm's pull back, and its drop to the end card.
+fn groove(t: f32) -> bool {
+    (t >= CLUSTER_AT && t < SWARM_AT + PULL_AT) || (t >= SWARM_AT + SWARM_DROP_AT && t < END_AT)
 }
 
 struct Mix {
@@ -44,8 +94,8 @@ struct Mix {
 }
 
 impl Mix {
-    fn new(seconds: f32) -> Self {
-        let n = (seconds * SR as f32) as usize;
+    fn new() -> Self {
+        let n = (TOTAL_SECONDS * SRF) as usize;
         Self { left: vec![0.0; n], right: vec![0.0; n], seed: 0x2545_f491 }
     }
 
@@ -59,439 +109,469 @@ impl Mix {
 
     /// Adds `sample(seconds since start)` from `start` for `seconds`. `pan` is -1 (left) to 1.
     fn add(&mut self, start: f32, seconds: f32, pan: f32, mut sample: impl FnMut(&mut Self, f32) -> f32) {
-        let first = (start.max(0.0) * SR as f32) as usize;
-        let count = (seconds * SR as f32) as usize;
         let (l, r) = (((1.0 - pan) * 0.5).sqrt(), ((1.0 + pan) * 0.5).sqrt());
-        for i in 0..count {
-            let Some(at) = first.checked_add(i).filter(|at| *at < self.left.len()) else { break };
-            let s = sample(self, i as f32 / SR as f32);
-            self.left[at] += s * l;
-            self.right[at] += s * r;
-        }
+        self.add2(start, seconds, |m, t| {
+            let s = sample(m, t);
+            (s * l, s * r)
+        });
     }
 
     /// Adds a stereo pair of samples: `sample` returns (left, right).
     fn add2(&mut self, start: f32, seconds: f32, mut sample: impl FnMut(&mut Self, f32) -> (f32, f32)) {
-        let first = (start.max(0.0) * SR as f32) as usize;
-        let count = (seconds * SR as f32) as usize;
+        let first = (start.max(0.0) * SRF) as usize;
+        let count = (seconds * SRF) as usize;
         for i in 0..count {
             let Some(at) = first.checked_add(i).filter(|at| *at < self.left.len()) else { break };
-            let (l, r) = sample(self, i as f32 / SR as f32);
+            let (l, r) = sample(self, i as f32 / SRF);
             self.left[at] += l;
             self.right[at] += r;
         }
     }
 
-    // --- Drums -------------------------------------------------------------------------
+    // --- Drums ---------------------------------------------------------------------------
 
-    /// A hard, short kick: a fast pitch drop, a click, and drive.
-    fn kick(&mut self, start: f32, gain: f32) {
+    /// A round kick: a short pitch drop, almost no click, gently saturated.
+    fn kick(&mut self, at: f32, gain: f32) {
         let mut phase = 0.0_f32;
-        self.add(start, 0.42, 0.0, |m, t| {
-            let f = 42.0 + 190.0 * (-t * 32.0).exp();
-            phase += TAU * f / SR as f32;
-            let click = m.noise() * (-t * 700.0).exp() * 0.6;
-            ((phase.sin() * 2.6).tanh() * (-t * 7.5).exp() + click) * gain * 0.9
+        self.add(at, 0.5, 0.0, |_, t| {
+            phase += TAU * (46.0 + 120.0 * (-t * 26.0).exp()) / SRF;
+            let body = (phase.sin() * 1.4).tanh() * (-t * 5.5).exp();
+            body * (t / 0.002).min(1.0) * gain * 0.8
         });
     }
 
-    /// A clap with a snare body.
-    fn clap(&mut self, start: f32, gain: f32) {
-        let mut last = 0.0_f32;
-        self.add(start, 0.3, 0.0, |m, t| {
+    /// A soft snare: band-limited noise and a little body, left long for the reverb.
+    fn snare(&mut self, at: f32, gain: f32) {
+        let (mut low, mut high) = (0.0_f32, 0.0_f32);
+        self.add(at, 0.45, 0.05, |m, t| {
             let n = m.noise();
-            let bright = n - 0.5 * last;
-            last = n;
-            let bursts = if t < 0.03 { ((t * 100.0 * PI).sin()).abs() } else { 1.0 };
-            let body = (TAU * 185.0 * t).sin() * (-t * 30.0).exp() * 0.5;
-            ((bright * (-t * 16.0).exp() * bursts + body) * 1.4).tanh() * gain * 0.5
+            low += coef(5200.0) * (n - low);
+            high += coef(700.0) * (low - high);
+            let band = low - high;
+            let body = (TAU * 190.0 * t).sin() * (-t * 28.0).exp() * 0.45;
+            (band * (-t * 13.0).exp() + body) * (t / 0.003).min(1.0) * gain * 0.42
         });
     }
 
-    /// A snare hit for rolls: shorter and brighter.
-    fn snare(&mut self, start: f32, gain: f32) {
-        let mut last = 0.0_f32;
-        self.add(start, 0.16, 0.1, |m, t| {
+    fn hat(&mut self, at: f32, gain: f32, decay: f32, pan: f32) {
+        let mut low = 0.0_f32;
+        self.add(at, 0.25, pan, |m, t| {
             let n = m.noise();
-            let bright = n - 0.4 * last;
-            last = n;
-            (bright * (-t * 26.0).exp() + (TAU * 210.0 * t).sin() * (-t * 45.0).exp() * 0.6) * gain * 0.38
+            low += coef(7000.0) * (n - low);
+            (n - low) * (-t * decay).exp() * (t / 0.002).min(1.0) * gain * 0.1
         });
     }
 
-    fn hat(&mut self, start: f32, gain: f32, open: bool, pan: f32) {
-        let mut last = 0.0_f32;
-        let decay = if open { 14.0 } else { 90.0 };
-        self.add(start, if open { 0.3 } else { 0.06 }, pan, |m, t| {
-            let n = m.noise();
-            let high = n - last;
-            last = n;
-            high * (-t * decay).exp() * gain * 0.13
-        });
-    }
+    // --- Music ---------------------------------------------------------------------------
 
-    /// A crash: bright noise with a long tail.
-    fn crash(&mut self, start: f32, gain: f32) {
-        let (mut last_l, mut last_r) = (0.0_f32, 0.0_f32);
-        self.add2(start, 2.2, |m, t| {
-            let (a, b) = (m.noise(), m.noise());
-            let (l, r) = (a - 0.7 * last_l, b - 0.7 * last_r);
-            last_l = a;
-            last_r = b;
-            let env = (-t * 2.4).exp() * gain * 0.2;
-            (l * env, r * env)
-        });
-    }
-
-    // --- Music -------------------------------------------------------------------------
-
-    /// The bass: two detuned saws and a sub through a filter that snaps shut, driven hard.
-    fn bass(&mut self, start: f32, seconds: f32, f: f32, gain: f32, open: f32) {
-        let (mut p1, mut p2, mut low1, mut low2) = (0.0_f32, 0.3_f32, 0.0_f32, 0.0_f32);
-        self.add(start, seconds, 0.0, |_, t| {
-            p1 = (p1 + f * 1.004 / SR as f32).fract();
-            p2 = (p2 + f * 0.996 / SR as f32).fract();
-            let saw = (p1 * 2.0 - 1.0) + (p2 * 2.0 - 1.0);
-            let sub = (TAU * f * t).sin() * 1.2;
-            let cutoff = 180.0 + (500.0 + 2200.0 * open) * (-t * 22.0).exp();
-            let c = coef(cutoff);
-            low1 += c * (saw - low1);
-            low2 += c * (low1 - low2);
-            let env = (t / 0.003).min(1.0) * ((seconds - t) / 0.01).clamp(0.0, 1.0);
-            ((low2 * 2.2 + sub) * 1.6).tanh() * env * gain * 0.42
-        });
-    }
-
-    /// A braam: a wall of detuned, driven saws on a chord whose filter opens on the hit and
-    /// closes slowly, over a sub.
-    fn braam(&mut self, start: f32, seconds: f32, root: f32, chord: [f32; 4], gain: f32) {
-        let mut voices: Vec<(f32, f32, f32)> = Vec::new();
-        for f in [root, root * 2.0].into_iter().chain(chord) {
-            for (d, pan) in [(0.993, -0.7), (1.0, 0.0), (1.007, 0.7)] {
-                voices.push((f * d, 0.0, pan));
+    /// The pad, over the whole video: three detuned saws a voice, gliding to each new chord,
+    /// through a filter and level that follow the arrangement.
+    fn pad(&mut self) {
+        let cut = [
+            (0.0, 220.0), (TITLE_NAME_AT, 1300.0), (CLUSTER_AT, 1700.0), (GIT_AT, 2100.0),
+            (SWARM_AT + PULL_AT, 2100.0), (SWARM_AT + PULL_AT + 0.7, 520.0), (SWARM_AT + SWARM_DROP_AT, 3400.0),
+            (SWARM_AT + SWARM_DROP_AT + BAR, 2500.0), (END_AT, 2500.0), (TOTAL_SECONDS, 450.0),
+        ];
+        let level = [
+            (0.0, 0.0), (1.6, 0.85), (CLUSTER_AT, 0.55), (SWARM_AT + PULL_AT, 0.55),
+            (SWARM_AT + SWARM_DROP_AT - 0.2, 0.9), (SWARM_AT + SWARM_DROP_AT + 0.5, 0.6),
+            (END_AT, 0.6), (END_AT + 1.0, 0.95), (TOTAL_SECONDS, 0.7),
+        ];
+        let spread = [(0.993_f32, -0.8_f32), (1.0, 0.0), (1.007, 0.8)];
+        let mut freq = chord_at(0.0).notes;
+        let mut phase = [[0.0_f32; 3]; 4];
+        for (v, row) in phase.iter_mut().enumerate() {
+            for (k, p) in row.iter_mut().enumerate() {
+                *p = ((v * 3 + k) as f32 * 0.37).fract();
             }
         }
-        let (mut ll1, mut ll2, mut lr1, mut lr2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-        self.add2(start, seconds, |_, t| {
+        let (mut l1, mut l2, mut r1, mut r2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let glide = 1.0 - (-1.0 / (0.12 * SRF)).exp();
+        self.add2(0.0, TOTAL_SECONDS, |_, t| {
+            let target = chord_at(t).notes;
             let (mut l, mut r) = (0.0, 0.0);
-            for (f, phase, pan) in voices.iter_mut() {
-                *phase = (*phase + *f / SR as f32).fract();
-                let s = *phase * 2.0 - 1.0;
-                l += s * (1.0 - *pan) * 0.5;
-                r += s * (1.0 + *pan) * 0.5;
+            for v in 0..4 {
+                freq[v] += (target[v] - freq[v]) * glide;
+                for (k, (detune, pan)) in spread.iter().enumerate() {
+                    let p = &mut phase[v][k];
+                    *p = (*p + freq[v] * detune / SRF).fract();
+                    let s = *p * 2.0 - 1.0;
+                    l += s * (1.0 - pan) * 0.5;
+                    r += s * (1.0 + pan) * 0.5;
+                }
             }
-            let c = coef(120.0 + 2600.0 * (-t * 2.6).exp() * (t / 0.04).min(1.0));
-            ll1 += c * (l - ll1);
-            ll2 += c * (ll1 - ll2);
-            lr1 += c * (r - lr1);
-            lr2 += c * (lr1 - lr2);
-            let sub = (TAU * root * t).sin() * 0.9;
-            let env = (t / 0.01).min(1.0) * ((seconds - t) / 0.6).clamp(0.0, 1.0) * (-t * 0.6).exp();
-            let g = gain * 0.6 * env;
-            (((ll2 * 0.5 + sub) * 1.8).tanh() * g, ((lr2 * 0.5 + sub) * 1.8).tanh() * g)
+            let c = coef(curve(t, &cut));
+            l1 += c * (l - l1);
+            l2 += c * (l1 - l2);
+            r1 += c * (r - r1);
+            r2 += c * (r1 - r2);
+            let g = curve(t, &level) * 0.075;
+            (l2 * g, r2 * g)
         });
     }
 
-    /// A short brassy chord stab.
-    fn stab(&mut self, start: f32, chord: [f32; 4], gain: f32) {
-        let mut phases = [0.0_f32; 4];
-        let mut low = 0.0_f32;
-        self.add(start, 0.3, 0.0, |_, t| {
-            let mut s = 0.0;
-            for (i, f) in chord.iter().enumerate() {
-                phases[i] = (phases[i] + f * 2.0 / SR as f32).fract();
-                s += phases[i] * 2.0 - 1.0;
+    /// A sub that follows the root where the bass isn't playing: under the title, the swarm's
+    /// pull back and the end card.
+    fn sub(&mut self) {
+        let level = [
+            (0.0, 0.0), (TITLE_NAME_AT, 0.55), (CLUSTER_AT - 0.4, 0.45), (CLUSTER_AT, 0.0),
+            (SWARM_AT + PULL_AT, 0.0), (SWARM_AT + PULL_AT + 0.3, 0.5), (SWARM_AT + SWARM_DROP_AT - 0.05, 0.6),
+            (SWARM_AT + SWARM_DROP_AT, 0.0), (END_AT - 0.05, 0.0), (END_AT, 0.6), (TOTAL_SECONDS, 0.0),
+        ];
+        let (mut f, mut phase) = (chord_at(0.0).root, 0.0_f32);
+        let glide = 1.0 - (-1.0 / (0.08 * SRF)).exp();
+        self.add(0.0, TOTAL_SECONDS, 0.0, |_, t| {
+            f += (chord_at(t).root - f) * glide;
+            phase = (phase + f / SRF).fract();
+            let s = (TAU * phase).sin() + 0.2 * (TAU * phase * 2.0).sin();
+            (s * 1.3).tanh() * curve(t, &level) * 0.5
+        });
+    }
+
+    /// A rolling bass eighth: saw and sine, legato, with a soft filter blip on each note.
+    fn bass(&mut self, at: f32, seconds: f32, f: f32, gain: f32) {
+        let (mut p, mut low1, mut low2) = (0.0_f32, 0.0_f32, 0.0_f32);
+        self.add(at, seconds, 0.0, |_, t| {
+            p = (p + f / SRF).fract();
+            let saw = p * 2.0 - 1.0;
+            let c = coef(160.0 + 900.0 * (-t * 14.0).exp());
+            low1 += c * (saw - low1);
+            low2 += c * (low1 - low2);
+            let sine = (TAU * p).sin();
+            let env = (t / 0.006).min(1.0) * ((seconds - t) / 0.02).clamp(0.0, 1.0);
+            ((low2 * 1.4 + sine) * 1.2).tanh() * env * gain * 0.36
+        });
+    }
+
+    /// An arpeggio pluck.
+    fn pluck(&mut self, at: f32, f: f32, gain: f32, bright: f32, pan: f32) {
+        let (mut p, mut q, mut low) = (0.0_f32, 0.25_f32, 0.0_f32);
+        self.add(at, 0.5, pan, |_, t| {
+            p = (p + f / SRF).fract();
+            q = (q + f * 1.006 / SRF).fract();
+            let s = (p * 2.0 - 1.0) + (q * 2.0 - 1.0);
+            low += coef(400.0 + bright * (-t * 16.0).exp()) * (s - low);
+            low * (t / 0.004).min(1.0) * (-t * 7.0).exp() * gain * 0.16
+        });
+    }
+
+    /// The lead: one continuous voice that glides between notes, with a slow vibrato.
+    fn lead(&mut self, from: f32, to: f32) {
+        let mut notes: Vec<(f32, f32, f32)> = Vec::new();
+        let mut bar = (from / BAR).round() as usize;
+        while (bar as f32) * BAR < to - 0.01 {
+            for (f, b, len) in melody(chord(bar)) {
+                notes.push((f * 1.0, bar as f32 * BAR + b * BEAT, len * BEAT));
             }
-            low += coef(300.0 + 4000.0 * (-t * 18.0).exp()) * (s - low);
-            (low * 0.6).tanh() * (-t * 9.0).exp() * gain * 0.4
+            bar += 1;
+        }
+        let (mut f, mut p1, mut p2, mut low) = (notes[0].0, 0.0_f32, 0.5_f32, 0.0_f32);
+        let glide = 1.0 - (-1.0 / (0.045 * SRF)).exp();
+        let mut gate = 0.0_f32;
+        self.add(from, to - from + 0.4, 0.0, |_, t| {
+            let at = from + t;
+            let note = notes.iter().rev().find(|n| n.1 <= at).copied().unwrap_or(notes[0]);
+            let since = at - note.1;
+            let held = at < to && since < note.2 - 0.03;
+            gate += ((if held { 1.0 } else { 0.0 }) - gate) * (1.0 - (-1.0 / (0.03 * SRF)).exp());
+            f += (note.0 - f) * glide;
+            let vib = 1.0 + 0.004 * (TAU * 5.2 * since).sin() * ((since - 0.25) / 0.3).clamp(0.0, 1.0);
+            p1 = (p1 + f * vib / SRF).fract();
+            p2 = (p2 + f * vib * 1.004 / SRF).fract();
+            let s = (p1 * 2.0 - 1.0) * 0.7 + if p2 < 0.5 { 0.3 } else { -0.3 };
+            low += coef(1300.0 + 1400.0 * (-since * 5.0).exp()) * (s - low);
+            low * gate * 0.13
         });
     }
 
-    /// The lead: a bright, plucky saw.
-    fn lead(&mut self, start: f32, f: f32, gain: f32, pan: f32) {
-        let (mut phase, mut low) = (0.0_f32, 0.0_f32);
-        self.add(start, 0.2, pan, |_, t| {
-            phase = (phase + f / SR as f32).fract();
-            let saw = phase * 2.0 - 1.0 + 0.5 * if phase < 0.5 { 1.0 } else { -1.0 };
-            low += coef(900.0 + 5000.0 * (-t * 25.0).exp()) * (saw - low);
-            (low * 1.5).tanh() * (t / 0.002).min(1.0) * (-t * 14.0).exp() * gain * 0.2
+    // --- Interface and transitions -----------------------------------------------------
+
+    /// A soft tone: a sine with a quiet octave, ringing out into the reverb.
+    fn blip(&mut self, at: f32, f: f32, gain: f32, pan: f32) {
+        self.add(at, 0.9, pan, |_, t| {
+            let s = (TAU * f * t).sin() + 0.25 * (TAU * f * 2.0 * t).sin() + 0.08 * (TAU * f * 3.0 * t).sin();
+            s * (t / 0.004).min(1.0) * (-t * 7.0).exp() * gain * 0.16
         });
     }
 
-    /// A held, dark drone that slowly opens.
-    fn drone(&mut self, start: f32, seconds: f32, f: f32, gain: f32) {
-        let (mut phase, mut low) = (0.0_f32, 0.0_f32);
-        self.add(start, seconds, 0.0, |_, t| {
-            phase = (phase + f / SR as f32).fract();
-            let saw = phase * 2.0 - 1.0;
-            low += coef(80.0 + 700.0 * (t / seconds).powi(2)) * (saw - low);
-            // Swells from quiet to full, so the drop after it lands harder.
-            let swell = 0.15 + 0.85 * (t / seconds).powf(1.5);
-            let env = (t / 0.3).min(1.0) * ((seconds - t) / 0.02).clamp(0.0, 1.0) * swell;
-            (low * 2.5).tanh() * env * gain * 0.16
-        });
-    }
-
-    // --- Effects -----------------------------------------------------------------------
-
-    /// Noise and a tone that both climb for `seconds`, ending on the next hit.
-    fn riser(&mut self, at: f32, seconds: f32, gain: f32) {
-        let (mut phase, mut low) = (0.0_f32, 0.0_f32);
-        self.add(at, seconds, 0.0, |m, t| {
-            let p = t / seconds;
-            low += coef(300.0 + 9000.0 * p * p) * (m.noise() - low);
-            phase += TAU * (150.0 + 1400.0 * p * p) / SR as f32;
-            (low * 0.8 + (phase.sin() + 0.4 * (phase * 2.01).sin()) * 0.15) * p * p * gain * SFX * 0.6
-        });
-    }
-
-    /// A sub drop with a hit on top: the downbeat of a drop.
-    fn impact(&mut self, at: f32, gain: f32) {
-        let (mut phase, mut low) = (0.0_f32, 0.0_f32);
-        self.add(at, 2.0, 0.0, |m, t| {
-            let f = 30.0 + 90.0 * (-t * 7.0).exp();
-            phase += TAU * f / SR as f32;
-            low += 0.3 * (m.noise() - low);
-            let thud = (m.noise() - low) * (-t * 18.0).exp() * 0.6;
-            ((phase.sin() * 3.0).tanh() * (-t * 1.8).exp() + thud) * gain * SFX * 0.75
-        });
-    }
-
-    /// A metallic slam for something landing.
-    fn slam(&mut self, at: f32, pitch: f32, gain: f32, pan: f32) {
-        let mut phase = 0.0_f32;
-        self.add(at, 0.35, pan, |m, t| {
-            phase += TAU * pitch * (1.0 + 0.6 * (-t * 30.0).exp()) / SR as f32;
-            let ring = (phase.sin() + 0.5 * (phase * 2.76).sin() + 0.3 * (phase * 5.4).sin()) * (-t * 14.0).exp();
-            let hit = m.noise() * (-t * 60.0).exp();
-            ((ring * 0.7 + hit * 0.6) * 1.5).tanh() * gain * SFX * 0.45
-        });
-    }
-
-    /// A short, bright tick.
-    fn tick(&mut self, at: f32, pitch: f32, gain: f32, pan: f32) {
-        self.add(at, 0.05, pan, |_, t| (TAU * pitch * t).sin() * (-t * 90.0).exp() * gain * SFX * 0.3);
-    }
-
-    /// A key press, a little different each time.
-    fn key(&mut self, at: f32) {
-        let f = 1500.0 + 900.0 * self.noise().abs();
-        let level = 0.6 + 0.4 * self.noise().abs();
-        self.add(at, 0.03, 0.0, |m, t| (m.noise() * 0.5 + (TAU * f * t).sin() * 0.5) * (-t * 420.0).exp() * level * SFX * 0.3);
-    }
-
-    /// Filtered noise that falls away: a reverse of the riser, for the camera pulling back.
-    fn whoosh(&mut self, at: f32, seconds: f32, gain: f32) {
+    /// A key press: a muted click.
+    fn key(&mut self, at: f32, gain: f32) {
+        let f = 2200.0 + 600.0 * self.noise().abs();
+        let level = 0.7 + 0.3 * self.noise().abs();
         let mut low = 0.0_f32;
-        self.add(at, seconds, 0.0, |m, t| {
+        self.add(at, 0.04, 0.0, |m, t| {
+            low += coef(4000.0) * (m.noise() - low);
+            (low * 0.6 + (TAU * f * t).sin() * 0.25) * (-t * 260.0).exp() * level * gain * 0.22
+        });
+    }
+
+    /// Air moving past: band-passed noise that swells and fades, panning `from` to `to`.
+    fn swoosh(&mut self, at: f32, seconds: f32, gain: f32, from: f32, to: f32) {
+        let (mut low, mut high) = (0.0_f32, 0.0_f32);
+        self.add2(at, seconds, |m, t| {
             let p = t / seconds;
-            let env = (p * PI).sin().powi(2);
-            low += coef(400.0 + 5000.0 * (1.0 - p)) * (m.noise() - low);
-            low * env * gain * SFX
+            let n = m.noise();
+            let centre = 500.0 + 3500.0 * (p * PI).sin();
+            low += coef(centre * 1.6) * (n - low);
+            high += coef(centre * 0.6) * (low - high);
+            let s = (low - high) * (p * PI).sin().powi(2) * gain * 0.5;
+            let pan = from + (to - from) * p;
+            (s * ((1.0 - pan) * 0.5).sqrt(), s * ((1.0 + pan) * 0.5).sqrt())
+        });
+    }
+
+    /// A breath into a boundary: noise that opens and swells, ending exactly at `end`.
+    fn swell(&mut self, end: f32, seconds: f32, gain: f32) {
+        let mut low = 0.0_f32;
+        self.add2(end - seconds, seconds, |m, t| {
+            let p = t / seconds;
+            let (a, b) = (m.noise(), m.noise());
+            low += coef(300.0 + 7000.0 * p * p) * ((a + b) * 0.5 - low);
+            let env = p.powf(2.2) * gain * 0.35;
+            (low * env + a * env * 0.04, low * env + b * env * 0.04)
+        });
+    }
+
+    /// The downbeat of a drop: a deep, round sub falling away and a long breath of air.
+    fn boom(&mut self, at: f32, gain: f32) {
+        let (mut phase, mut low) = (0.0_f32, 0.0_f32);
+        self.add2(at, 3.0, |m, t| {
+            phase += TAU * (34.0 + 40.0 * (-t * 6.0).exp()) / SRF;
+            let sub = (phase.sin() * 1.3).tanh() * (-t * 1.6).exp() * (t / 0.004).min(1.0);
+            low += coef(2500.0 * (-t * 1.2).exp() + 300.0) * (m.noise() - low);
+            let air = low * (-t * 1.4).exp() * 0.35;
+            ((sub + air) * gain * 0.6, (sub + air * 0.9) * gain * 0.6)
         });
     }
 }
 
-/// The kick's pump on the music: down hard on each kick, back up over a beat.
-fn duck(kicks: &[f32], t: f32) -> f32 {
+/// A stereo hall: Freeverb's eight combs and four allpasses a side.
+fn reverb(input: &Mix, size: f32, damp: f32) -> (Vec<f32>, Vec<f32>) {
+    const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+    const ALLPASSES: [usize; 4] = [556, 441, 341, 225];
+    let scale = SRF / 44_100.0;
+    let run = |x: &[f32], spread: usize| -> Vec<f32> {
+        let mut combs: Vec<(Vec<f32>, usize, f32)> = COMBS.iter().map(|n| (vec![0.0; ((n + spread) as f32 * scale) as usize], 0, 0.0)).collect();
+        let mut alls: Vec<(Vec<f32>, usize)> = ALLPASSES.iter().map(|n| (vec![0.0; ((n + spread) as f32 * scale) as usize], 0)).collect();
+        let mut out = vec![0.0; x.len()];
+        for (i, s) in x.iter().enumerate() {
+            let input = s * 0.015;
+            let mut acc = 0.0;
+            for (buf, at, store) in combs.iter_mut() {
+                let y = buf[*at];
+                *store = y * (1.0 - damp) + *store * damp;
+                buf[*at] = input + *store * size;
+                *at = (*at + 1) % buf.len();
+                acc += y;
+            }
+            for (buf, at) in alls.iter_mut() {
+                let b = buf[*at];
+                let y = -acc + b;
+                buf[*at] = acc + b * 0.5;
+                *at = (*at + 1) % buf.len();
+                acc = y;
+            }
+            out[i] = acc;
+        }
+        out
+    };
+    let mono: Vec<f32> = input.left.iter().zip(&input.right).map(|(l, r)| (l + r) * 0.5).collect();
+    (run(&input.left.iter().zip(&mono).map(|(l, m)| l * 0.7 + m * 0.3).collect::<Vec<_>>(), 0), run(&input.right.iter().zip(&mono).map(|(r, m)| r * 0.7 + m * 0.3).collect::<Vec<_>>(), 23))
+}
+
+/// A ping-pong delay a dotted eighth long, darkening as it repeats.
+fn ping_pong(bus: &mut Mix, feedback: f32, wet: f32) {
+    let d = (BEAT * 0.75 * SRF) as usize;
+    let (mut lo_l, mut lo_r) = (0.0_f32, 0.0_f32);
+    let n = bus.left.len();
+    let mut dl = vec![0.0_f32; n];
+    let mut dr = vec![0.0_f32; n];
+    for i in 0..n {
+        let (from_l, from_r) = if i >= d { (dl[i - d], dr[i - d]) } else { (0.0, 0.0) };
+        lo_l += coef(3000.0) * (from_r - lo_l);
+        lo_r += coef(3000.0) * (from_l - lo_r);
+        let mono = (bus.left[i] + bus.right[i]) * 0.5;
+        dl[i] = mono + lo_l * feedback;
+        dr[i] = lo_r * feedback;
+    }
+    for i in 0..n {
+        bus.left[i] += dl[i] * wet;
+        bus.right[i] += dr[i] * wet;
+    }
+}
+
+/// The kick's pump on the music: a gentle dip that recovers over most of a beat.
+fn pump(kicks: &[f32], t: f32, depth: f32) -> f32 {
     let since = kicks.iter().rev().find(|k| **k <= t).map(|k| t - k).unwrap_or(10.0);
-    1.0 - 0.75 * (-since * 9.0).exp()
+    let p = (since / (BEAT * 0.8)).clamp(0.0, 1.0);
+    1.0 - depth * (1.0 - p * p * (3.0 - 2.0 * p))
 }
 
-fn chord(bar: usize) -> (f32, [f32; 4]) {
-    PROG[bar % 4]
-}
+fn score(pad: &mut Mix, bass: &mut Mix, keys: &mut Mix, drums: &mut Mix, snares: &mut Mix, kicks: &mut Vec<f32>) {
+    pad.pad();
+    bass.sub();
 
-fn bar_of(at: f32) -> usize {
-    (at / BAR).round() as usize
-}
-
-/// Bars with the full groove: the cluster through git, the swarm after its drop, anywhere.
-fn groove(start: f32) -> bool {
-    (start >= CLUSTER_AT && start < SWARM_AT) || (start >= SWARM_AT + SWARM_DROP_AT && start < END_AT)
-}
-
-fn score(music: &mut Mix, drums: &mut Mix, kicks: &mut Vec<f32>) {
-    let bars = (TOTAL_SECONDS / BAR).round() as usize;
     let s16 = BEAT / 4.0;
-
-    // The build: a drone, hats ticking faster, a snare roll into the drop.
-    music.drone(0.0, TITLE_DROP_AT, 36.71, MUSIC);
-    for i in 0..8 {
-        drums.hat(i as f32 * BEAT / 2.0, DRUMS * 0.7, false, 0.3);
-    }
-    for i in 0..8 {
-        drums.snare(BEAT * 2.0 + i as f32 * s16, DRUMS * (0.25 + 0.09 * i as f32));
-    }
+    let bars = (TOTAL_SECONDS / BAR).round() as usize;
+    let arp_level = [
+        (TITLE_LINE_AT, 0.0), (CLUSTER_AT, 0.4), (GIT_AT, 0.55), (SWARM_AT + PULL_AT, 0.55),
+        (SWARM_AT + PULL_AT + 0.5, 0.2), (SWARM_AT + SWARM_DROP_AT - 0.1, 0.45), (SWARM_AT + SWARM_DROP_AT, 0.6),
+        (ANYWHERE_AT, 0.5), (END_AT, 0.35), (END_AT + BAR, 0.0),
+    ];
+    let arp_bright = [(TITLE_LINE_AT, 600.0), (GIT_AT, 2400.0), (SWARM_AT + PULL_AT, 2400.0), (SWARM_AT + PULL_AT + 0.6, 500.0), (SWARM_AT + SWARM_DROP_AT, 4200.0), (END_AT, 2000.0)];
+    const ARP: [usize; 16] = [0, 1, 2, 3, 2, 1, 2, 3, 0, 2, 1, 3, 2, 3, 1, 2];
 
     for bar in 0..bars {
         let start = bar as f32 * BAR;
-        let (root, notes) = chord(bar);
-        // The title's drop bar: a braam with the kick on one, half time.
-        if start == TITLE_AT + TITLE_DROP_AT {
-            kicks.push(start);
-            drums.kick(start, DRUMS);
-            drums.clap(start + BEAT * 2.0, DRUMS * 0.8);
-            for i in 0..4 {
-                drums.hat(start + i as f32 * BEAT + BEAT / 2.0, DRUMS * 0.6, false, 0.3);
+        let c = chord(bar);
+        for (i, idx) in ARP.iter().enumerate() {
+            let at = start + i as f32 * s16;
+            let g = curve(at, &arp_level);
+            if g > 0.01 {
+                let oct = if i % 8 == 3 { 4.0 } else { 2.0 };
+                keys.pluck(at, c.notes[*idx] * oct, g, curve(at, &arp_bright), if i % 2 == 0 { -0.25 } else { 0.25 });
             }
-            for i in 0..4 {
-                drums.snare(start + BEAT * 3.0 + i as f32 * s16, DRUMS * (0.4 + 0.12 * i as f32));
-            }
-            continue;
         }
         if !groove(start) {
             continue;
         }
-        let lead = start >= SWARM_AT + SWARM_DROP_AT && start < ANYWHERE_AT;
-        for (i, mult) in RIFF.iter().enumerate() {
-            if *mult > 0.0 {
-                let open = if lead { 1.0 } else { 0.4 + 0.15 * (i % 4) as f32 };
-                music.bass(start + i as f32 * s16, s16 * 0.9, root * mult, MUSIC, open);
-            }
+        const ROLL: [f32; 8] = [1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0, 1.0];
+        for (i, mult) in ROLL.iter().enumerate() {
+            bass.bass(start + i as f32 * BEAT / 2.0, BEAT / 2.0 - 0.01, c.root * mult, 1.0);
         }
         for beat in 0..4 {
             let at = start + beat as f32 * BEAT;
             kicks.push(at);
-            drums.kick(at, DRUMS);
-            if beat % 2 == 1 {
-                drums.clap(at, DRUMS);
+            drums.kick(at, 1.0);
+            if beat % 2 == 1 && start >= CLUSTER_AT + BAR {
+                snares.snare(at, 1.0);
             }
-            drums.hat(at + BEAT / 2.0, DRUMS, true, 0.3);
-            for k in [1, 3] {
-                drums.hat(at + k as f32 * s16, DRUMS * 0.55, false, -0.3);
-            }
-        }
-        if lead {
-            for (i, (tone, oct)) in LEAD.iter().enumerate() {
-                let pan = if i % 2 == 0 { -0.4 } else { 0.4 };
-                music.lead(start + i as f32 * s16, notes[*tone] * oct, MUSIC, pan);
-            }
-        }
-        // A fill into the next scene.
-        let next = start + BAR;
-        if [GIT_AT, SWARM_AT, ANYWHERE_AT, END_AT].contains(&next) {
-            for i in 0..4 {
-                drums.snare(start + BEAT * 3.0 + i as f32 * s16, DRUMS * (0.5 + 0.12 * i as f32));
+            drums.hat(at + BEAT / 2.0, 0.8, 30.0, 0.3);
+            if start >= GIT_AT {
+                for k in [1, 3] {
+                    drums.hat(at + k as f32 * s16, 0.35, 70.0, -0.35);
+                }
             }
         }
     }
 
-    // The swarm's breakdown: a sustained, opening bass and a snare roll that speeds up into
-    // the second drop.
-    let bd = SWARM_AT;
-    let (root, _) = chord(bar_of(bd));
-    music.drone(bd, SWARM_DROP_AT, root, MUSIC);
-    let mut at = bd;
-    let mut step = BEAT;
-    while at < bd + SWARM_DROP_AT - 0.01 {
-        let p = (at - bd) / SWARM_DROP_AT;
-        drums.snare(at, DRUMS * (0.25 + 0.75 * p));
-        if at >= bd + BAR * 1.0 {
-            step = BEAT / 4.0;
-        } else if at >= bd + BAR * 0.5 {
-            step = BEAT / 2.0;
-        }
-        if at >= bd + BAR * 1.75 {
-            step = BEAT / 8.0;
-        }
-        at += step;
+    // A roll in the last bar of the pull back, soft and wet, building into the drop.
+    let roll_from = SWARM_AT + SWARM_DROP_AT - BAR;
+    let mut at = roll_from;
+    while at < SWARM_AT + SWARM_DROP_AT - 0.01 {
+        let p = (at - roll_from) / BAR;
+        snares.snare(at, 0.15 + 0.55 * p * p);
+        at += if p < 0.5 { BEAT / 2.0 } else { s16 };
     }
 
-    // Braams on the drops.
-    for hit in DROPS {
-        let (root, notes) = chord(bar_of(hit));
-        let seconds = if hit == END_AT { END_SECONDS } else { BAR * 1.5 };
-        music.braam(hit, seconds, root / 2.0, notes, MUSIC);
-        drums.crash(hit, DRUMS);
-    }
+    keys.lead(SWARM_AT + SWARM_DROP_AT, END_AT);
 }
 
-fn effects(m: &mut Mix) {
-    // Risers into the drops and into every cut.
-    m.riser(TITLE_DROP_AT - BAR, BAR, 1.0);
-    m.riser(SWARM_AT + SPREAD_AT, SWARM_DROP_AT - SPREAD_AT, 1.1);
-    m.riser(END_AT - BAR, BAR, 0.9);
-    for at in [CLUSTER_AT, GIT_AT, SWARM_AT, ANYWHERE_AT] {
-        m.riser(at - BEAT, BEAT, 0.5);
+fn effects(ui: &mut Mix, fx: &mut Mix) {
+    // A breath into each boundary, and a boom on the drops and the end card.
+    for at in [CLUSTER_AT, GIT_AT, SWARM_AT, ANYWHERE_AT, END_AT] {
+        fx.swell(at, BEAT * 1.5, 0.5);
     }
-    for hit in DROPS {
-        m.impact(hit, 1.0);
-    }
-    for at in [CLUSTER_AT, GIT_AT, SWARM_AT, ANYWHERE_AT] {
-        m.impact(at, 0.45);
+    fx.swell(SWARM_AT + SWARM_DROP_AT, BAR, 1.0);
+    fx.swell(TITLE_AT + TITLE_NAME_AT, BAR * 0.75, 0.6);
+    for at in DROPS.into_iter().chain([END_AT]) {
+        fx.boom(at, 1.0);
     }
 
-    // Cluster: each node slams in, then the agents tick in, rising.
+    // Cluster: a rising tone as each node joins, then a shimmer as agents start.
     for (i, at) in NODE_AT.iter().enumerate() {
-        m.slam(CLUSTER_AT + at, 140.0 + 18.0 * i as f32, 1.0, -0.4 + 0.2 * i as f32);
+        ui.blip(CLUSTER_AT + at, PENTA[i], 1.0, -0.5 + 0.25 * i as f32);
     }
-    for slot in 0..AGENT_SLOTS {
-        for node in 0..NODES {
-            let i = slot * NODES + node;
-            m.tick(CLUSTER_AT + AGENTS_AT + i as f32 * AGENT_EVERY, 900.0 + 14.0 * i as f32, 0.35, -0.5 + 0.25 * node as f32);
-        }
+    for i in (0..AGENT_SLOTS * NODES).step_by(3) {
+        let f = PENTA[(i * 7) % PENTA.len()] * 2.0;
+        ui.blip(CLUSTER_AT + AGENTS_AT + i as f32 * AGENT_EVERY, f, 0.18, -0.6 + 1.2 * ((i * 37) % 11) as f32 / 10.0);
     }
 
-    // Git: lines land, the change, the command, and each node applying.
-    for i in 0..11 {
-        m.key(GIT_AT + CONFIG_AT + i as f32 * CONFIG_LINE_EVERY);
+    // Git: the diff landing, `cluster apply` typed, and each node applying it.
+    for i in 0..DIFF_LINES {
+        ui.key(GIT_AT + DIFF_AT + i as f32 * DIFF_LINE_EVERY, 0.6);
     }
-    m.slam(GIT_AT + CONFIG_FLIP_AT, 330.0, 0.8, 0.0);
     let n = APPLY_CMD.chars().count();
     for i in 0..n {
-        m.key(GIT_AT + APPLY_TYPE_AT + i as f32 / APPLY_CPS);
+        ui.key(GIT_AT + APPLY_TYPE_AT + i as f32 / TYPE_CPS, 1.0);
     }
-    m.key(GIT_AT + APPLY_TYPE_AT + n as f32 / APPLY_CPS + 0.1);
-    for at in APPLIED_AT {
-        let (_, notes) = chord(bar_of(GIT_AT + at - BAR / 2.0));
-        m.stab(GIT_AT + at, notes, SFX);
+    ui.key(GIT_AT + PLAN_AT - 0.25, 1.3);
+    ui.blip(GIT_AT + PLAN_AT, PENTA[0], 0.5, 0.0);
+    for (i, at) in APPLIED_AT.iter().enumerate() {
+        ui.blip(GIT_AT + at, PENTA[i * 2], 0.9, -0.4 + 0.4 * i as f32);
     }
 
-    // Swarm: the seed, its sub-agents, and the camera pulling back.
-    m.slam(SWARM_AT + SEED_AT, 220.0, 0.9, 0.0);
+    // Swarm: the prompt sent, its sub-agents starting, the camera pulling back, the callout.
+    ui.blip(SWARM_AT + PROMPT_AT, PENTA[3], 0.7, 0.0);
     for (i, at) in SUB_AT.iter().enumerate() {
-        m.tick(SWARM_AT + at, 1200.0 + 150.0 * i as f32, 0.8, -0.3 + 0.2 * i as f32);
+        ui.blip(SWARM_AT + at, PENTA[1 + i], 0.8, -0.45 + 0.3 * i as f32);
     }
-    m.whoosh(SWARM_AT + SPREAD_AT - 0.2, SWARM_DROP_AT - SPREAD_AT + 0.2, 0.25);
-    m.slam(SWARM_AT + CALLOUT_AT, 440.0, 0.6, 0.3);
+    fx.swoosh(SWARM_AT + PULL_AT, SWARM_DROP_AT - PULL_AT, 0.7, 0.4, -0.4);
+    ui.blip(SWARM_AT + CALLOUT_AT, PENTA[5], 0.7, 0.3);
 
-    // Anywhere: each device and platform lands.
+    // Anywhere: each device drifts in, a notification, and the approval.
     for (i, at) in DEVICE_AT.iter().enumerate() {
-        m.slam(ANYWHERE_AT + at, 160.0 + 30.0 * i as f32, 1.0, -0.3 + 0.3 * i as f32);
+        let pan = [-0.6, 0.6, 0.0][i];
+        fx.swoosh(ANYWHERE_AT + at - 0.3, 1.1, 0.45, pan * 1.4, pan);
     }
-    for i in 0..PLATFORMS {
-        m.tick(ANYWHERE_AT + PLATFORM_AT + i as f32 * PLATFORM_EVERY, 880.0 + 110.0 * i as f32, 0.7, -0.5 + i as f32 / PLATFORMS as f32);
-    }
+    ui.blip(ANYWHERE_AT + NOTIFY_AT, PENTA[3], 0.9, 0.35);
+    ui.blip(ANYWHERE_AT + NOTIFY_AT + 0.14, PENTA[5], 0.8, 0.35);
+    ui.key(ANYWHERE_AT + APPROVE_AT, 1.4);
+    ui.blip(ANYWHERE_AT + APPROVE_AT + 0.05, PENTA[0], 0.8, 0.0);
+    ui.blip(ANYWHERE_AT + APPROVE_AT + 0.17, PENTA[3], 0.8, 0.0);
 }
 
 /// The whole soundtrack as a 16-bit stereo WAV file.
 pub fn wav() -> Vec<u8> {
-    let mut music = Mix::new(TOTAL_SECONDS);
-    let mut drums = Mix::new(TOTAL_SECONDS);
-    let mut sfx = Mix::new(TOTAL_SECONDS);
+    let (mut pad, mut bass, mut keys, mut drums, mut snares, mut ui, mut fx) = (Mix::new(), Mix::new(), Mix::new(), Mix::new(), Mix::new(), Mix::new(), Mix::new());
     let mut kicks = Vec::new();
-    score(&mut music, &mut drums, &mut kicks);
-    effects(&mut sfx);
+    score(&mut pad, &mut bass, &mut keys, &mut drums, &mut snares, &mut kicks);
+    effects(&mut ui, &mut fx);
     kicks.sort_by(|a, b| a.total_cmp(b));
+    ping_pong(&mut keys, 0.42, 0.45);
 
-    // Mix with the music ducking under the kick, then glue it with a soft clipper.
-    let n = music.left.len();
+    // One hall for everything melodic, the snare, the interface and the transitions.
+    let n = pad.left.len();
+    let mut send = Mix::new();
+    for i in 0..n {
+        send.left[i] = pad.left[i] * 0.5 + keys.left[i] * 0.6 + snares.left[i] * 0.7 + ui.left[i] * 0.9 + fx.left[i] * 0.5;
+        send.right[i] = pad.right[i] * 0.5 + keys.right[i] * 0.6 + snares.right[i] * 0.7 + ui.right[i] * 0.9 + fx.right[i] * 0.5;
+    }
+    let (wet_l, wet_r) = reverb(&send, 0.88, 0.35);
+
     let mut left = vec![0.0_f32; n];
     let mut right = vec![0.0_f32; n];
     for i in 0..n {
-        let g = duck(&kicks, i as f32 / SR as f32);
-        left[i] = music.left[i] * g + drums.left[i] + sfx.left[i];
-        right[i] = music.right[i] * g + drums.right[i] + sfx.right[i];
+        let t = i as f32 / SRF;
+        let g = pump(&kicks, t, 0.45);
+        let wet = 0.9 * pump(&kicks, t, 0.25);
+        left[i] = (pad.left[i] + keys.left[i]) * g + bass.left[i] * pump(&kicks, t, 0.6) + drums.left[i] + snares.left[i] + ui.left[i] + fx.left[i] + wet_l[i] * wet;
+        right[i] = (pad.right[i] + keys.right[i]) * g + bass.right[i] * pump(&kicks, t, 0.6) + drums.right[i] + snares.right[i] + ui.right[i] + fx.right[i] + wet_r[i] * wet;
     }
-    let fade_out = (1.0 * SR as f32) as usize;
+
+    // Glue: a slow compressor on the sum, then a gentle soft clip to a -1 dB ceiling.
+    let (attack, release) = (1.0 - (-1.0 / (0.01 * SRF)).exp(), 1.0 - (-1.0 / (0.25 * SRF)).exp());
+    let mut env = 0.0_f32;
+    let rms = (left.iter().chain(&right).map(|s| s * s).sum::<f32>() / (2 * n) as f32).sqrt().max(1e-6);
+    let threshold = rms * 2.0;
+    for i in 0..n {
+        let level = left[i].abs().max(right[i].abs());
+        env += (level - env) * if level > env { attack } else { release };
+        let over = (env / threshold).max(1.0);
+        let gain = over.powf(1.0 / 2.0 - 1.0);
+        left[i] *= gain;
+        right[i] *= gain;
+    }
     let peak = left.iter().chain(&right).fold(0.0_f32, |p, s| p.max(s.abs())).max(1e-6);
-    let drive = 2.2 / peak;
+    let drive = 1.1 / peak;
+    let fade_in = (0.05 * SRF) as usize;
+    let fade_out = (END_FADE * SRF) as usize;
+    let ceiling = 10f32.powf(-1.0 / 20.0);
     let mut data = Vec::with_capacity(n * 4);
     for i in 0..n {
-        let edge = ((n - i) as f32 / fade_out as f32).min(1.0);
+        let edge = ((n - i) as f32 / fade_out as f32).min(1.0).powi(2) * (i as f32 / fade_in as f32).min(1.0);
         for s in [left[i], right[i]] {
-            let limited = (s * drive).tanh() / 2.2_f32.tanh() * 0.75 * edge;
+            let limited = (s * drive).tanh() / 1.1_f32.tanh() * ceiling * edge;
             data.extend_from_slice(&((limited * i16::MAX as f32) as i16).to_le_bytes());
         }
     }

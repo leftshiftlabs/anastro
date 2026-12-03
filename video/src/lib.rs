@@ -1,12 +1,14 @@
-//! A 40-second overview of Anastro, drawn with fframes: 1920x1080 at 60 fps with an original
-//! soundtrack. Nothing is a screen recording; the scenes are drawn in the landing page's
-//! kelp-forest look.
+//! A 48-second overview of Anastro, drawn with fframes: 1920x1080 at 60 fps with an original
+//! soundtrack. Nothing is a screen recording: the app is redrawn from web/src in its dark
+//! theme, over a pixel kelp forest in the landing page's palette.
 use fframes::{EncoderOptions, RenderOptions, Svgr, Video, cli, include_media_dir};
 use fframes_skia_renderer::{SkiaFFramesRenderer, SkiaPipelineConcurrencyPolicy, SkiaPipelineConfig, metal::SkiaMetalCtx};
 use std::process::ExitCode;
 
+pub mod pixel;
 pub mod scenes;
 pub mod timing;
+pub mod ui;
 
 pub use scenes::Overview;
 
@@ -74,9 +76,18 @@ pub fn spring(t: f32, start: f32) -> f32 {
     1.0 - (-zeta * w0 * t).exp() * ((wd * t).cos() + zeta * w0 / wd * (wd * t).sin())
 }
 
-/// In over the first 0.35 s of a scene, out over its last 0.35 s.
-pub fn fade_edges(t: f32, seconds: f32) -> f32 {
-    ease_out(span(t, 0.0, 0.35)) * (1.0 - ease_in_out(span(t, seconds - 0.35, 0.35)))
+/// Keyframes (time, value), eased between neighbours with smoothstep; holds outside them.
+pub fn curve(t: f32, keys: &[(f32, f32)]) -> f32 {
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    for w in keys.windows(2) {
+        if t <= w[1].0 {
+            let p = span(t, w[0].0, w[1].0 - w[0].0);
+            return lerp(w[0].1, w[1].1, p * p * (3.0 - 2.0 * p));
+        }
+    }
+    keys[keys.len() - 1].1
 }
 
 /// Eased keyframes: holds before the first and after the last, eases between neighbours.
@@ -218,6 +229,14 @@ pub fn defs() -> Svgr<'static> {
             <filter id="blur" x="-50%" y="-50%" width="200%" height="200%">
                 <feGaussianBlur stdDeviation="10" />
             </filter>
+            <radialGradient id="vignette" cx="0.5" cy="0.5" r="0.75">
+                <stop offset="0.5" stop-color="#000" stop-opacity="0" />
+                <stop offset="1" stop-color="#000" stop-opacity="0.6" />
+            </radialGradient>
+            <radialGradient id="shade" cx="0.5" cy="0.5" r="0.5">
+                <stop offset="0" stop-color={KELP_0} stop-opacity="0.75" />
+                <stop offset="1" stop-color={KELP_0} stop-opacity="0" />
+            </radialGradient>
         </defs>
     )
 }
@@ -273,33 +292,58 @@ pub fn spinner(cx: f32, cy: f32, r: f32, t: f32, color: &'static str) -> Svgr<'s
     </g>)
 }
 
-/// The left column every feature scene has: the section mark, a light display headline and
-/// a muted paragraph. `a` fades and lifts it in.
-pub fn feature_text(a: f32, n: usize, tag: &'static str, headline: &[&'static str], sub: &'static str) -> Svgr<'static> {
-    let of = 4;
-    if a <= 0.0 {
+/// The left column every feature scene has, `lt` seconds into its scene: the section mark, a
+/// light display headline whose lines rise out of their own masks one after another, a muted
+/// paragraph, and the command behind it.
+pub fn feature_text(lt: f32, top: f32, n: usize, tag: &'static str, headline: &[&'static str], sub: &'static str, cmd: Option<(&'static str, &'static str)>) -> Svgr<'static> {
+    if lt < -0.5 {
         return Svgr::empty();
     }
     let x = 120.0;
-    let top = 330.0;
-    let lift = (1.0 - a) * 40.0;
+    let size = 70.0;
+    let lh = 78.0;
+    let mark_a = ease_out(span(lt, -0.4, 0.6));
     let lines: Vec<Svgr> = headline
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            fframes::svgr!(<text x={x} y={top + 70.0 + i as f32 * 74.0} font-family={SANS} font-weight="300" font-size="70" letter-spacing="-2.4" fill={INK}>{*line}</text>)
+            let base = top + 72.0 + i as f32 * lh;
+            let p = ease_out(span(lt, -0.25 + i as f32 * 0.14, 1.0));
+            let id = format!("hl-{n}-{i}");
+            fframes::svgr!(<g>
+                <clipPath id={id.clone()}><rect x={x - 10.0} y={base - size} width="1000" height={size + 22.0} /></clipPath>
+                <g clip-path={format!("url(#{id})")}>
+                    <text x={x} y={base + (1.0 - p) * (size + 24.0)} font-family={SANS} font-weight="300" font-size={size} letter-spacing="-2.4" fill={INK}>{*line}</text>
+                </g>
+            </g>)
         })
         .collect();
-    let sub_top = top + 70.0 + (headline.len() as f32 - 1.0) * 74.0 + 64.0;
-    let sub_lines: Vec<Svgr> = wrap(sub, 26.0, 400, 560.0)
+    let sub_top = top + 72.0 + (headline.len() as f32 - 1.0) * lh + 64.0;
+    let sub_a = ease_out(span(lt, 0.2, 0.9));
+    let sub_lines = wrap(sub, 26.0, 400, 560.0);
+    let sub_n = sub_lines.len();
+    let sub_els: Vec<Svgr> = sub_lines
         .into_iter()
         .enumerate()
         .map(|(i, line)| fframes::svgr!(<text x={x} y={sub_top + i as f32 * 39.0} font-family={SANS} font-size="26" fill={MUTED}>{line}</text>))
         .collect();
-    fframes::svgr!(<g opacity={a} transform={format!("translate(0 {lift})")}>
-        {section_mark(x, top - 20.0, n, of, tag)}
+    let cmd_el = match cmd {
+        Some((command, result)) => {
+            let a = ease_out(span(lt, 0.55, 0.8));
+            let y = sub_top + sub_n as f32 * 39.0 + 34.0;
+            let w = mw(command, 19.0);
+            fframes::svgr!(<g opacity={a} transform={format!("translate({} 0)", (1.0 - a) * -16.0)}>
+                <text x={x} y={y} font-family={MONO} font-size="19" fill={MUTED}>{command}</text>
+                <text x={x + w + 16.0} y={y} font-family={MONO} font-size="19" fill={AGENT}>{format!("→ {result}")}</text>
+            </g>)
+        }
+        None => Svgr::empty(),
+    };
+    fframes::svgr!(<g>
+        <g opacity={mark_a}>{section_mark(x, top - 20.0, n, 4, tag)}</g>
         {lines}
-        {sub_lines}
+        <g opacity={sub_a} transform={format!("translate(0 {})", (1.0 - sub_a) * 18.0)}>{sub_els}</g>
+        {cmd_el}
     </g>)
 }
 
