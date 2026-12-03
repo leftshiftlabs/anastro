@@ -41,7 +41,7 @@ fn secrets(dir: &Path) {
 }
 
 fn tempdir() -> std::path::PathBuf {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = std::env::temp_dir().join(format!("objstore-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -226,7 +226,7 @@ async fn serve(app: axum::Router) -> String {
 async fn garage_page_store_uses_one_bounded_request_per_page() {
     type ListQueries = Arc<Mutex<Vec<HashMap<String, String>>>>;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let queries: ListQueries = Arc::new(Mutex::new(Vec::new()));
     let api = serve(
         axum::Router::new()

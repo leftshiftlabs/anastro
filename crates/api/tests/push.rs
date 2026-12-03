@@ -97,7 +97,7 @@ async fn fake_apns(key: VerifyingKey) -> (String, Log) {
 }
 
 async fn apns() -> (Arc<Apns>, Log, VerifyingKey) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let key = SigningKey::generate();
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let verifying = *key.verifying_key();

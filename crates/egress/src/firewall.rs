@@ -151,7 +151,7 @@ enum Refusal {
 impl Firewall {
     pub fn new(args: &Args) -> anyhow::Result<Self> {
         // Its clients' TLS; `anastrod` installs the same.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cooldown = humantime::parse_duration(&args.cooldown)
             .with_context(|| format!("cooldown {:?}", args.cooldown))?;
         let raw = reqwest::Client::builder()

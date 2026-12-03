@@ -74,7 +74,7 @@ impl Cluster {
     }
 
     async fn build(pool: PgPool, public_url: Option<&str>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = Db::from(pool.clone());
         let alice = user(&pool, "alice").await;
         let bob = user(&pool, "bob").await;

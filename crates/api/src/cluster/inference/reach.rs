@@ -221,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_client_never_follows_redirects() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let seen = Arc::new(AtomicUsize::new(0));
         let calls = seen.clone();
         let app = Router::new().fallback(any(move |method: Method| {

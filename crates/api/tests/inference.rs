@@ -628,7 +628,7 @@ impl Cluster {
 
     /// An apid node per KEK on one database, with the same token key.
     async fn with_keks(pool: PgPool, keks: Vec<Kek>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (base, fake) = fake_provider().await;
         let mut codex = CodexConfig::pinned();
         codex.issuer = base.clone();

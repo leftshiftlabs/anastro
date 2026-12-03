@@ -3014,7 +3014,7 @@ async fn rollback_sidecar() -> String {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let c = Cluster::with_agents(pool.clone(), None, true, Some(rollback_sidecar().await)).await;
     let (h1, h2) = two_hosts(&c).await;
     let driver = drive(c.db.clone(), vec![h1, h2]);
@@ -3381,7 +3381,7 @@ async fn activity_sidecar() -> (String, ActivityCalls, Arc<std::sync::atomic::At
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn peoples_actions_on_a_threads_machine_are_in_its_log(pool: PgPool) {
     use data_encoding::BASE64;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (url, calls, _) = activity_sidecar().await;
     let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
     let (h1, _h2) = two_hosts(&c).await;
@@ -3528,7 +3528,7 @@ struct Attached {
 }
 
 async fn attached_machine(pool: &PgPool) -> Attached {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (url, calls, failing) = activity_sidecar().await;
     let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
     let (h1, h2) = two_hosts(&c).await;
@@ -3834,7 +3834,7 @@ async fn subagent_sidecar() -> (
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn sub_agents_get_copies_of_the_parents_machines_and_lent_ones_come_back(pool: PgPool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (url, answered) = subagent_sidecar().await;
     let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
     let (h1, h2) = two_hosts(&c).await;

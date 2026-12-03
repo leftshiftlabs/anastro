@@ -47,6 +47,25 @@ async fn whoami(
 }
 
 #[tokio::test]
+async fn connections_use_post_quantum_key_exchange() {
+    let server = bind(SecretKey::generate(), &local()).await.unwrap();
+    let addr = direct(&server);
+    let _router = serve(server, api(), None);
+
+    let ep = bind(SecretKey::generate(), &local()).await.unwrap();
+    let conn = ep.connect(addr, API_ALPN).await.unwrap();
+    let data = conn
+        .handshake_data()
+        .unwrap()
+        .downcast::<noq::crypto::rustls::HandshakeData>()
+        .unwrap();
+    assert_eq!(
+        data.negotiated_key_exchange_group,
+        Some(rustls::NamedGroup::X25519MLKEM768),
+    );
+}
+
+#[tokio::test]
 async fn http_over_iroh_sees_the_peer() {
     let server = bind(SecretKey::generate(), &local()).await.unwrap();
     let addr = direct(&server);

@@ -4260,7 +4260,7 @@ mod download_tests {
     }
 
     fn limits() -> DownloadLimits {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DownloadLimits {
             max_artifact_bytes: 8,
             max_release_bytes: 512,
@@ -5456,7 +5456,7 @@ mod download_tests {
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

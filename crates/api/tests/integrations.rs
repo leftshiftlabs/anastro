@@ -92,7 +92,7 @@ impl Cluster {
     }
 
     async fn with_keys(pool: PgPool, kek: Kek, op: Kek) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = Db::from(pool.clone());
         let alice = SecretKey::generate().public();
         anastro_db::auth::bootstrap_admin(&db, "alice", &alice.to_string())

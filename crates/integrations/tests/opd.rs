@@ -246,7 +246,7 @@ async fn without_the_helper() {
 
 #[tokio::test]
 async fn a_connect_server() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = FakeConnect::start().await;
     let opd = client(Backend::Connect(ConnectApi::new(&fake.url)));
     let t = exercise(&opd, CONNECT_TOKEN).await;

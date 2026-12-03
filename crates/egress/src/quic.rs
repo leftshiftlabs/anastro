@@ -256,7 +256,7 @@ fn decide<T>(f: &mut Flow<T>, item: T, host: Option<Option<String>>) -> Decision
 
 fn initial_keys(version: Version, dcid: &[u8]) -> Keys {
     let rustls::SupportedCipherSuite::Tls13(suite) =
-        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
     else {
         unreachable!("a TLS 1.3 suite")
     };
@@ -496,7 +496,7 @@ pub mod testing {
     pub use rustls::quic::Version;
 
     pub fn client_hello(host: &str) -> Vec<u8> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("TLS 1.3")
@@ -525,7 +525,7 @@ pub mod testing {
         split: usize,
     ) -> Vec<Vec<u8>> {
         let rustls::SupportedCipherSuite::Tls13(suite) =
-            rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         else {
             unreachable!()
         };

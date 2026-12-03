@@ -1799,7 +1799,7 @@ pub fn published_release_url(releases_url: &str, tag: &str, arch: &str) -> Strin
 }
 
 fn release_http() -> anyhow::Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Ok(reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(120))

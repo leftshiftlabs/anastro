@@ -132,7 +132,7 @@ fn remote(creds: &TempCredentials, org: Uuid) -> Remote {
 }
 
 async fn round_trip(pool: PgPool, store: &str, secrets: &[(&str, &str)]) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let db = Db::from(pool.clone());
     let dir = tempfile::tempdir().unwrap();
     for (path, value) in secrets {

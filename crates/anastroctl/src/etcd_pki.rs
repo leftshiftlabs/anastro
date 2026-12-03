@@ -345,7 +345,7 @@ mod tests {
         let peer_der = CertificateDer::from_pem_slice(peer.as_bytes()).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca_der).unwrap();
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             std::sync::Arc::new(roots),
             provider.clone(),

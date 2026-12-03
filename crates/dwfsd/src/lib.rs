@@ -227,7 +227,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[tokio::test(flavor = "multi_thread")]
     async fn mac_runner_starts_private_control_and_peer_endpoints_and_restarts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let args = Args {
             socket: dir.path().join("dwfsd.sock"),

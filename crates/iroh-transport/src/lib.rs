@@ -231,12 +231,22 @@ pub async fn bind_vouched(
     bind_inner(key, opts, Some(token)).await
 }
 
+/// The TLS provider for every endpoint: aws-lc-rs, which offers the
+/// post-quantum hybrid X25519MLKEM768 first. The Minimal preset would pick
+/// ring, which only has classical key exchange, whenever iroh-relay's server
+/// feature has turned it on.
+pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 async fn bind_inner(
     key: SecretKey,
     opts: &Options,
     token: Option<String>,
 ) -> anyhow::Result<Endpoint> {
-    let mut builder = Builder::new(presets::Minimal).secret_key(key);
+    let mut builder = Builder::new(presets::Minimal)
+        .crypto_provider(tls_provider())
+        .secret_key(key);
     if let Some(addr) = opts.listen {
         builder = builder.clear_ip_transports().bind_addr(addr)?;
     }

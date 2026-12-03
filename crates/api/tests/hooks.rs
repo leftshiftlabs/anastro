@@ -44,7 +44,7 @@ async fn user(pool: &PgPool, name: &str) -> (Uuid, EndpointId) {
 
 impl Cluster {
     async fn new(pool: PgPool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = Db::from(pool.clone());
         let state = AppState {
             db: Some(db.clone()),

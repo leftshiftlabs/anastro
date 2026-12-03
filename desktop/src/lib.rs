@@ -61,7 +61,7 @@ use cluster::{Cluster, Status};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // reqwest (iroh's relays, the HTTPS API) is built without a default provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = tauri::Builder::default();
     // First, so a second launch (or a link opened while running) goes to this one.
     #[cfg(desktop)]

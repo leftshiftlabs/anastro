@@ -23,7 +23,7 @@ lru = "0.18"
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustix = { version = "1", features = ["fs"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde.workspace = true
 serde_json.workspace = true

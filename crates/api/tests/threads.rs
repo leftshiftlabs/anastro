@@ -378,8 +378,8 @@ impl Api {
     }
 
     fn with(pool: PgPool, url: Option<String>, fake: Shared) -> Self {
-        // reqwest's TLS is built without a provider, as in anastrod (which installs ring).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // reqwest's TLS is built without a provider, as in anastrod (which installs aws-lc-rs).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let state = AppState {
             db: Some(pool.into()),
             agents: url.map(|url| Agents {

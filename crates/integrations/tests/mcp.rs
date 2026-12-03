@@ -18,7 +18,7 @@ use futures_util::stream;
 use serde_json::json;
 
 fn tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 async fn serve(router: Router) -> String {
@@ -430,7 +430,7 @@ async fn limits_redirects_and_never_forwards_credentials_cross_origin() {
 
 #[tokio::test]
 async fn rejects_downgrades_url_credentials_and_cross_origin_discovery() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let reach = Reach::public(Vec::new());
     for url in ["http://1.1.1.1/mcp", "https://user:secret@1.1.1.1/mcp"] {
         assert!(reach.check_url(url).is_err(), "{url}");

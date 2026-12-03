@@ -76,9 +76,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     anastro_telemetry::init(cli.log_json);
-    // reqwest is built with `rustls-no-provider` (anastroctl picks ring), and
-    // features are shared across the workspace: every client needs a provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // aws-lc-rs, which offers the post-quantum hybrid X25519MLKEM768 first.
+    // reqwest is built with `rustls-no-provider`, and iroh-relay's server
+    // feature also compiles in ring, so rustls can't pick one on its own.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

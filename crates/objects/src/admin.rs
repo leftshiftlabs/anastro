@@ -957,7 +957,7 @@ mod tests {
     const GARAGE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn admin(garage_admin: String, dial: std::path::PathBuf) -> Arc<Admin> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Arc::new(Admin {
             args: LayoutArgs {
                 garage_admin,
@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     fn rotation_admin(base: String, id: &str, secret: &str, generation: u64) -> Admin {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Admin {
             args: LayoutArgs {
                 garage_admin: base,

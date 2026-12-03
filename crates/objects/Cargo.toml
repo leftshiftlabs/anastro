@@ -34,7 +34,7 @@ object_store = { version = "0.14", default-features = false, features = ["aws-ba
 uuid.workspace = true
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 tempfile = "3"
 toml.workspace = true
 tower.workspace = true

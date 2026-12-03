@@ -21,7 +21,7 @@ struct Api(Router);
 
 impl Api {
     fn new(pool: PgPool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Self(app(
             AppState {
                 db: Some(pool.into()),

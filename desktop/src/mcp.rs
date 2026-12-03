@@ -17,7 +17,7 @@ pub fn wanted(args: &[String]) -> bool {
 }
 
 pub fn serve() -> ExitCode {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

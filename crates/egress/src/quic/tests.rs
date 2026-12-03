@@ -49,7 +49,9 @@ fn a_clienthello_over_several_initials_is_held_until_its_whole() {
     let now = Instant::now();
     for (host, pass) in [("example.org", true), ("registry.npmjs.org", false)] {
         for version in [Version::V1, Version::V2] {
-            let ps = initials(version, X, X, &client_hello(host), 60);
+            // In five pieces: past one Initial, within what's held.
+            let ch = client_hello(host);
+            let ps = initials(version, X, X, &ch, ch.len().div_ceil(5));
             assert!(ps.len() >= 3, "{}", ps.len());
             let mut i = Inspector::default();
             // Out of order, as datagrams may come.

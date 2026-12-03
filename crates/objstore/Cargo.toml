@@ -29,7 +29,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 toml.workspace = true
 
 [lints]

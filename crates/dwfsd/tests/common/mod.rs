@@ -372,7 +372,7 @@ impl Frontend for Direct {
 }
 
 pub fn settings(state: &Path) -> Settings {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Settings {
         state_dir: state.to_owned(),
         cache: CacheLimits {

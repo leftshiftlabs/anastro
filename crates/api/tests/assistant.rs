@@ -113,7 +113,7 @@ enum Who {
 impl Api {
     async fn new(pool: PgPool) -> Self {
         let _turn = TURNS.acquire().await.expect("never closed");
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let fake = Fake {
             pool: pool.clone(),
             calls: Arc::default(),

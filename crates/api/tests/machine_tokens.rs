@@ -98,7 +98,7 @@ struct Cluster {
 
 impl Cluster {
     async fn new(pool: PgPool, allow: bool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let alice = user(&pool, "alice").await;
         let bob = user(&pool, "bob").await;
         let (org, project) = (Uuid::now_v7(), Uuid::now_v7());

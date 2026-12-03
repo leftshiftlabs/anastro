@@ -171,7 +171,7 @@ impl Editor {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn notes_are_edited_live_across_apids_and_compacted_when_everyone_leaves(pool: PgPool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (one, two) = (apid(&pool), apid(&pool));
     let (_, alice) = user(&pool, "alice").await;
     let (_, bob) = user(&pool, "bob").await;
@@ -315,7 +315,7 @@ async fn notes_are_edited_live_across_apids_and_compacted_when_everyone_leaves(p
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn live_notes_recheck_mutations_account_identity_and_idle_authority(pool: PgPool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let api = apid(&pool);
     let (alice_id, alice) = user(&pool, "alice").await;
     let (bob_id, bob) = user(&pool, "bob").await;

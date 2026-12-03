@@ -190,7 +190,7 @@ fn etag(b: &[u8]) -> String {
 }
 
 async fn serve(router: axum::Router) -> String {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
@@ -212,7 +212,7 @@ struct Setup {
 }
 
 async fn setup(pool: anastro_db::PgPool) -> Setup {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let objects = Objects::default();
     let upstream = serve(
         axum::Router::new()
@@ -1084,7 +1084,7 @@ async fn signed_redirects_never_leave_the_garage_origin(pool: anastro_db::PgPool
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn malformed_upstream_header_lines_fail_closed(pool: anastro_db::PgPool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -1169,7 +1169,7 @@ async fn a_real_garage_passes_the_storage_checks() {
     let [s3, admin, token] = env.split_whitespace().collect::<Vec<_>>()[..] else {
         panic!("ANASTRO_TEST_GARAGE is \"<s3 endpoint> <admin endpoint> <admin token>\"");
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL for the Garage test");
     let db = anastro_db::connect(&database_url, None).await.unwrap();
     assert!(anastro_db::migrate(&db).await.unwrap());

@@ -1971,7 +1971,7 @@ mod tests {
     use std::convert::Infallible;
 
     fn test_gateway(spool: &Path, mut limits: Limits, upstream: String) -> Gateway {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         limits.max_pack_put = limits.max_pack_put.min(limits.body_budget);
         limits.max_snapshot_put = limits.max_snapshot_put.min(limits.body_budget);
         limits.max_other_body = limits.max_other_body.min(limits.body_budget);

@@ -1006,6 +1006,10 @@ enum ReleaseCmd {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // aws-lc-rs for every TLS client, with the post-quantum hybrid key
+    // exchange first. rustls can't pick one on its own: iroh-relay's server
+    // feature also compiles in ring.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&command().get_matches()) {
         Ok(cli) => cli,
         Err(e) => e.exit(),

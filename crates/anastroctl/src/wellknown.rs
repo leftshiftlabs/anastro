@@ -66,7 +66,7 @@ pub fn verify(
 
 /// `https://<hooks>/.well-known/anastro`, unverified.
 pub async fn fetch(hooks: &str) -> anyhow::Result<SignedWellKnown> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let url = format!(
         "https://{}/.well-known/anastro",
         hooks.trim_end_matches('/')

@@ -265,7 +265,7 @@ mod tests {
     }
 
     fn page_store(endpoint: &str, limit: usize, timeout: Duration) -> PageStore {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let store = s3_client_with_list_policy(
             endpoint,
             "us-east-1",
