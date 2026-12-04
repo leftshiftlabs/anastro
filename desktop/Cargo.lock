@@ -322,6 +322,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "iroh-relay",
+ "noq",
  "rustix",
  "rustls",
  "tokio",

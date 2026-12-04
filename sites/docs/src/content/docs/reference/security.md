@@ -104,9 +104,29 @@ every node's Secure Boot keys reset by hand.
   via `secrets.age` ([`etcd` peer certificates](/operate/networking/#etcd-peer-certificates)).
 - **TLS for Postgres:** in HA clusters, connections between nodes to Postgres (from `apid`, `schedd`
   and replicas) use TLS 1.3 with each node's `etcd` peer certificate.
-- **Post-quantum key exchange:** iroh connections, `etcd` peers, Postgres and outbound HTTPS
-  negotiate the hybrid X25519MLKEM768, so traffic recorded today can't be decrypted later by a
-  quantum computer. They fall back to X25519 with peers that don't support it.
+- **Required hybrid key exchange for iroh:** Anastro accepts end-to-end QUIC connections only if
+  they negotiate X25519MLKEM768, directly or through a relay. This protects recorded iroh traffic
+  against future breaks of classical key exchange. Upgrade any iroh clients, nodes or host agents
+  that only support classical groups before rollout. This requirement doesn't apply to the separate
+  HTTPS connection to a relay.
+- **Hybrid key exchange preferred elsewhere:** `etcd` peers, HA Postgres and supported outbound
+  HTTPS clients can negotiate X25519MLKEM768. Those paths can still fall back, and externally
+  managed services must be checked hop by hop. In HA mode, the Postgres clients require encryption
+  but do not yet verify the server certificate. Standalone Postgres does not use this HA TLS setup.
+
+### What is not yet post-quantum
+
+Hybrid key exchange protects confidentiality, not identity. Iroh node, device and host-agent
+identities still use Ed25519. The ML-DSA-65 session proof above protects pinned operator and deploy
+keys, not the identity of the node accepting the connection. The macOS Tart guest SSH tunnel does
+not enforce hybrid key exchange and still uses classical SSH identities. Project release manifests,
+UEFI Secure Boot and TPM PCR-policy signatures still use classical keys; the operator's separate
+hybrid release approval does not replace those trust anchors.
+
+For an existing cluster, pin every operator and deploy key after upgrading all nodes. If a
+classically encrypted `secrets.age` was ever committed, [migrate the bundle to hybrid recipients and
+rotate the affected secrets](/operate/secrets/#moving-to-post-quantum-recipients). Rewrapping alone
+does not protect ciphertext already copied from Git history.
 
 ## Secrets at rest and in transit
 
