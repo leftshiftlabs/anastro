@@ -118,6 +118,7 @@ async fn rejects_an_incoming_classical_only_peer_even_on_open_alpn() {
     let ConnectionError::ApplicationClosed(close) = reason else {
         panic!("expected a hybrid key exchange rejection, got {reason:?}");
     };
+    assert_eq!(close.error_code, 426u32.into());
     assert_eq!(&close.reason[..], b"X25519MLKEM768 required");
     router.shutdown().await.unwrap();
 }

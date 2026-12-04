@@ -104,11 +104,15 @@ every node's Secure Boot keys reset by hand.
   via `secrets.age` ([`etcd` peer certificates](/operate/networking/#etcd-peer-certificates)).
 - **TLS for Postgres:** in HA clusters, connections between nodes to Postgres (from `apid`, `schedd`
   and replicas) use TLS 1.3 with each node's `etcd` peer certificate.
-- **Required hybrid key exchange for iroh:** Anastro accepts end-to-end QUIC connections only if
-  they negotiate X25519MLKEM768, directly or through a relay. This protects recorded iroh traffic
-  against future breaks of classical key exchange. Upgrade any iroh clients, nodes or host agents
-  that only support classical groups before rollout. This requirement doesn't apply to the separate
-  HTTPS connection to a relay.
+- **Required hybrid key exchange for iroh:** Before handing an incoming or outgoing QUIC connection
+  to the application, Anastro checks that it negotiated X25519MLKEM768. This protects recorded
+  application traffic against future breaks of classical key exchange, for direct and relayed
+  connections. It does not cover the rejected handshake itself or the separate HTTPS hop to a relay.
+  **Rollout from v0.0.3 or older:** first use an intermediate build that offers X25519MLKEM768
+  without requiring it (main at `d5d9260e` is one such build). Upgrade `anastroctl` first, then all
+  nodes, host agents, and desktop clients to that intermediate version. Do not roll out a build
+  that enforces hybrid directly from v0.0.3; the old and new peers cannot manage, unseal, or live
+  migrate across that version gap.
 - **Hybrid key exchange preferred elsewhere:** `etcd` peers, HA Postgres and supported outbound
   HTTPS clients can negotiate X25519MLKEM768. Those paths can still fall back, and externally
   managed services must be checked hop by hop. In HA mode, the Postgres clients require encryption

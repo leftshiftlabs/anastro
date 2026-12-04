@@ -277,7 +277,8 @@ struct RequireHybridKex;
 
 impl EndpointHooks for RequireHybridKex {
     // Runs for both dialed and accepted peers, before handing the connection
-    // to Anastro protocols, even on ALPNs open to unenrolled peers.
+    // to Anastro protocols, even on ALPNs open to unenrolled peers. Do not
+    // expose 0-RTT or 0.5-RTT streams to Anastro code before this hook runs.
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let group = conn
             .handshake_data()
