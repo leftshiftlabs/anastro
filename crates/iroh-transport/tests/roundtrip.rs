@@ -10,6 +10,7 @@ use anastro_iroh_transport::{
     serve_forwarded, serve_forwarded_checked, serve_with_objects,
 };
 use axum::{Extension, Router, routing::get};
+use iroh::endpoint::{Builder, ConnectError, ConnectingError, ConnectionError, RelayMode, presets};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn app() -> Router {
@@ -64,6 +65,84 @@ async fn connections_use_post_quantum_key_exchange() {
         data.negotiated_key_exchange_group,
         Some(rustls::NamedGroup::X25519MLKEM768),
     );
+}
+
+async fn classical_endpoint() -> Endpoint {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    Builder::new(presets::Minimal)
+        .crypto_provider(Arc::new(provider))
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rejects_an_incoming_classical_only_peer_even_on_open_alpn() {
+    use anastro_iroh_transport::UNSEAL_ALPN;
+
+    let enrolled = Enrolled::fixed([]);
+    let opts = Options {
+        enrolled: Some(enrolled.clone()),
+        ..local()
+    };
+    let server = bind(SecretKey::generate(), &opts).await.unwrap();
+    let addr = direct(&server);
+    let router = serve(
+        server,
+        vec![(UNSEAL_ALPN, Handler::Router(app()))],
+        Some(enrolled),
+    );
+    let client = classical_endpoint().await;
+    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        match client.connect(addr, UNSEAL_ALPN).await {
+            Ok(conn) => conn.closed().await,
+            Err(
+                ConnectError::Connecting {
+                    source: ConnectingError::ConnectionError { source, .. },
+                    ..
+                }
+                | ConnectError::Connection { source, .. },
+            ) => source,
+            Err(err) => panic!("unexpected connection failure: {err}"),
+        }
+    })
+    .await
+    .expect("server must close the classical-only connection");
+    let ConnectionError::ApplicationClosed(close) = reason else {
+        panic!("expected a hybrid key exchange rejection, got {reason:?}");
+    };
+    assert_eq!(close.error_code, 426u32.into());
+    assert_eq!(&close.reason[..], b"X25519MLKEM768 required");
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_an_outgoing_connection_to_a_classical_only_peer() {
+    let server = classical_endpoint().await;
+    let addr = direct(&server);
+    let router = serve(server, api(), None);
+    let client = bind(SecretKey::generate(), &local()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), client.connect(addr, API_ALPN))
+        .await
+        .expect("client must reject the classical-only connection");
+    assert!(
+        matches!(
+            result,
+            Err(ConnectError::Connecting {
+                source: ConnectingError::LocallyRejected { .. },
+                ..
+            })
+        ),
+        "expected the outgoing connection to be rejected locally, got {result:?}"
+    );
+    router.shutdown().await.unwrap();
 }
 
 #[tokio::test]

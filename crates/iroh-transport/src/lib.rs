@@ -58,6 +58,9 @@ pub use session::{Binding, PROOF_HEADER, proof_parts, prove};
 /// QUIC close code for peers that aren't (or are no longer) enrolled.
 const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
 
+/// QUIC close code for peers that didn't negotiate hybrid key exchange.
+const HYBRID_KEX_REQUIRED: VarInt = VarInt::from_u32(426);
+
 /// Cluster API (§5.2).
 pub const API_ALPN: &[u8] = b"anastro/api/1";
 /// Node API (§5.4).
@@ -233,10 +236,10 @@ pub async fn bind_vouched(
     bind_inner(key, opts, Some(token)).await
 }
 
-/// The TLS provider for every endpoint: aws-lc-rs, which offers the
-/// post-quantum hybrid X25519MLKEM768 first. The Minimal preset would pick
-/// ring, which only has classical key exchange, whenever iroh-relay's server
-/// feature has turned it on.
+/// AWS-LC offers X25519MLKEM768 first, unlike the Minimal preset's ring
+/// provider. Iroh also uses this provider for HTTPS to relays, so keep its
+/// fallback groups there and enforce hybrid key exchange on the end-to-end
+/// QUIC connection with [`RequireHybridKex`] instead.
 pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
@@ -248,6 +251,7 @@ async fn bind_inner(
 ) -> anyhow::Result<Endpoint> {
     let mut builder = Builder::new(presets::Minimal)
         .crypto_provider(tls_provider())
+        .hooks(RequireHybridKex)
         .secret_key(key);
     if let Some(addr) = opts.listen {
         builder = builder.clear_ip_transports().bind_addr(addr)?;
@@ -266,6 +270,33 @@ async fn bind_inner(
         });
     }
     Ok(builder.bind().await?)
+}
+
+#[derive(Debug)]
+struct RequireHybridKex;
+
+impl EndpointHooks for RequireHybridKex {
+    // Runs for both dialed and accepted peers, before handing the connection
+    // to Anastro protocols, even on ALPNs open to unenrolled peers. Do not
+    // expose 0-RTT or 0.5-RTT streams to Anastro code before this hook runs.
+    async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
+        let group = conn
+            .handshake_data()
+            .and_then(|data| data.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.negotiated_key_exchange_group);
+        if group == Some(rustls::NamedGroup::X25519MLKEM768) {
+            AfterHandshakeOutcome::accept()
+        } else {
+            tracing::debug!(
+                ?group,
+                "rejected iroh connection without hybrid key exchange"
+            );
+            AfterHandshakeOutcome::Reject {
+                error_code: HYBRID_KEX_REQUIRED,
+                reason: b"X25519MLKEM768 required".to_vec(),
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
